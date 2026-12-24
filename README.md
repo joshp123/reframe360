@@ -18,7 +18,9 @@ The camera records in every direction at once. The agent looks around the record
 
 ![Six frames of a camera move](docs/preview.jpg)
 
-**3. It renders.** `reframe_clip` draws the move from the full 8K recording.
+**3. It renders.** `reframe_clip` draws the move from the full 8K recording. The picture stays steady and level whatever the camera did. Here the stick is spun at 850° a second: on the left as recorded, on the right as rendered.
+
+![The same two seconds, spinning as recorded and still as rendered](docs/spin.gif)
 
 ## Install
 
