@@ -48,6 +48,8 @@ impl cli.Value for Keyframes {
 @derive(Copy)
 pub struct Aim { pub yaw: f64, pub pitch: f64, pub roll: f64, pub fov: f64 }
 
+pub fn Aim.direction(aim: Aim) -> Vec3 { Quat.about_y(radians(aim.yaw)).after(Quat.about_x(radians(aim.pitch))).apply(FORWARD) }
+
 /// A move that passes exactly through its keyframes, never overshoots them, and starts, stops and changes speed smoothly.
 pub struct CameraPath {
     priv times: Vec<f64>

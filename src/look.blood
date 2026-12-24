@@ -37,7 +37,7 @@ pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, st
     if frames.is_empty() || frames.len() > MOST_MOMENTS { fail problem("ask for 1 to $MOST_MOMENTS moments at a time") }
     let sheet = Sheet.new(frames.len(), 1, 2, 1)
     let view = View.Sphere { width: sheet.tile_width.to_f64(), height: sheet.tile_height.to_f64() }
-    let stills = shot.stills(frames, [view for _ in frames], sheet.tile_width, sheet.tile_height)?
+    let stills = shot.stills(frames, [[view] for _ in frames], sheet.tile_width, sheet.tile_height)?
     for i in 0..frames.len() {
         let exposed_at = clip.exposed_at(0, frames[i])
         let turning = clip.recording.fastest_turn(exposed_at - 0.05, exposed_at + 0.05)
@@ -84,7 +84,7 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
     let frames = spread(range.first, range.first + range.count - 1, std.num.min(asked.count, range.count))
     let sheet = Sheet.new(frames.len(), 1, asked.width, asked.height)
     let aims = [path.at(clip.time_of(frame)) for frame in frames]
-    let views = [View.through_camera(aim, sheet.tile_width, sheet.tile_height) for aim in aims]
+    let views = [shot.views_during(path, frame, asked.shutter_angle, sheet.tile_width, sheet.tile_height) for frame in frames]
     let stills = shot.stills(frames, views, sheet.tile_width, sheet.tile_height)?
     for i in 0..frames.len() {
         let aim = aims[i]
@@ -94,7 +94,7 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
         looked_at
         shot_seconds: hundredths(clip.time_of(range.count))
         shown_at: [hundredths(clip.time_of(frame)) for frame in frames]
-        fastest_pan: fastest_pan(clip, path, range)
+        fastest_pan: fastest_pan(shot, path, range)
     }
     Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
 }
