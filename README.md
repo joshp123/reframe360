@@ -24,7 +24,7 @@ The camera records in every direction at once. The agent looks around the record
 
 ## Install
 
-You need [ffmpeg](https://ffmpeg.org/download.html) on your `PATH`. Then download reframe360 for your machine: `macos-arm64`, `linux-x86_64` or `linux-arm64`.
+You need [ffmpeg](https://ffmpeg.org/download.html) 5.1 or newer on your `PATH`. Then download reframe360 for your machine: `macos-arm64`, `linux-x86_64` or `linux-arm64`.
 
 ```sh
 curl -L https://github.com/joshp123/reframe360/releases/latest/download/reframe360-macos-arm64.tar.gz | tar -xz
