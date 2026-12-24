@@ -178,8 +178,8 @@ priv fn LensPictures.sample(pictures: LensPictures, side: u64, u: f32, v: f32) -
 pub fn LensPictures.nearest(pictures: LensPictures, side: u64, u: f32, v: f32) -> simd<f32, 4> {
     let lens_px = pictures.lens_px
     let edge = (lens_px - 1).to_f32()
-    let column = u.clamp(0.0, edge).to_u64()
-    let row = v.clamp(0.0, edge).to_u64()
+    let column = (u + 0.5).clamp(0.0, edge).to_u64()
+    let row = (v + 0.5).clamp(0.0, edge).to_u64()
     let pair = lens_px * lens_px * 4 + (row / 2 * lens_px * 2 + side * lens_px + column / 2 * 2) * 2
     std.simd.f32x4.from_array([
         pictures.bytes.load_u16_le((row * lens_px * 2 + side * lens_px + column) * 2).to_f32(),

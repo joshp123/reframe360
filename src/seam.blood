@@ -133,7 +133,7 @@ priv fn mismatch(front: [simd<f32, 4>], back: [simd<f32, 4>], step: u64, choice:
     let back_variation = sums.lane(3) / samples - back_mean * back_mean
     let faint = FAINT_TEXTURE * FAINT_TEXTURE
     let alike = (product / samples - front_mean * back_mean) / ((front_variation + faint) * (back_variation + faint)).sqrt()
-    1.0 - alike.max(0.0) + DISTANCE_COST * choice.to_f32()
+    1.0 - alike.max(0.0) + DISTANCE_COST * (choice.to_i64() + FEWEST).abs().to_f32()
 }
 
 /// The choice at each step that together match best without jumping about. Going round twice joins the ends.
