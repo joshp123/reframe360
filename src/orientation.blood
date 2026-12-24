@@ -31,6 +31,8 @@ priv const GRAVITY_SMOOTHING_SECONDS: f64 = 4.0
 pub struct OrientationTrack {
     priv times: Vec<f64>
     priv world_from_camera: Vec<Quat>
+    /// The heading the picture is held to, for each `GRAVITY_STEP_SECONDS`: a single one when it never turns.
+    priv held_headings: Vec<f64>
 }
 
 /// One `GRAVITY_STEP_SECONDS` of the recording, averaged.
@@ -53,7 +55,7 @@ priv const MOTIONLESS_SPREAD: f64 = 0.0026
 
 /// Yaw 0 is the direction the front lens faces in the first video frame.
 pub fn OrientationTrack.solve(recording: Recording, hold: Hold, follow_seconds: f64) -> OrientationTrack {
-    if hold is .Camera { return OrientationTrack { times: [0.0], world_from_camera: [NO_ROTATION] } }
+    if hold is .Camera { return OrientationTrack { times: [0.0], world_from_camera: [NO_ROTATION], held_headings: [0.0] } }
     let motion = recording.motion.view_of()
     let gyro_error = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     for _ in 0..2 { gyro_error = gyro_error.plus(gyro_error_left(slow_steps(motion, integrate_gyro(motion, gyro_error)), gyro_error)) }
@@ -61,25 +63,31 @@ pub fn OrientationTrack.solve(recording: Recording, hold: Hold, follow_seconds: 
     let times = [sample.time for sample in motion]
     level(mut rotations, times, slow_steps(motion, rotations))
     let first_frame = if recording.frame_times[0].len() > 0 { recording.frame_times[0][0] } else { 0.0 }
-    let track = OrientationTrack { times, world_from_camera: rotations }
-    let start_heading = heading_of(track.at(first_frame).apply(FORWARD))
-    if hold is .Follow {
-        follow_heading(mut track, follow_seconds)
-    } else {
-        let face_start = Quat.about_y(-start_heading)
-        for i in 0..track.times.len() { track.world_from_camera[i] = face_start.after(track.world_from_camera[i]) }
-    }
+    let track = OrientationTrack { times, world_from_camera: rotations, held_headings: [0.0] }
+    let starting_heading: Vec<f64> = [heading_of(track.at(first_frame).apply(FORWARD))]
+    track.held_headings = if hold is .Follow { track.followed_headings(follow_seconds) } else { starting_heading }
     track
 }
 
-/// The camera's orientation at a moment of the camera's clock.
+/// How the camera is turned at a moment of its clock, seen from the heading the picture is held to.
 pub fn OrientationTrack.at(track: OrientationTrack, time: f64) -> Quat {
     let after = track.times.view_of().partition_point { t => t <= time }
-    if after == 0 { return track.world_from_camera[0] }
-    if after == track.times.len() { return track.world_from_camera[after - 1] }
-    let before = after - 1
-    let step = track.times[after] - track.times[before]
-    track.world_from_camera[before].mix(track.world_from_camera[after], (time - track.times[before]) / step)
+    let turned = if after == 0 {
+        track.world_from_camera[0]
+    } else if after == track.times.len() {
+        track.world_from_camera[after - 1]
+    } else {
+        let before = after - 1
+        let step = track.times[after] - track.times[before]
+        track.world_from_camera[before].mix(track.world_from_camera[after], (time - track.times[before]) / step)
+    }
+    Quat.about_y(-track.held_heading(time)).after(turned)
+}
+
+/// The heading the picture is held to at a moment of the camera's clock, in radians.
+pub fn OrientationTrack.held_heading(track: OrientationTrack, time: f64) -> f64 {
+    let (before, after, share) = slow_step_at(time - track.times[0], track.held_headings.len())
+    track.held_headings[before] * (1.0 - share) + track.held_headings[after] * share
 }
 
 priv fn integrate_gyro(motion: [MotionSample], gyro_error: Vec3) -> Vec<Quat> {
@@ -206,23 +214,17 @@ priv fn level(mut rotations: Vec<Quat>, times: [f64], steps: [SlowStep]) {
     }
 }
 
-/// Turns the world with the camera's own heading, smoothed, so that yaw 0 stays ahead of the camera.
-priv fn follow_heading(mut track: OrientationTrack, follow_seconds: f64) {
+/// The camera's own heading, smoothed, so that yaw 0 stays ahead of the camera.
+priv fn OrientationTrack.followed_headings(track: OrientationTrack, follow_seconds: f64) -> Vec<f64> {
     let duration = track.times[track.times.len() - 1] - track.times[0]
-    let steps = (duration / GRAVITY_STEP_SECONDS).to_u64() + 1
-    let headings: Vec<f64> = Vec.with_capacity(steps)
+    let headings: Vec<f64> = []
     let previous = 0.0
-    for i in 0..steps {
+    for i in 0..(duration / GRAVITY_STEP_SECONDS).to_u64() + 1 {
         let time = track.times[0] + (i.to_f64() + 0.5) * GRAVITY_STEP_SECONDS
         previous = nearest_turn(heading_of(track.at(time).apply(FORWARD)), previous)
         headings.push(previous)
     }
-    let ahead = smoothed(headings, follow_seconds / GRAVITY_STEP_SECONDS)
-    for i in 0..track.times.len() {
-        let (before, after, share) = slow_step_at(track.times[i] - track.times[0], steps)
-        let heading = ahead[before] * (1.0 - share) + ahead[after] * share
-        track.world_from_camera[i] = Quat.about_y(-heading).after(track.world_from_camera[i])
-    }
+    smoothed(headings, follow_seconds / GRAVITY_STEP_SECONDS)
 }
 
 /// The two slow steps whose middles lie around `seconds`, and how far it is from the first to the second.

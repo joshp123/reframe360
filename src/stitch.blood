@@ -35,16 +35,22 @@ pub fn Stitcher.new(lenses: [FisheyeLens; 2]) -> Stitcher { Stitcher { seam: Sea
 /// Brings the lenses into agreement for the next frame to be drawn. See `Seam.compare`.
 pub fn Stitcher.match_lenses(mut stitcher: Stitcher, pictures: LensPictures, settle_frames: f64) { stitcher.seam.compare(pictures, settle_frames) }
 
-/// Draws the view as 16-bit red, green, blue, `width` across, into `out`. `fineness` pixels are drawn for each pixel of
-/// the view in both directions.
-pub fn Stitcher.draw(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, mut out: [u8]) needs { std.tasks.Tasks } {
+/// Draws what the views show, averaged, as 16-bit red, green, blue, `width` across, into `out`. More than one view is
+/// what a moving camera sees while its shutter is open. `fineness` pixels are drawn for each pixel of the view in both
+/// directions.
+pub fn Stitcher.draw(stitcher: Stitcher, pictures: LensPictures, views: [View], pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, mut out: [u8]) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut out, width * CELL * 6) { strip, mut rows =>
-        stitcher.draw_strip(pictures, view, pose, grade, width, fineness, strip * CELL, mut rows)
+        let light: Vec<simd<f32, 4>> = [std.simd.f32x4.splat(0.0) for _ in 0..rows.len() / 6]
+        for view in views { stitcher.add_strip(pictures, view, pose, grade, width, fineness, strip * CELL, mut light) }
+        let share = std.simd.f32x4.splat(1.0 / views.len().to_f32())
+        for i in 0..light.len() { store_rgb48((light[i] * share).sqrt(), mut rows, i * 6) }
     }
 }
 
-priv fn Stitcher.draw_strip(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, top: u64, mut rows: [u8]) {
-    let height = rows.len() / (width * 6)
+/// Adds one view's light to a strip of the picture, a cell high. Squared levels stand for light: near enough to what a
+/// screen gives off for highlights to streak as they do in a real camera.
+priv fn Stitcher.add_strip(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, top: u64, mut light: Vec<simd<f32, 4>>) {
+    let height = light.len() / width
     let cells = (width + CELL - 1) / CELL
     let upper: Vec<Corner> = Vec.with_capacity(cells + 1)
     let lower: Vec<Corner> = Vec.with_capacity(cells + 1)
@@ -73,7 +79,8 @@ priv fn Stitcher.draw_strip(stitcher: Stitcher, pictures: LensPictures, view: Vi
                 if back_seen { recorded = recorded + pictures.weighted(1, back) }
                 let colour = to_rgb(recorded)
                 if grade is .Some(table) { colour = table.apply(colour) }
-                store_rgb48(colour, mut rows, (row * width + x) * 6)
+                colour = colour.clamp(0.0, 1.0)
+                light[row * width + x] = light[row * width + x] + colour * colour
                 front = front + front_step
                 back = back + back_step
             }
