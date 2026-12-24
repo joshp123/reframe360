@@ -106,7 +106,8 @@ Give it the files as they came off the camera (`.insv` or `.lrv`). Editing apps 
 With [devenv](https://devenv.sh), or with Blood 0.0.22 and Clang 16 or newer:
 
 ```sh
-devenv shell   # brings Blood and ffmpeg
+devenv shell      # brings Blood and ffmpeg
+blood pkg fetch   # gets Blood's own packages, once
 blood test
 blood build -o reframe360
 ```

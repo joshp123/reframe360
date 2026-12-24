@@ -9,6 +9,7 @@ on:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { runner: macos-15, name: macos-arm64 }
@@ -29,6 +30,7 @@ jobs:
           curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: blood build -o reframe360
