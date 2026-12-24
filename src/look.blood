@@ -41,7 +41,7 @@ pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, st
     for i in 0..frames.len() {
         let exposed_at = clip.exposed_at(0, frames[i])
         let turning = clip.recording.fastest_turn(exposed_at - 0.05, exposed_at + 0.05)
-        sheet.put(i, stills[i], "${hundredths(clip.time_of(frames[i]))} s   camera turning ${turning.round().to_i64()} deg/s")
+        sheet.put(i, stills[i], "${hundredths(clip.time_of(frames[i]))}s   camera turning ${turning.round().to_i64()} deg/s")
         draw_grid(mut sheet, i)
         draw_lens_seam(mut sheet, i, shot.track.at(exposed_at))
         if path is .Some(planned) { draw_framing(mut sheet, i, planned.at(clip.time_of(frames[i])), asked.width, asked.height) }
@@ -88,7 +88,7 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
     let stills = shot.stills(frames, views, sheet.tile_width, sheet.tile_height)?
     for i in 0..frames.len() {
         let aim = aims[i]
-        sheet.put(i, stills[i], "${hundredths(clip.time_of(frames[i]))} s  yaw ${aim.yaw.round().to_i64()} pitch ${aim.pitch.round().to_i64()} fov ${aim.fov.round().to_i64()}")
+        sheet.put(i, stills[i], "${hundredths(clip.time_of(frames[i]))}s yaw ${aim.yaw.round().to_i64()} pitch ${aim.pitch.round().to_i64()} fov ${aim.fov.round().to_i64()}")
     }
     let facts = PreviewFacts {
         looked_at
