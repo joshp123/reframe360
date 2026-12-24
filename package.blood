@@ -1,0 +1,12 @@
+Package {
+    name: "reframe360"
+    version: "0.3.0"
+    entry: "reframe360.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

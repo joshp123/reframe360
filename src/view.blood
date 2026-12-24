@@ -1,0 +1,50 @@
+/// Which direction of the world each output pixel shows.
+namespace reframe360
+
+@derive(Copy)
+pub enum View {
+    /// Through the virtual camera.
+    Camera { world_from_view: Mat3, centre_x: f64, centre_y: f64, focal: f64, curve: f64 }
+    /// The whole sphere as a map: yaw -180 to 180 from left to right, straight up at the top.
+    Sphere { width: f64, height: f64 }
+}
+
+/// Up to 100° the view is flat, like a normal lens. Beyond, straight lines bend gradually, until from 200° it is the
+/// stereographic view that makes little planets; a flat view would stretch to nothing at 180°.
+pub fn View.through_camera(aim: Aim, width: u64, height: u64) -> View {
+    let curve = 1.0 + ((aim.fov - 100.0) / 100.0).clamp(0.0, 1.0)
+    let turned = Quat.about_y(radians(aim.yaw)).after(Quat.about_x(radians(aim.pitch))).after(Quat.about_z(radians(aim.roll)))
+    .Camera {
+        world_from_view: turned.matrix()
+        centre_x: (width.to_f64() - 1.0) * 0.5
+        centre_y: (height.to_f64() - 1.0) * 0.5
+        focal: width.to_f64() * 0.5 / (curve * (radians(aim.fov) * 0.5 / curve).tan())
+        curve
+    }
+}
+
+/// How finely a view shows the middle of its picture.
+pub fn View.pixels_per_degree(fov: f64, width: u64) -> f64 {
+    match View.through_camera(Aim { yaw: 0.0, pitch: 0.0, roll: 0.0, fov }, width, width) {
+        .Camera { focal, .. } => focal * PI / 180.0,
+        .Sphere { width: across, .. } => across / 360.0,
+    }
+}
+
+pub fn View.direction(view: View, x: f64, y: f64) -> Vec3 {
+    match view {
+        .Camera { world_from_view, centre_x, centre_y, focal, curve } => {
+            let right = x - centre_x
+            let down = y - centre_y
+            let from_centre = right.hypot(down).max(1.0e-9)
+            let angle = curve * std.f64.atan2(from_centre, curve * focal)
+            let sideways = angle.sin() / from_centre
+            world_from_view.apply(Vec3 { x: right * sideways, y: down * sideways, z: angle.cos() })
+        },
+        .Sphere { width, height } => {
+            let yaw = (x / width * 2.0 - 1.0) * PI
+            let pitch = (0.5 - y / height) * PI
+            Vec3 { x: pitch.cos() * yaw.sin(), y: -pitch.sin(), z: pitch.cos() * yaw.cos() }
+        },
+    }
+}

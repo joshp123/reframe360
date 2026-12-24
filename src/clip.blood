@@ -1,0 +1,149 @@
+/// A 360 clip on disk: its video streams and what the camera recorded alongside them.
+namespace reframe360
+
+pub struct Clip {
+    pub path: str
+    pub recording: Recording
+    pub frame_rate: FrameRate
+    pub frame_count: u64
+    /// Width and height of each lens's square picture.
+    pub lens_px: u64
+    /// Originals hold one video track per lens; proxies hold both lenses side by side in one.
+    pub track_per_lens: bool
+    /// Whether the picture is stored as limited-range BT.709, the form the stitcher reads.
+    pub is_limited_bt709: bool
+    pub is_10_bit: bool
+}
+
+/// Frames per second as a fraction, so that 30000/1001 stays exact.
+@derive(Copy)
+pub struct FrameRate { pub frames: u64, pub seconds: u64 }
+
+pub fn FrameRate.per_second(rate: FrameRate) -> f64 { rate.frames.to_f64() / rate.seconds.to_f64() }
+
+@derive(std.Json)
+priv struct ProbeReport { streams: Vec<ProbeStream> = [] }
+
+@derive(std.Json)
+priv struct ProbeStream {
+    width: u64 = 0
+    height: u64 = 0
+    r_frame_rate: str = ""
+    nb_frames: str = ""
+    pix_fmt: str = ""
+    color_range: str = ""
+    color_space: str = ""
+}
+
+pub fn Clip.open(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    let recording = Recording.open(path)?
+    let streams = video_streams(path)?
+    if streams.len() == 0 { fail problem("$path has no video") }
+    let first = streams[0]
+    let track_per_lens = streams.len() > 1 && first.width == first.height
+    if !track_per_lens && first.width != 2 * first.height {
+        fail problem("$path is not a 360 recording: its picture is ${first.width}x${first.height}, not two lenses")
+    }
+    let frame_rate = parse_frame_rate(first.r_frame_rate) ?? fail problem("$path has no usable frame rate")
+    let frame_count = std.num.parse_u64(first.nb_frames) ?? recording.frame_times[0].len()
+    if frame_count == 0 { fail problem("$path has no frames") }
+    Clip {
+        path: path.clone()
+        recording
+        frame_rate
+        frame_count
+        lens_px: first.height
+        track_per_lens
+        is_limited_bt709: first.color_range == "tv" && first.color_space == "bt709"
+        is_10_bit: first.pix_fmt.contains("10")
+    }
+}
+
+pub fn Clip.duration(clip: Clip) -> f64 { clip.time_of(clip.frame_count) }
+
+/// Seconds from the start of the clip to the start of a frame.
+pub fn Clip.time_of(clip: Clip, frame: u64) -> f64 { frame.to_f64() / clip.frame_rate.per_second() }
+
+/// The frame on screen at a time, within the clip.
+pub fn Clip.frame_at(clip: Clip, seconds: f64) -> u64 {
+    std.num.min((seconds.max(0.0) * clip.frame_rate.per_second()).round().to_u64(), clip.frame_count - 1)
+}
+
+pub fn Clip.records_i_log(clip: Clip) -> bool { clip.recording.colour_mode == "I_Log" }
+
+/// The smallest halving of the lens pictures that still has the detail a view needs. Decoding more than that costs time and
+/// makes fine texture shimmer.
+pub fn Clip.decode_size(clip: Clip, pixels_per_degree: f64) -> u64 {
+    let lens_field_degrees = 200.0
+    let needed = pixels_per_degree * lens_field_degrees * 1.5
+    let size = clip.lens_px
+    while (size / 2).to_f64() >= needed && size % 32 == 0 { size /= 2 }
+    size
+}
+
+/// The lenses, for pictures decoded at `lens_px`. A picture made smaller shifts every pixel's centre a little.
+pub fn Clip.lenses(clip: Clip, lens_px: u64) -> [FisheyeLens; 2] {
+    let window_side = clip.recording.window_side
+    let lenses = [
+        FisheyeLens.from_calibration(clip.recording.calibration[0], window_side, lens_px.to_f64(), false),
+        FisheyeLens.from_calibration(clip.recording.calibration[1], window_side, lens_px.to_f64(), true),
+    ]
+    let centre_shift = (lens_px.to_f64() / clip.lens_px.to_f64() - 1.0) * 0.5
+    for i in 0..2 {
+        lenses[i].centre_x += centre_shift
+        lenses[i].centre_y += centre_shift
+    }
+    lenses
+}
+
+/// How the camera was turned while each lens read a frame.
+pub fn Clip.pose(clip: Clip, track: OrientationTrack, frame: u64) -> FramePose {
+    let still = NO_ROTATION.matrix()
+    let camera_from_world: [[Mat3; 9]; 2] = [[still; 9]; 2]
+    for side in 0..2 {
+        let times = clip.recording.frame_times[side].view_of()
+        let known = std.num.min(frame, std.num.max(times.len(), 1) - 1)
+        let middle = if times.len() > 0 { times[known] + clip.time_of(frame - known) } else { clip.time_of(frame) }
+        for row in 0..POSE_ROWS {
+            let share = row.to_f64() / (POSE_ROWS - 1).to_f64() - 0.5
+            camera_from_world[side][row] = track.at(middle + share * clip.recording.readout_seconds).inverse().matrix()
+        }
+    }
+    FramePose { camera_from_world }
+}
+
+/// The small `LRV_..._01_NNN.lrv` the camera saves beside each `VID_..._00_NNN.insv`: same lenses, same motion, quick to
+/// read. Looking uses it when it is there.
+pub fn proxy_beside(path: str) -> str needs { std.sys.Fs } { sibling(path, "VID", "00", ".insv", "LRV", "01", ".lrv") }
+
+/// The full-quality original beside a proxy. Rendering uses it when it is there.
+pub fn original_beside(path: str) -> str needs { std.sys.Fs } { sibling(path, "LRV", "01", ".lrv", "VID", "00", ".insv") }
+
+priv fn sibling(path: str, kind: str, digits: str, extension: str, other_kind: str, other_digits: str, other_extension: str) -> str needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? ""
+    let parts = name.split("_")
+    if parts.len() != 5 || parts[0] != kind || parts[3] != digits || !parts[4].ends_with(extension) { return path.clone() }
+    let number: view str = parts[4][..parts[4].len() - extension.len()]
+    let other = std.path.join(std.path.parent(path) ?? "", "${other_kind}_${parts[1]}_${parts[2]}_${other_digits}_${number}${other_extension}")
+    if std.sys.Fs.exists(other) ?? false { other } else { path.clone() }
+}
+
+priv fn video_streams(path: str) -> Vec<ProbeStream> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let report = run_tool(ffprobe_path(), [
+        "-v", "error", "-select_streams", "v", "-of", "json",
+        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,pix_fmt,color_range,color_space", path.clone(),
+    ])?
+    let probed: ProbeReport = std.json.decode(report) catch {
+        std.json.Bad { .. } => fail problem("ffprobe gave no readable answer about $path"),
+    }
+    probed.streams
+}
+
+priv fn parse_frame_rate(text: str) -> Option<FrameRate> {
+    let parts = text.split("/")
+    if parts.len() != 2 { return .None }
+    let frames = std.num.parse_u64(parts[0]) ?? 0
+    let seconds = std.num.parse_u64(parts[1]) ?? 0
+    if frames == 0 || seconds == 0 { return .None }
+    .Some(FrameRate { frames, seconds })
+}

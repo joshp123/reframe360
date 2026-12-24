@@ -1,0 +1,85 @@
+/// A shot: one virtual camera move over one clip, ready to draw at any frame.
+namespace reframe360
+
+pub struct Shot {
+    pub clip: Clip
+    pub track: OrientationTrack
+    pub grade: Option<Grade>
+}
+
+/// About how long the colour match between the lenses is averaged over.
+priv const COLOUR_SETTLE_SECONDS: f64 = 0.25
+
+/// Draws `count` frames from `first` through the camera path and encodes them with the clip's sound. Calls `report` with
+/// the number of frames done after each one, and returns it at the end.
+pub fn Shot.render(shot: Shot, path: CameraPath, first: u64, count: u64, width: u64, height: u64, output: str, report: u64 -> ()) -> u64 needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let writer = VideoWriter.create(output, width, height, shot.clip, first, count)?
+    match try shot.read_and_draw(path, first, count, width, height, mut writer, report) {
+        .Err(e) => {
+            VideoWriter.discard(move writer)
+            fail e
+        },
+        .Ok(frames) => {
+            VideoWriter.finish(move writer)?
+            frames
+        },
+    }
+}
+
+priv fn Shot.read_and_draw(shot: Shot, path: CameraPath, first: u64, count: u64, width: u64, height: u64, mut writer: VideoWriter, report: u64 -> ()) -> u64 needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
+    let lens_px = shot.clip.decode_size(View.pixels_per_degree(path.narrowest(), width))
+    let reader = FrameReader.open(shot.clip, first, count, lens_px)?
+    let drawn = try shot.draw_all(path, first, width, height, lens_px, mut reader, mut writer, report)
+    FrameReader.close(move reader)
+    drawn?
+}
+
+/// While one picture is drawn, the one before it is written and the next frame is read.
+priv fn Shot.draw_all(shot: Shot, path: CameraPath, first: u64, width: u64, height: u64, lens_px: u64, mut reader: FrameReader, mut writer: VideoWriter, report: u64 -> ()) -> u64 needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
+    let stitcher = Stitcher.new(shot.clip.lenses(lens_px))
+    let settle_frames = COLOUR_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
+    let frame = std.bytes.Bytes.new()
+    let next_frame = std.bytes.Bytes.new()
+    let picture = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let has_frame = reader.next(mut frame)?
+    while has_frame {
+        stitcher.match_colours(LensPictures { bytes: frame.view_of(), lens_px }, settle_frames)
+        scope {
+            let drawing = fork { shot.draw(stitcher, LensPictures { bytes: frame.view_of(), lens_px }, path, first + done, width, height) }
+            let written: Result<(), Problem> = if done > 0 { try writer.add(picture.view_of()) } else { .Ok(()) }
+            let read = try reader.next(mut next_frame)
+            picture = std.tasks.Task.join_ok(move drawing)
+            written?
+            has_frame = read?
+        }
+        std.mem.swap(mut frame, mut next_frame)
+        done += 1
+        report(done)
+    }
+    if done > 0 { writer.add(picture.view_of())? }
+    done
+}
+
+priv fn Shot.draw(shot: Shot, stitcher: Stitcher, pictures: LensPictures, path: CameraPath, frame: u64, width: u64, height: u64) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let picture = std.bytes.Bytes.zeroed(width * height * 6)
+    let view = View.through_camera(path.at(shot.clip.time_of(frame)), width, height)
+    stitcher.draw(pictures, view, shot.clip.pose(shot.track, frame), shot.grade, width, mut picture.slice_mut(0, picture.len()))
+    picture
+}
+
+/// Draws one still of a frame, as 16-bit red, green, blue.
+pub fn Shot.still(shot: Shot, frame: u64, view: View, pixels_per_degree: f64, width: u64, height: u64) -> std.bytes.Bytes needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
+    let lens_px = shot.clip.decode_size(pixels_per_degree)
+    let recorded = std.bytes.Bytes.new()
+    let reader = FrameReader.open(shot.clip, frame, 1, lens_px)?
+    let found = try reader.next(mut recorded)
+    FrameReader.close(move reader)
+    if !(found?) { fail problem("${shot.clip.path} has no picture at frame $frame") }
+    let pictures = LensPictures { bytes: recorded.view_of(), lens_px }
+    let stitcher = Stitcher.new(shot.clip.lenses(lens_px))
+    stitcher.match_colours(pictures, 1.0)
+    let picture = std.bytes.Bytes.zeroed(width * height * 6)
+    stitcher.draw(pictures, view, shot.clip.pose(shot.track, frame), shot.grade, width, mut picture.slice_mut(0, picture.len()))
+    picture
+}
