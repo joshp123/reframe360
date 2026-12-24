@@ -6,7 +6,7 @@
 namespace reframe360
 
 /// What the picture holds on to.
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
 @std.Json(rename_all: "lowercase")
 pub enum Hold {
     /// Level horizon, fixed compass direction.

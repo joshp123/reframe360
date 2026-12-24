@@ -7,6 +7,17 @@ pub struct Shot {
     pub grade: Option<Grade>
 }
 
+/// Reads a clip and works out how the camera was held. A `.cube` table at `lut_path` replaces the built-in colour.
+pub fn Shot.open(path: str, hold: Hold, follow_seconds: f64, grading: Grading, lut_path: Option<str>) -> Shot needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    let clip = Clip.open(path)?
+    let track = OrientationTrack.solve(clip.recording, hold, follow_seconds)
+    let grade: Option<Grade> = match lut_path {
+        .Some(table) => .Some(Grade.from_cube(table)?),
+        .None => if grading is .Auto && clip.records_i_log() { .Some(Grade.i_log()) } else { .None },
+    }
+    Shot { clip, track, grade }
+}
+
 /// About how long the colour match between the lenses is averaged over.
 priv const COLOUR_SETTLE_SECONDS: f64 = 0.25
 
@@ -27,7 +38,8 @@ pub fn Shot.render(shot: Shot, path: CameraPath, first: u64, count: u64, width: 
 }
 
 priv fn Shot.read_and_draw(shot: Shot, path: CameraPath, first: u64, count: u64, width: u64, height: u64, mut writer: VideoWriter, report: u64 -> ()) -> u64 needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
-    let lens_px = shot.clip.decode_size(View.pixels_per_degree(path.narrowest(), width))
+    let closest = View.through_camera(Aim { yaw: 0.0, pitch: 0.0, roll: 0.0, fov: path.narrowest() }, width, height)
+    let lens_px = shot.clip.decode_size(closest.pixels_per_degree())
     let reader = FrameReader.open(shot.clip, first, count, lens_px)?
     let drawn = try shot.draw_all(path, first, width, height, lens_px, mut reader, mut writer, report)
     FrameReader.close(move reader)
@@ -64,22 +76,37 @@ priv fn Shot.draw_all(shot: Shot, path: CameraPath, first: u64, width: u64, heig
 priv fn Shot.draw(shot: Shot, stitcher: Stitcher, pictures: LensPictures, path: CameraPath, frame: u64, width: u64, height: u64) -> std.bytes.Bytes needs { std.tasks.Tasks } {
     let picture = std.bytes.Bytes.zeroed(width * height * 6)
     let view = View.through_camera(path.at(shot.clip.time_of(frame)), width, height)
-    stitcher.draw(pictures, view, shot.clip.pose(shot.track, frame), shot.grade, width, mut picture.slice_mut(0, picture.len()))
+    stitcher.draw(pictures, view, shot.clip.pose(shot.track, frame), shot.grade, width, 1, mut picture.slice_mut(0, picture.len()))
     picture
 }
 
-/// Draws one still of a frame, as 16-bit red, green, blue.
-pub fn Shot.still(shot: Shot, frame: u64, view: View, pixels_per_degree: f64, width: u64, height: u64) -> std.bytes.Bytes needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
-    let lens_px = shot.clip.decode_size(pixels_per_degree)
-    let recorded = std.bytes.Bytes.new()
-    let reader = FrameReader.open(shot.clip, frame, 1, lens_px)?
-    let found = try reader.next(mut recorded)
-    FrameReader.close(move reader)
-    if !(found?) { fail problem("${shot.clip.path} has no picture at frame $frame") }
-    let pictures = LensPictures { bytes: recorded.view_of(), lens_px }
+/// Draws a still of each frame through its own view, as 16-bit red, green, blue.
+pub fn Shot.stills(shot: Shot, frames: [u64], views: [View], width: u64, height: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
+    let lens_px = shot.clip.decode_size(views[0].pixels_per_degree())
     let stitcher = Stitcher.new(shot.clip.lenses(lens_px))
-    stitcher.match_colours(pictures, 1.0)
-    let picture = std.bytes.Bytes.zeroed(width * height * 6)
-    stitcher.draw(pictures, view, shot.clip.pose(shot.track, frame), shot.grade, width, mut picture.slice_mut(0, picture.len()))
-    picture
+    let stills: Vec<Vec<u8>> = []
+    for recorded in read_single_frames(shot.clip, frames, lens_px)? {
+        let pictures = LensPictures { bytes: recorded, lens_px }
+        let i = stills.len()
+        let twice_as_fine = std.bytes.Bytes.zeroed(width * height * 24)
+        stitcher.match_colours(pictures, 1.0)
+        stitcher.draw(pictures, views[i], shot.clip.pose(shot.track, frames[i]), shot.grade, width * 2, 2, mut twice_as_fine.slice_mut(0, twice_as_fine.len()))
+        stills.push(averaged_by_twos(twice_as_fine.view_of(), width))
+    }
+    stills
+}
+
+/// Halves a picture that is twice `width` across, so that fine texture does not break up.
+priv fn averaged_by_twos(rgb48: [u8], width: u64) -> Vec<u8> {
+    let line = width * 12
+    let halved: Vec<u8> = Vec.with_capacity(rgb48.len() / 4)
+    for row in 0..rgb48.len() / line / 2 {
+        for i in 0..width * 3 {
+            let at = row * 2 * line + i / 3 * 12 + i % 3 * 2
+            let total = rgb48.load_u16_le(at).to_u32() + rgb48.load_u16_le(at + 6).to_u32()
+                + rgb48.load_u16_le(at + line).to_u32() + rgb48.load_u16_le(at + line + 6).to_u32()
+            halved.push_u16_le((total / 4).to_u16())
+        }
+    }
+    halved
 }

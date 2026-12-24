@@ -64,9 +64,21 @@ pub fn Clip.duration(clip: Clip) -> f64 { clip.time_of(clip.frame_count) }
 /// Seconds from the start of the clip to the start of a frame.
 pub fn Clip.time_of(clip: Clip, frame: u64) -> f64 { frame.to_f64() / clip.frame_rate.per_second() }
 
-/// The frame on screen at a time, within the clip.
-pub fn Clip.frame_at(clip: Clip, seconds: f64) -> u64 {
+/// The frame on screen at a time.
+pub fn Clip.frame_at(clip: Clip, seconds: f64) -> u64 fails { Problem } {
+    let slack = 0.1
+    if !(seconds >= -slack && seconds <= clip.duration() + slack) {
+        fail problem("the clip runs from 0 to ${hundredths(clip.duration())} s, so it shows nothing at ${hundredths(seconds)} s")
+    }
     std.num.min((seconds.max(0.0) * clip.frame_rate.per_second()).round().to_u64(), clip.frame_count - 1)
+}
+
+/// When the middle of a frame was exposed, by the camera's clock. `side` is 0 for the front lens and 1 for the back.
+pub fn Clip.exposed_at(clip: Clip, side: u64, frame: u64) -> f64 {
+    let times = clip.recording.frame_times[side].view_of()
+    if times.len() == 0 { return clip.time_of(frame) }
+    let known = std.num.min(frame, times.len() - 1)
+    times[known] + clip.time_of(frame - known)
 }
 
 pub fn Clip.records_i_log(clip: Clip) -> bool { clip.recording.colour_mode == "I_Log" }
@@ -101,9 +113,7 @@ pub fn Clip.pose(clip: Clip, track: OrientationTrack, frame: u64) -> FramePose {
     let still = NO_ROTATION.matrix()
     let camera_from_world: [[Mat3; 9]; 2] = [[still; 9]; 2]
     for side in 0..2 {
-        let times = clip.recording.frame_times[side].view_of()
-        let known = std.num.min(frame, std.num.max(times.len(), 1) - 1)
-        let middle = if times.len() > 0 { times[known] + clip.time_of(frame - known) } else { clip.time_of(frame) }
+        let middle = clip.exposed_at(side, frame)
         for row in 0..POSE_ROWS {
             let share = row.to_f64() / (POSE_ROWS - 1).to_f64() - 0.5
             camera_from_world[side][row] = track.at(middle + share * clip.recording.readout_seconds).inverse().matrix()
@@ -133,7 +143,7 @@ priv fn video_streams(path: str) -> Vec<ProbeStream> needs { std.sys.Process, st
         "-v", "error", "-select_streams", "v", "-of", "json",
         "-show_entries", "stream=width,height,r_frame_rate,nb_frames,pix_fmt,color_range,color_space", path.clone(),
     ])?
-    let probed: ProbeReport = std.json.decode(report) catch {
+    let probed: ProbeReport = std.json.decode(report.results) catch {
         std.json.Bad { .. } => fail problem("ffprobe gave no readable answer about $path"),
     }
     probed.streams

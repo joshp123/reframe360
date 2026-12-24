@@ -1,0 +1,64 @@
+/// A picture to draw stills, lines and text on.
+namespace reframe360
+
+pub struct Canvas { priv width: u64, priv height: u64, priv pixels: Vec<u8> }
+
+@derive(Copy)
+pub struct Ink { pub red: u8, pub green: u8, pub blue: u8 }
+
+pub const YELLOW: Ink = Ink { red: 255, green: 225, blue: 0 }
+pub const WHITE: Ink = Ink { red: 235, green: 240, blue: 245 }
+pub const RED: Ink = Ink { red: 255, green: 70, blue: 60 }
+
+priv const LETTER_SCALE: u64 = 2
+
+pub fn Canvas.new(width: u64, height: u64) -> Canvas { Canvas { width, height, pixels: [0 for _ in 0..width * height * 4] } }
+
+/// Copies a 16-bit red, green, blue still, `width` across.
+pub fn Canvas.place(mut canvas: Canvas, rgb48: [u8], width: u64, left: u64, top: u64) {
+    for i in 0..rgb48.len() / 6 {
+        let at = ((top + i / width) * canvas.width + left + i % width) * 4
+        for channel in 0..3 { canvas.pixels[at + channel] = rgb48[i * 6 + channel * 2 + 1] }
+    }
+}
+
+/// Two by two pixels, so that it still shows when the picture is seen smaller.
+pub fn Canvas.dot(mut canvas: Canvas, x: i64, y: i64, ink: Ink) {
+    for i in 0..4i64 { canvas.pixel(x + i % 2, y + i / 2, ink) }
+}
+
+pub fn Canvas.pixel(mut canvas: Canvas, x: i64, y: i64, ink: Ink) {
+    if x < 0 || y < 0 || x >= canvas.width.to_i64() || y >= canvas.height.to_i64() { return }
+    let at = (y.to_u64() * canvas.width + x.to_u64()) * 4
+    canvas.pixels[at] = ink.red
+    canvas.pixels[at + 1] = ink.green
+    canvas.pixels[at + 2] = ink.blue
+}
+
+/// Text with its top left corner at (left, top), cut off after `most_width` pixels.
+pub fn Canvas.write(mut canvas: Canvas, left: i64, top: i64, most_width: u64, text: str, ink: Ink) {
+    let letters: [u8] = text
+    let across = std.num.min(text_width(text), most_width)
+    for y in 0..GLYPH_HEIGHT * LETTER_SCALE {
+        for x in 0..across {
+            let column = x / LETTER_SCALE
+            if has_ink(letters[column / GLYPH_WIDTH], column % GLYPH_WIDTH, y / LETTER_SCALE) { canvas.pixel(left + x.to_i64(), top + y.to_i64(), ink) }
+        }
+    }
+}
+
+/// Text on a black patch, to be readable on any picture.
+pub fn Canvas.label(mut canvas: Canvas, left: i64, top: i64, text: str, ink: Ink) {
+    let width = text_width(text)
+    for y in 0..(GLYPH_HEIGHT * LETTER_SCALE).to_i64() {
+        for x in 0..width.to_i64() { canvas.pixel(left + x, top + y, Ink { red: 0, green: 0, blue: 0 }) }
+    }
+    canvas.write(left + 1, top + 1, width, text, ink)
+}
+
+pub fn text_width(text: str) -> u64 { text.len() * GLYPH_WIDTH * LETTER_SCALE }
+
+pub fn Canvas.jpeg(move canvas: Canvas) -> Vec<u8> fails { Problem } {
+    let picture = image.Image { w: canvas.width.to_u32(), h: canvas.height.to_u32(), pixels: canvas.pixels }
+    image.jpeg_encode(picture, 85) catch { _ => fail problem("the picture could not be encoded") }
+}

@@ -2,7 +2,7 @@
 namespace reframe360
 
 /// Where the virtual camera looks at one moment.
-@derive(Copy, std.Json, ToolSchema)
+@derive(Copy, std.Json, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct Keyframe {
     /// Seconds from the start of the clip.
@@ -19,9 +19,30 @@ pub struct Keyframe {
     pub ease: Ease = Ease.Smooth
 }
 
-@derive(Copy, Eq, Show, std.Json, ToolSchema)
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
 @std.Json(rename_all: "lowercase")
 pub enum Ease { Smooth, Linear }
+
+/// Keyframes as they are written down: a JSON list, on the command line too.
+@derive(std.Json)
+@std.Json(transparent)
+pub struct Keyframes { pub list: Vec<Keyframe> }
+
+impl ArgumentType for Keyframes { fn schema_members() -> str { ArgumentType.schema_members<Vec<Keyframe>>() } }
+
+impl cli.Value for Keyframes {
+    fn kind() -> cli.Kind { .One }
+    fn choices() -> Vec<str> { [] }
+    fn read(move texts: Vec<str>) -> Keyframes fails { cli.ValueError } {
+        std.json.decode(texts[0]) catch {
+            bad => fail cli.ValueError {
+                text: texts[0].clone()
+                expected: "a list such as [{\"t\":0,\"yaw\":-40},{\"t\":5,\"yaw\":20}]"
+                detail: what_does_not_fit(bad)
+            },
+        }
+    }
+}
 
 /// Where the virtual camera looks, in degrees.
 @derive(Copy)

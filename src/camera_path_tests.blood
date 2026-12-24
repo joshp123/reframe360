@@ -65,7 +65,7 @@ test "keyframes out of order are refused with the reason" {
 }
 
 test "the schema a model sees comes from the struct" {
-    let schema = ToolSchema.json_schema(Option<Keyframe>.None)
+    let schema = ArgumentType.schema_members<Keyframe>()
     assert schema.contains("\"required\":[\"t\",\"yaw\"]")
     assert schema.contains("\"enum\":[\"smooth\",\"linear\"]")
     assert schema.contains("Horizontal field of view")
