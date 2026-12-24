@@ -4,9 +4,9 @@ Lets an AI agent edit 360° video from Insta360 cameras, without Insta360 Studio
 
 The camera records in every direction at once. The agent looks around the recording, decides where a virtual camera should point at each moment, and gets back a normal video: steady, level, with the two lenses joined and the colour converted. It talks to agents over [MCP](https://modelcontextprotocol.io), and works from the command line too.
 
-[![The finished edit](docs/edit.jpg)](https://github.com/joshp123/reframe360/releases/latest/download/arch.mp4)
+[![Four moments of an edit made by an agent](docs/edit.jpg)](https://github.com/joshp123/reframe360/releases/latest/download/arch.mp4)
 
-*[Watch the edit](https://github.com/joshp123/reframe360/releases/latest/download/arch.mp4) (EDIT_LENGTH). Claude Opus 5.6 made it in EDIT_TIME from a folder of raw clips. It had no tools but this server, and one instruction: "Make me a landscape video of 15 to 20 seconds out of them, with me in it."*
+*[Watch the edit](https://github.com/joshp123/reframe360/releases/latest/download/arch.mp4) (19 seconds, here without its sound). Claude Opus 5.6 made it from five raw recordings in five minutes, rendering included. It had no other tools, and one instruction: "Make me a landscape video of 15 to 20 seconds out of them, with me in it."*
 
 ## How an agent works with it
 
