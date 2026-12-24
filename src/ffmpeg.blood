@@ -16,6 +16,18 @@ pub fn run_tool(program: str, move args: Vec<str>) -> Printed needs { std.sys.Pr
     Printed { results: done.stdout, remarks: done.stderr }
 }
 
+/// Runs a tool that reads `input`.
+pub fn feed_tool(program: str, move args: Vec<str>, input: str) needs { std.sys.Process } fails { Problem } {
+    let child = std.sys.spawn_stdin(command(program, move args)) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(program, kind),
+    }
+    let written = try std.sys.PipeChild.write_all(mut child, std.bytes.of_str(input))
+    let done = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => fail problem("$program did not finish: $kind"),
+    }
+    if !(done.status is .Code(0)) || written is .Err(_) { fail problem("$program failed: ${last_line(done.stderr)}") }
+}
+
 priv fn command(program: str, move args: Vec<str>) -> std.sys.Command {
     std.sys.Command { program: program.clone(), args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
 }

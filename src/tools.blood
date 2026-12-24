@@ -14,6 +14,8 @@ pub enum Tool {
     PreviewReframe(PreviewReframe)
     /// Renders a camera move through a 360 clip as a normal video, stabilised and with the clip's sound.
     ReframeClip(ReframeClip)
+    /// Joins rendered shots into one video, in the order given, with nothing encoded again.
+    JoinShots(JoinShots)
     /// Checks a finished edit: shows the frames just before and after each cut, a tenth of a second apart, and measures the loudness.
     InspectCuts(InspectCuts)
 }
@@ -127,6 +129,17 @@ pub struct ReframeClip {
 
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
+pub struct JoinShots {
+    /// The shots, in order: videos from reframe_clip, all of the same size and kind.
+    @cli.Command(positional: true)
+    pub input_paths: Vec<str>
+    /// The video to write, with the same ending as the shots.
+    @cli.Command(short: "o")
+    pub output_path: str
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
 pub struct InspectCuts {
     /// The finished video, in any format ffmpeg reads.
     @cli.Command(positional: true)
@@ -154,6 +167,7 @@ pub fn Tool.called(name: str, arguments: str) -> Tool fails { Problem } {
             "inspect_sphere" => Tool.InspectSphere(std.json.decode(arguments)?),
             "preview_reframe" => Tool.PreviewReframe(std.json.decode(arguments)?),
             "reframe_clip" => Tool.ReframeClip(std.json.decode(arguments)?),
+            "join_shots" => Tool.JoinShots(std.json.decode(arguments)?),
             "inspect_cuts" => Tool.InspectCuts(std.json.decode(arguments)?),
             _ => fail problem("there is no tool called $name"),
         }
@@ -185,6 +199,7 @@ pub fn Tool.output_path(tool: Tool) -> Option<str> {
         .InspectSphere(asked) => asked.output_path.clone(),
         .PreviewReframe(asked) => asked.output_path.clone(),
         .ReframeClip(asked) => .Some(asked.output_path.clone()),
+        .JoinShots(asked) => .Some(asked.output_path.clone()),
         .InspectCuts(asked) => asked.output_path.clone(),
     }
 }
@@ -196,6 +211,7 @@ pub fn Tool.run(tool: Tool, report: (u64, u64) -> ()) -> Reply needs { std.tasks
         .InspectSphere(asked) => inspect_sphere(asked)?,
         .PreviewReframe(asked) => preview_reframe(asked)?,
         .ReframeClip(asked) => return reframe_clip(asked, report)?,
+        .JoinShots(asked) => return join_shots(asked)?,
         .InspectCuts(asked) => inspect_cuts(asked)?,
     }
     if reply.picture is .Some(picture) && tool.output_path() is .Some(path) {

@@ -12,7 +12,7 @@ priv const INSTRUCTIONS: str = "Edit 360 footage from Insta360 cameras. The came
 2. inspect_sphere shows everything around the camera at several moments of a clip. Find the subject and read its yaw and pitch off the grid.
 3. preview_reframe shows frames of the move your keyframes make. Look at every one: is the subject where you want it, is the horizon in a good place, is anything in shot that should not be? Adjust the keyframes and preview again until all of them are right.
 4. reframe_clip renders the move at full quality.
-5. inspect_cuts checks an edit made from several shots.
+5. join_shots makes one video of several shots, and inspect_cuts checks how each cut looks.
 
 A subject that moves needs a keyframe about every second, each read off the sphere at that moment."
 
