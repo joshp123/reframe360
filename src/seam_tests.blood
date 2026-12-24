@@ -1,0 +1,45 @@
+namespace reframe360
+
+priv const LENS_PX: u64 = 640
+priv const LENS_SPACING: f64 = 0.033
+
+/// A simple fisheye that shows 100° to every side.
+priv fn plain_lens(faces_back: bool) -> FisheyeLens {
+    let middle = (LENS_PX - 1).to_f64() * 0.5
+    FisheyeLens {
+        mirror: 1.0, focal_x: 268.0, focal_y: 268.0, centre_x: middle, centre_y: middle, distortion: [0.0; 13], cover_scale: 1.0
+        lens_from_camera: Quat.about_y(if faces_back { PI } else { 0.0 }).matrix()
+    }
+}
+
+/// What both lenses record inside a patterned ball, `distance` metres away all around.
+priv fn inside_a_ball(distance: f64) -> Vec<u8> {
+    let bytes: Vec<u8> = [0 for _ in 0..lens_pictures_bytes(LENS_PX)]
+    for at in 0..LENS_PX * LENS_PX * 2 {
+        let column = at % (LENS_PX * 2)
+        let right = (column % LENS_PX).to_f64() - (LENS_PX - 1).to_f64() * 0.5
+        let down = (at / (LENS_PX * 2)).to_f64() - (LENS_PX - 1).to_f64() * 0.5
+        let from_centre = right.hypot(down).max(1.0e-9)
+        let angle = 2.0 * std.f64.atan2(from_centre, 268.0)
+        let side = if column < LENS_PX { 1.0 } else { -1.0 }
+        let ray = Vec3 { x: side * angle.sin() * right / from_centre, y: angle.sin() * down / from_centre, z: side * angle.cos() }
+        let lens_at = side * LENS_SPACING * 0.5
+        let reach = (distance * distance - lens_at * lens_at * (1.0 - ray.z * ray.z)).sqrt() - lens_at * ray.z
+        let seen = ray.scaled(reach).plus(Vec3 { x: 0.0, y: 0.0, z: lens_at }).scaled(1.0 / distance)
+        let pattern = (seen.x * 31.0 + 1.0).sin() + (seen.y * 37.0).sin() + (seen.z * 53.0 + seen.x * 11.0).sin()
+        std.bytes.store_u16_le_slice(mut bytes, at * 2, (32768.0 + 5000.0 * pattern).to_u16())
+    }
+    for at in LENS_PX * LENS_PX * 2..LENS_PX * LENS_PX * 3 { std.bytes.store_u16_le_slice(mut bytes, at * 2, 32768) }
+    bytes
+}
+
+test "the join finds how far apart the lenses see something near, and nothing for something far" {
+    for (distance, tolerance) in [(1.0f64, 0.003f64), (100.0, 0.002)] {
+        let seam = Seam.between([plain_lens(false), plain_lens(true)])
+        seam.compare(LensPictures { bytes: inside_a_ball(distance), lens_px: LENS_PX }, 1.0)
+        for step in 0..24 {
+            let found = seam.at((step.to_f64() / 24.0 * 2.0 - 1.0) * PI)
+            assert (found.apart - LENS_SPACING / distance).abs() < tolerance
+        }
+    }
+}
