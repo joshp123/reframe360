@@ -1,0 +1,7 @@
+/// The one way anything here fails.
+namespace reframe360
+
+/// What went wrong, in words the caller can act on.
+pub struct Problem { pub message: str }
+
+pub fn problem(move message: str) -> Problem { Problem { message } }

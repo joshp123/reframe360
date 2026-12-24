@@ -1,0 +1,117 @@
+/// Serves the tools to an AI agent over the Model Context Protocol: JSON-RPC messages, one to a line, on standard input
+/// and output.
+namespace reframe360
+
+/// Newest first. A client that asks for another one is offered the newest.
+priv const PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// What the agent is told before it sees any tool.
+priv const INSTRUCTIONS: str = "Edit 360 footage from Insta360 cameras. The camera recorded in every direction at once, so you decide afterwards where to look, by aiming a virtual camera with keyframes.
+
+1. list_clips shows what is in a folder.
+2. inspect_sphere shows everything around the camera at several moments of a clip. Find the subject and read its yaw and pitch off the grid.
+3. preview_reframe shows frames of the move your keyframes make. Look at every one: is the subject where you want it, is the horizon in a good place, is anything in shot that should not be? Adjust the keyframes and preview again until all of them are right.
+4. reframe_clip renders the move at full quality.
+5. join_shots makes one video of several shots, and inspect_cuts checks how each cut looks.
+
+A subject that moves needs a keyframe about every second, each read off the sphere at that moment."
+
+@derive(std.Json)
+priv struct Initialize { @std.Json(rename: "protocolVersion") protocol_version: str = "" }
+
+@derive(std.Json)
+priv struct ToolCall {
+    name: str
+    @std.Json(raw)
+    arguments: str = "{}"
+    @std.Json(rename: "_meta")
+    meta: CallMeta = CallMeta {}
+}
+
+@derive(std.Json)
+priv struct CallMeta { @std.Json(rename: "progressToken", raw) progress_token: str = "null" }
+
+@derive(std.Json)
+priv struct TextContent { r#type: str = "text", text: str }
+
+@derive(std.Json)
+priv struct ImageContent { r#type: str = "image", data: str, @std.Json(rename: "mimeType") mime_type: str = "image/jpeg" }
+
+pub fn serve_mcp() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let received = std.bytes.Bytes.new()
+    while true {
+        while std.bytes.find_byte_opt(received.view_of(), '\n') is .Some(line_ends) {
+            let answer = answer_message(received.view_range(0, line_ends))
+            received.consume(line_ends + 1)
+            if answer.len() > 0 {
+                answer.push_byte('\n')
+                std.sys.Stdio.write_out(answer.view_of())?
+            }
+        }
+        if std.sys.Stdio.read_in(mut received)? == 0 { return }
+    }
+}
+
+/// Empty when the message needs no answer.
+priv fn answer_message(line: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let answer = std.bytes.Bytes.new()
+    let incoming = jsonrpc.parse_incoming_bytes(line) catch {
+        jsonrpc.Error { code, message, .. } => {
+            jsonrpc.encode_error_into(.Null, jsonrpc.RpcError { code, message, data: .None }, mut answer)
+            return answer
+        },
+    }
+    match incoming {
+        .Single { item: .Request { request } } => {
+            try {
+                jsonrpc.encode_result_raw_into(request.id, answer_request(request.method, request.params ?? "{}")?, mut answer)?
+            } catch {
+                jsonrpc.RpcError { code, message, data } => jsonrpc.encode_error_into(request.id, jsonrpc.RpcError { code, message, data }, mut answer),
+                jsonrpc.Error { code, message, .. } => jsonrpc.encode_error_into(request.id, jsonrpc.RpcError { code, message, data: .None }, mut answer),
+            }
+        },
+        .Single { item: .Invalid { id, error } } => jsonrpc.encode_error_into(id, error, mut answer),
+        _ => (),
+    }
+    answer
+}
+
+priv fn answer_request(method: str, params: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { jsonrpc.RpcError } {
+    match method {
+        "initialize" => {
+            let asked: Initialize = std.json.decode(params) ?? Initialize {}
+            let version = if PROTOCOL_VERSIONS.any({ known => known == asked.protocol_version }) { asked.protocol_version } else { PROTOCOL_VERSIONS[0] }
+            "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"reframe360\",\"version\":\"$VERSION\"},\"instructions\":${std.json.encode(INSTRUCTIONS)}}"
+        },
+        "ping" => "{}",
+        "tools/list" => "{\"tools\":${ToolList.tools_json<Tool>()}}",
+        "tools/call" => {
+            let call: ToolCall = std.json.decode(params) catch {
+                bad => fail jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message: what_does_not_fit(bad), data: .None },
+            }
+            call_tool(call)
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}
+
+/// A tool that cannot do what was asked still answers, so that the model reads why and can try again.
+priv fn call_tool(call: ToolCall) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    try {
+        let reply = Tool.called(call.name, call.arguments)?.run({ done, total => report_progress(call.meta.progress_token, done, total) })?
+        let content = std.json.encode(TextContent { text: reply.facts })
+        if reply.picture is .Some(jpeg) {
+            content.push(",")
+            content.push(std.json.encode(ImageContent { data: std.enc.base64_str(jpeg, .Standard) }))
+        }
+        "{\"content\":[$content]}"
+    } catch {
+        Problem { message } => "{\"content\":[${std.json.encode(TextContent { text: message })}],\"isError\":true}",
+    }
+}
+
+/// Clients that sent a token hear about once a second how far a render is.
+priv fn report_progress(token: str, done: u64, total: u64) needs { std.sys.Stdio } {
+    if token == "null" || done % 10 != 0 && done != total { return }
+    let _ = try std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":$token,\"progress\":$done,\"total\":$total}}\n")
+}

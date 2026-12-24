@@ -1,0 +1,162 @@
+/// The tools for an edit made from several shots.
+namespace reframe360
+
+@derive(std.Json)
+priv struct JoinFacts { output_path: str, seconds: f64, cuts: Vec<f64> }
+
+/// What has to be the same for shots to follow each other in one video as they are: their picture, then their sound.
+@derive(Eq, std.Json)
+priv struct StreamFormat {
+    codec_name: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    pix_fmt: str = ""
+    r_frame_rate: str = ""
+    sample_rate: str = ""
+    channels: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ShotReport { streams: Vec<StreamFormat> = [], format: EditFormat = EditFormat {} }
+
+pub fn join_shots(asked: JoinShots) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if asked.input_paths.len() < 2 { fail problem("give two shots or more to join") }
+    let container = if asked.output_path.ends_with(".mp4") {
+        "mp4"
+    } else if asked.output_path.ends_with(".mov") {
+        "mov"
+    } else {
+        fail problem("output ${asked.output_path} must end in .mp4 or .mov, like the shots")
+    }
+    let first = probe_shot(asked.input_paths[0])?
+    let list = ""
+    let seconds: f64 = 0.0
+    let shot_ends: Vec<f64> = []
+    for path in asked.input_paths {
+        let shot = probe_shot(path)?
+        if shot.streams != first.streams {
+            fail problem("$path (${described(shot)}) does not match the first shot (${described(first)}). Render all shots alike")
+        }
+        let whole_path = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail problem("cannot find $path: $kind") }
+        list.push("file 'file:${whole_path.replace("'", "'\\''")}'\n")
+        seconds += std.num.parse_f64(shot.format.duration) ?? 0.0
+        shot_ends.push(hundredths(seconds))
+    }
+    make_folder_for(asked.output_path)?
+    let unfinished = "${asked.output_path}.part"
+    let joined = try feed_tool(ffmpeg_path(), [
+        "-v", "error", "-y", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe,fd", "-i", "pipe:0",
+        "-c", "copy", "-movflags", "+faststart", "-f", container, unfinished.clone(),
+    ], list)
+    if joined is .Err(_) { let _ = try std.sys.Fs.remove(unfinished) }
+    joined?
+    put_in_place(unfinished, asked.output_path)?
+    let facts = JoinFacts { output_path: asked.output_path.clone(), seconds: hundredths(seconds), cuts: shot_ends.slice(0, shot_ends.len() - 1) }
+    Reply { facts: std.json.encode(facts), picture: .None }
+}
+
+priv fn probe_shot(path: str) -> ShotReport needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let printed = run_tool(ffprobe_path(), [
+        "-v", "error", "-of", "json", "-show_entries",
+        "stream=codec_name,width,height,pix_fmt,r_frame_rate,sample_rate,channels:format=duration", path.clone(),
+    ])?
+    let report: ShotReport = std.json.decode(printed.results) catch { _ => fail problem("ffprobe gave no readable answer about $path") }
+    if report.streams.is_empty() || report.streams[0].width == 0 { fail problem("$path has no picture") }
+    report
+}
+
+priv fn described(shot: ShotReport) -> str {
+    let picture = shot.streams[0]
+    let sound = if shot.streams.len() > 1 { "${shot.streams[1].codec_name} sound" } else { "no sound" }
+    "${picture.width}x${picture.height}, ${picture.codec_name}, ${picture.r_frame_rate} frames per second, $sound"
+}
+
+/// Seconds from the cut to each frame shown. The one at 0 is the first of the new shot.
+priv const AROUND_THE_CUT: [f64; 6] = [-0.3, -0.2, -0.1, 0.0, 0.1, 0.2]
+/// Seeking a little early lands on the frame meant, in spite of rounding.
+priv const SEEK_EARLY: f64 = 0.005
+
+@derive(std.Json)
+priv struct EditFacts {
+    seconds: f64
+    width: u64
+    height: u64
+    cuts: Vec<f64>
+    @std.Json(omit_empty: true)
+    note: Option<str>
+    @std.Json(omit_empty: true)
+    loudness_lufs: Option<f64>
+    @std.Json(omit_empty: true)
+    true_peak_dbfs: Option<f64>
+}
+
+@derive(std.Json)
+priv struct EditReport { streams: Vec<EditStream> = [], format: EditFormat = EditFormat {} }
+
+@derive(std.Json)
+priv struct EditStream { codec_type: str = "", width: u64 = 0, height: u64 = 0 }
+
+@derive(std.Json)
+priv struct EditFormat { duration: str = "" }
+
+pub fn inspect_cuts(asked: InspectCuts) -> Reply needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let path = asked.input_path
+    let report = run_tool(ffprobe_path(), ["-v", "error", "-of", "json", "-show_entries", "stream=codec_type,width,height:format=duration", path.clone()])?
+    let probed: EditReport = std.json.decode(report.results) catch { _ => fail problem("ffprobe gave no readable answer about $path") }
+    let picture = probed.streams.find({ stream => stream.codec_type == "video" }) ?? fail problem("$path has no picture")
+    let has_sound = probed.streams.any { stream => stream.codec_type == "audio" }
+    let seconds = std.num.parse_f64(probed.format.duration) ?? 0.0
+    let measured = measure(path, has_sound)?
+    let cuts = if asked.times.is_empty() { numbers_after(measured.results, "lavfi.scd.time=") } else { asked.times.clone() }
+    let loudness = numbers_after(measured.remarks, "I:")
+    let peaks = numbers_after(measured.remarks, "Peak:")
+    let frames_per_cut = AROUND_THE_CUT.len()
+    let fits = Sheet.most_groups(frames_per_cut, picture.width, picture.height)
+    let shown = std.num.min(cuts.len(), fits)
+    let facts = EditFacts {
+        seconds: hundredths(seconds)
+        width: picture.width
+        height: picture.height
+        cuts: [hundredths(cut) for cut in cuts]
+        note: if cuts.is_empty() {
+            .Some("No cuts were found. If there are some, give their `times`.")
+        } else if shown < cuts.len() {
+            .Some("The sheet shows the first $shown cuts. Give the `times` of the others to see them.")
+        } else {
+            .None
+        }
+        loudness_lufs: if loudness.is_empty() { .None } else { .Some(loudness[loudness.len() - 1]) }
+        true_peak_dbfs: if peaks.is_empty() { .None } else { .Some(peaks[peaks.len() - 1]) }
+    }
+    if shown == 0 { return Reply { facts: std.json.encode(facts), picture: .None } }
+    let sheet = Sheet.new(shown * frames_per_cut, frames_per_cut, picture.width, picture.height)
+    let moments = [(cuts[i / frames_per_cut] + AROUND_THE_CUT[i % frames_per_cut]).clamp(0.0, seconds - 0.05) for i in 0..shown * frames_per_cut]
+    let stills = read_stills(path, [moment - SEEK_EARLY for moment in moments], sheet.tile_width, sheet.tile_height)?
+    for i in 0..stills.len() {
+        let is_new_shot = i % frames_per_cut == 3
+        sheet.put(i, stills[i], if is_new_shot { "CUT ${hundredths(moments[i])} s" } else { "${hundredths(moments[i])} s" })
+    }
+    Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
+}
+
+/// Runs through the whole video once, noting sudden changes of picture and how loud it is.
+priv fn measure(path: str, has_sound: bool) -> Printed needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let filters = "[0:v:0]scale=320:-2,scdet=threshold=10,metadata=print:key=lavfi.scd.time:file=-[v]"
+    if has_sound { filters.push(";[0:a:0]ebur128=peak=true:framelog=quiet[a]") }
+    let args: Vec<str> = ["-nostdin", "-v", "info", "-nostats", "-i", path.clone(), "-filter_complex", filters, "-map", "[v]"]
+    if has_sound { args.append_move(["-map", "[a]"]) }
+    args.append_move(["-f", "null", "-"])
+    run_tool(ffmpeg_path(), args)?
+}
+
+/// The number that follows a label, on every line that starts with it.
+priv fn numbers_after(text: str, label: str) -> Vec<f64> {
+    let numbers: Vec<f64> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.starts_with(label) { continue }
+        let words = trimmed[label.len()..].trim().split(" ")
+        if (try std.num.parse_f64(words[0])).ok() is .Some(number) { numbers.push(number) }
+    }
+    numbers
+}

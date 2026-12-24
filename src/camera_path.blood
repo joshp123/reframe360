@@ -1,0 +1,175 @@
+/// The virtual camera's move: where it looks at each moment, from a few keyframes.
+namespace reframe360
+
+/// Where the virtual camera looks at one moment.
+@derive(Copy, std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct Keyframe {
+    /// Seconds from the start of the clip.
+    pub t: f64
+    /// Degrees to the right of where the front lens faced in the first frame; negative is left. Between values within ±180 the camera takes the short way round; count past 180 to keep spinning (0 to 360 is one full turn).
+    pub yaw: f64
+    /// Degrees above the horizon; negative looks down.
+    pub pitch: f64 = 0.0
+    /// Degrees of tilt, clockwise.
+    pub roll: f64 = 0.0
+    /// Horizontal field of view in degrees. 40-100 looks like a normal lens, 120-180 like an ultra-wide, and 200-320 with pitch -90 makes a little planet.
+    pub fov: f64 = 80.0
+    /// How the move leaves this keyframe: `smooth`, the default, eases in and out; `linear` keeps a constant speed.
+    pub ease: Ease = Ease.Smooth
+}
+
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
+@std.Json(rename_all: "lowercase")
+pub enum Ease { Smooth, Linear }
+
+/// Keyframes as they are written down: a JSON list, on the command line too.
+@derive(std.Json)
+@std.Json(transparent)
+pub struct Keyframes { pub list: Vec<Keyframe> }
+
+impl ArgumentType for Keyframes { fn schema_members() -> str { ArgumentType.schema_members<Vec<Keyframe>>() } }
+
+impl cli.Value for Keyframes {
+    fn kind() -> cli.Kind { .One }
+    fn choices() -> Vec<str> { [] }
+    fn read(move texts: Vec<str>) -> Keyframes fails { cli.ValueError } {
+        std.json.decode(texts[0]) catch {
+            bad => fail cli.ValueError {
+                text: texts[0].clone()
+                expected: "a list such as [{\"t\":0,\"yaw\":-40},{\"t\":5,\"yaw\":20}]"
+                detail: what_does_not_fit(bad)
+            },
+        }
+    }
+}
+
+/// Where the virtual camera looks, in degrees.
+@derive(Copy)
+pub struct Aim { pub yaw: f64, pub pitch: f64, pub roll: f64, pub fov: f64 }
+
+pub fn Aim.direction(aim: Aim) -> Vec3 { Quat.about_y(radians(aim.yaw)).after(Quat.about_x(radians(aim.pitch))).apply(FORWARD) }
+
+/// A move that passes exactly through its keyframes, never overshoots them, and starts, stops and changes speed smoothly.
+pub struct CameraPath {
+    priv times: Vec<f64>
+    priv yaw: Vec<Knot>
+    priv pitch: Vec<Knot>
+    priv roll: Vec<Knot>
+    priv fov: Vec<Knot>
+}
+
+/// A value to pass through, with the speed on arriving and on leaving.
+@derive(Copy)
+priv struct Knot { value: f64, arriving: f64, leaving: f64 }
+
+pub fn CameraPath.through(keyframes: [Keyframe]) -> CameraPath fails { Problem } {
+    if keyframes.len() == 0 { fail problem("keyframes is empty: give at least one, such as {\"t\": 0, \"yaw\": 0}") }
+    for i in 0..keyframes.len() {
+        let k = keyframes[i]
+        if i > 0 && k.t <= keyframes[i - 1].t {
+            fail problem("keyframes must be in time order: t=${k.t} comes after t=${keyframes[i - 1].t}")
+        }
+        if k.fov < 5.0 || k.fov > 340.0 { fail problem("fov ${k.fov} at t=${k.t} is outside 5 to 340 degrees") }
+        if k.pitch < -90.0 || k.pitch > 90.0 { fail problem("pitch ${k.pitch} at t=${k.t} is outside -90 to 90 degrees") }
+    }
+    let times = [k.t for k in keyframes]
+    let easing = [k.ease for k in keyframes]
+    CameraPath {
+        yaw: knots(times, easing, shortest_turns([k.yaw for k in keyframes]))
+        pitch: knots(times, easing, [k.pitch for k in keyframes])
+        roll: knots(times, easing, shortest_turns([k.roll for k in keyframes]))
+        fov: knots(times, easing, [k.fov for k in keyframes])
+        times
+    }
+}
+
+pub fn CameraPath.starts_at(path: CameraPath) -> f64 { path.times[0] }
+
+pub fn CameraPath.ends_at(path: CameraPath) -> f64 { path.times[path.times.len() - 1] }
+
+/// The smallest field of view on the way.
+pub fn CameraPath.narrowest(path: CameraPath) -> f64 {
+    let least = path.fov[0].value
+    for knot in path.fov { least = least.min(knot.value) }
+    least
+}
+
+/// Holds the first and last keyframes outside the move.
+pub fn CameraPath.at(path: CameraPath, time: f64) -> Aim {
+    let after = path.times.view_of().partition_point { t => t <= time }
+    if after == 0 { return path.keyframe_aim(0) }
+    if after == path.times.len() { return path.keyframe_aim(after - 1) }
+    let start = path.times[after - 1]
+    let seconds = path.times[after] - start
+    let share = (time - start) / seconds
+    Aim {
+        yaw: glide(path.yaw[after - 1], path.yaw[after], seconds, share)
+        pitch: glide(path.pitch[after - 1], path.pitch[after], seconds, share)
+        roll: glide(path.roll[after - 1], path.roll[after], seconds, share)
+        fov: glide(path.fov[after - 1], path.fov[after], seconds, share)
+    }
+}
+
+priv fn CameraPath.keyframe_aim(path: CameraPath, i: u64) -> Aim {
+    Aim { yaw: path.yaw[i].value, pitch: path.pitch[i].value, roll: path.roll[i].value, fov: path.fov[i].value }
+}
+
+/// Unrolls angles so that crossing ±180 is a small step. An angle written beyond ±180 is taken as written.
+priv fn shortest_turns(angles: Vec<f64>) -> Vec<f64> {
+    let unrolled: Vec<f64> = [angles[0]]
+    for i in 1..angles.len() {
+        let step = angles[i] - angles[i - 1]
+        let written_beyond = angles[i].abs() > 180.0 || angles[i - 1].abs() > 180.0
+        let turns = if written_beyond { 0.0 } else { (step / 360.0).round() }
+        unrolled.push(unrolled[i - 1] + step - turns * 360.0)
+    }
+    unrolled
+}
+
+/// Speeds through each keyframe. A smooth move rests at its ends and wherever it turns back, and elsewhere passes through
+/// at a speed between those on either side (Fritsch and Butland's weighted harmonic mean).
+priv fn knots(times: [f64], easing: [Ease], values: Vec<f64>) -> Vec<Knot> {
+    let last = values.len() - 1
+    let slopes = [(values[i + 1] - values[i]) / (times[i + 1] - times[i]) for i in 0..last]
+    let knots: Vec<Knot> = Vec.with_capacity(values.len())
+    for i in 0..=last {
+        let linear_before = i > 0 && easing[i - 1] is .Linear
+        let linear_after = i < last && easing[i] is .Linear
+        let speed = 0.0
+        if linear_before {
+            speed = slopes[i - 1]
+        } else if linear_after {
+            speed = slopes[i]
+        } else if i > 0 && i < last && slopes[i - 1] * slopes[i] > 0.0 {
+            let before = times[i] - times[i - 1]
+            let after = times[i + 1] - times[i]
+            let mean = 3.0 * (before + after) / ((2.0 * after + before) / slopes[i - 1] + (after + 2.0 * before) / slopes[i])
+            speed = without_overshoot(without_overshoot(mean, slopes[i - 1]), slopes[i])
+        }
+        knots.push(Knot {
+            value: values[i]
+            arriving: if linear_before || i == 0 { speed } else { without_overshoot(speed, slopes[i - 1]) }
+            leaving: if linear_after { slopes[i] } else if i == last { speed } else { without_overshoot(speed, slopes[i]) }
+        })
+    }
+    knots
+}
+
+/// Beyond twice a segment's mean speed at both ends, the fifth-degree curve would have to run backwards in between.
+priv fn without_overshoot(speed: f64, segment_speed: f64) -> f64 {
+    if speed * segment_speed <= 0.0 { return 0.0 }
+    let limit = 2.0 * segment_speed.abs()
+    speed.clamp(-limit, limit)
+}
+
+/// The fifth-degree curve that leaves one knot and arrives at the next at their speeds, with no jump in acceleration at
+/// either. From rest to rest it is the classic smootherstep; at one constant speed it is a straight line.
+priv fn glide(start: Knot, end: Knot, seconds: f64, share: f64) -> f64 {
+    let leaving = start.leaving * seconds
+    let arriving = end.arriving * seconds
+    let rise = end.value - start.value - leaving
+    let gain = arriving - leaving
+    let cube = share * share * share
+    start.value + leaving * share + cube * ((10.0 * rise - 4.0 * gain) + share * ((7.0 * gain - 15.0 * rise) + share * (6.0 * rise - 3.0 * gain)))
+}

@@ -1,0 +1,141 @@
+/// A shot: one virtual camera move over one clip, ready to draw at any frame.
+namespace reframe360
+
+pub struct Shot {
+    pub clip: Clip
+    pub track: OrientationTrack
+    pub grade: Option<Grade>
+}
+
+/// Reads a clip and works out how the camera was held. A `.cube` table at `lut_path` replaces the built-in colour.
+pub fn Shot.open(path: str, hold: Hold, follow_seconds: f64, grading: Grading, lut_path: Option<str>) -> Shot needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if hold is .Follow && !(follow_seconds > 0.0) { fail problem("`follow_seconds` should be more than 0") }
+    let clip = Clip.open(path)?
+    let track = OrientationTrack.solve(clip.recording, hold, follow_seconds)
+    let grade: Option<Grade> = match lut_path {
+        .Some(table) => .Some(Grade.from_cube(table)?),
+        .None => if grading is .Auto && clip.records_i_log() { .Some(Grade.i_log()) } else { .None },
+    }
+    Shot { clip, track, grade }
+}
+
+/// Between two views the picture may move about this many pixels before the steps would show.
+priv const PIXELS_PER_VIEW: f64 = 2.5
+priv const MOST_VIEWS: f64 = 64.0
+
+/// What the virtual camera sees while its shutter is open around one frame: a single view unless it moves. A shutter
+/// angle of 180° is open for half of each frame, like a film camera's.
+pub fn Shot.views_during(shot: Shot, path: CameraPath, frame: u64, shutter_angle: f64, width: u64, height: u64) -> Vec<View> {
+    let open_seconds = shot.clip.time_of(1) * shutter_angle / 360.0
+    let opens = View.through_camera(shot.aim_at(path, frame, -0.5 * open_seconds), width, height)
+    let closes = View.through_camera(shot.aim_at(path, frame, 0.5 * open_seconds), width, height)
+    let furthest: f64 = 0.0
+    for (across, down) in [(0.5f64, 0.5f64), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let x = across * (width - 1).to_f64()
+        let y = down * (height - 1).to_f64()
+        furthest = furthest.max(angle_between(opens.direction(x, y), closes.direction(x, y)))
+    }
+    let count = (furthest * opens.pixels_per_degree() / PIXELS_PER_VIEW).ceil().clamp(1.0, MOST_VIEWS)
+    [View.through_camera(shot.aim_at(path, frame, ((i.to_f64() + 0.5) / count - 0.5) * open_seconds), width, height) for i in 0..count.to_u64()]
+}
+
+/// Where the virtual camera looks `later` seconds after a frame was recorded, as seen from that frame.
+pub fn Shot.aim_at(shot: Shot, path: CameraPath, frame: u64, later: f64) -> Aim {
+    let aim = path.at(shot.clip.time_of(frame) + later)
+    let recorded_at = shot.clip.exposed_at(0, frame)
+    aim.yaw += degrees(shot.track.held_heading(recorded_at + later) - shot.track.held_heading(recorded_at))
+    aim
+}
+
+/// About how long the agreement between the lenses is averaged over.
+priv const SEAM_SETTLE_SECONDS: f64 = 0.25
+
+/// Draws `count` frames from `first` through the camera path and encodes them with the clip's sound. Calls `report` with
+/// the number of frames done after each one.
+pub fn Shot.render(shot: Shot, path: CameraPath, shutter_angle: f64, first: u64, count: u64, width: u64, height: u64, output: str, report: u64 -> ()) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let is_rec709 = shot.grade is .Some(_) || !shot.clip.records_i_log()
+    let writer = VideoWriter.create(output, width, height, is_rec709, shot.clip, first, count)?
+    match try shot.read_and_draw(path, shutter_angle, first, count, width, height, mut writer, report) {
+        .Err(e) => {
+            VideoWriter.discard(move writer)
+            fail e
+        },
+        .Ok(_) => VideoWriter.finish(move writer)?,
+    }
+}
+
+priv fn Shot.read_and_draw(shot: Shot, path: CameraPath, shutter_angle: f64, first: u64, count: u64, width: u64, height: u64, mut writer: VideoWriter, report: u64 -> ()) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
+    let closest = View.through_camera(Aim { yaw: 0.0, pitch: 0.0, roll: 0.0, fov: path.narrowest() }, width, height)
+    let lens_px = shot.clip.decode_size(closest.pixels_per_degree())
+    let reader = FrameReader.open(shot.clip, first, count, lens_px)?
+    let drawn = try shot.draw_all(path, shutter_angle, first, count, width, height, lens_px, mut reader, mut writer, report)
+    FrameReader.close(move reader)
+    drawn?
+}
+
+/// While one picture is drawn, the one before it is written and the next frame is read.
+priv fn Shot.draw_all(shot: Shot, path: CameraPath, shutter_angle: f64, first: u64, count: u64, width: u64, height: u64, lens_px: u64, mut reader: FrameReader, mut writer: VideoWriter, report: u64 -> ()) needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
+    let stitcher = Stitcher.new(shot.clip.lenses(lens_px))
+    let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
+    let frame = std.bytes.Bytes.new()
+    let next_frame = std.bytes.Bytes.new()
+    let picture = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let has_frame = reader.next(mut frame)?
+    while has_frame {
+        stitcher.match_lenses(LensPictures { bytes: frame.view_of(), lens_px }, settle_frames)
+        scope {
+            let drawing = fork { shot.draw(stitcher, LensPictures { bytes: frame.view_of(), lens_px }, path, shutter_angle, first + done, width, height) }
+            let written: Result<(), Problem> = if done > 0 { try writer.add(picture.view_of()) } else { .Ok(()) }
+            let read = try reader.next(mut next_frame)
+            picture = std.tasks.Task.join_ok(move drawing)
+            written?
+            has_frame = read?
+        }
+        std.mem.swap(mut frame, mut next_frame)
+        done += 1
+        report(done)
+    }
+    if done < count { fail problem("only $done of the shot's $count frames could be read from ${shot.clip.path}") }
+    writer.add(picture.view_of())?
+}
+
+priv fn Shot.draw(shot: Shot, stitcher: Stitcher, pictures: LensPictures, path: CameraPath, shutter_angle: f64, frame: u64, width: u64, height: u64) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let picture = std.bytes.Bytes.zeroed(width * height * 6)
+    let views = shot.views_during(path, frame, shutter_angle, width, height)
+    stitcher.draw(pictures, views, shot.clip.pose(shot.track, frame), shot.grade, width, 1, mut picture.slice_mut(0, picture.len()))
+    picture
+}
+
+/// Draws a still of each frame through its own views, averaged, as 16-bit red, green, blue.
+pub fn Shot.stills(shot: Shot, frames: [u64], views: [Vec<View>], width: u64, height: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
+    let finest: f64 = 0.0
+    for during in views { finest = finest.max(during[0].pixels_per_degree()) }
+    let lens_px = shot.clip.decode_size(finest)
+    let stitcher = Stitcher.new(shot.clip.lenses(lens_px))
+    let stills: Vec<Vec<u8>> = []
+    for recorded in read_single_frames(shot.clip, frames, lens_px)? {
+        let pictures = LensPictures { bytes: recorded, lens_px }
+        let i = stills.len()
+        let twice_as_fine = std.bytes.Bytes.zeroed(width * height * 24)
+        stitcher.match_lenses(pictures, 1.0)
+        stitcher.draw(pictures, views[i], shot.clip.pose(shot.track, frames[i]), shot.grade, width * 2, 2, mut twice_as_fine.slice_mut(0, twice_as_fine.len()))
+        stills.push(averaged_by_twos(twice_as_fine.view_of(), width))
+    }
+    stills
+}
+
+/// Halves a picture that is twice `width` across, so that fine texture does not break up.
+priv fn averaged_by_twos(rgb48: [u8], width: u64) -> Vec<u8> {
+    let line = width * 12
+    let halved: Vec<u8> = Vec.with_capacity(rgb48.len() / 4)
+    for row in 0..rgb48.len() / line / 2 {
+        for i in 0..width * 3 {
+            let at = row * 2 * line + i / 3 * 12 + i % 3 * 2
+            let total = rgb48.load_u16_le(at).to_u32() + rgb48.load_u16_le(at + 6).to_u32()
+                + rgb48.load_u16_le(at + line).to_u32() + rgb48.load_u16_le(at + line + 6).to_u32()
+            halved.push_u16_le((total / 4).to_u16())
+        }
+    }
+    halved
+}

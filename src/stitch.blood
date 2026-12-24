@@ -1,0 +1,231 @@
+/// Turns one frame from the two lenses into the picture a view shows.
+///
+/// Every output pixel is looked up directly in the recorded picture, once: the view, the camera's motion, the sensor's
+/// row-by-row readout and the lens are combined into one position, so nothing is resampled twice. Positions are worked
+/// out at the corners of small cells and run straight between them, which is exact to a few hundredths of a pixel.
+namespace reframe360
+
+/// A decoded frame, with the front lens's square picture on the left and the back lens's on the right: a plane of
+/// brightness (Y), then a plane of colour pairs (Cb, Cr) at half the size, as 16-bit limited-range levels. This is ffmpeg's
+/// `p010le`, the form video hardware produces, so an 8K frame arrives without being converted on the way.
+@derive(Copy)
+pub struct LensPictures { pub bytes: [u8], pub lens_px: u64 }
+
+pub fn lens_pictures_bytes(lens_px: u64) -> u64 { lens_px * lens_px * 6 }
+
+/// How the camera was turned while each lens read this frame, at evenly spaced rows from the top to the bottom.
+@derive(Copy)
+pub struct FramePose { pub camera_from_world: [[Mat3; 9]; 2] }
+
+pub const POSE_ROWS: u64 = 9
+priv const CELL: u64 = 8
+/// Half the width of the band around the camera, 90° from both lenses, where one lens fades into the other.
+priv const BLEND_HALF_WIDTH: f64 = 0.0349
+/// What the lenses disagree about is put right where they meet, and less and less up to this far into each lens.
+priv const CORRECTION_FADE: f64 = 0.4363
+
+pub struct Stitcher { priv lenses: [FisheyeLens; 2], priv seam: Seam }
+
+/// What a lens contributes at a cell corner: position (u, v), weight, and colour shift (Y, Cb, Cr).
+@derive(Copy)
+priv struct Corner { front: simd<f32, 8>, back: simd<f32, 8> }
+
+pub fn Stitcher.new(lenses: [FisheyeLens; 2]) -> Stitcher { Stitcher { seam: Seam.between(lenses), lenses } }
+
+/// Brings the lenses into agreement for the next frame to be drawn. See `Seam.compare`.
+pub fn Stitcher.match_lenses(mut stitcher: Stitcher, pictures: LensPictures, settle_frames: f64) { stitcher.seam.compare(pictures, settle_frames) }
+
+/// Draws what the views show, averaged, as 16-bit red, green, blue, `width` across, into `out`. More than one view is
+/// what a moving camera sees while its shutter is open. `fineness` pixels are drawn for each pixel of the view in both
+/// directions.
+pub fn Stitcher.draw(stitcher: Stitcher, pictures: LensPictures, views: [View], pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, mut out: [u8]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, width * CELL * 6) { strip, mut rows =>
+        let light: Vec<simd<f32, 4>> = [std.simd.f32x4.splat(0.0) for _ in 0..rows.len() / 6]
+        for view in views { stitcher.add_strip(pictures, view, pose, grade, width, fineness, strip * CELL, mut light) }
+        let share = std.simd.f32x4.splat(1.0 / views.len().to_f32())
+        for i in 0..light.len() { store_rgb48((light[i] * share).sqrt(), mut rows, i * 6) }
+    }
+}
+
+/// Adds one view's light to a strip of the picture, a cell high. Squared levels stand for light: near enough to what a
+/// screen gives off for highlights to streak as they do in a real camera.
+priv fn Stitcher.add_strip(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, top: u64, mut light: Vec<simd<f32, 4>>) {
+    let height = light.len() / width
+    let cells = (width + CELL - 1) / CELL
+    let upper: Vec<Corner> = Vec.with_capacity(cells + 1)
+    let lower: Vec<Corner> = Vec.with_capacity(cells + 1)
+    let upper_y = place_in_view(top, fineness)
+    let lower_y = place_in_view(top + CELL, fineness)
+    for i in 0..=cells {
+        let x = place_in_view(i * CELL, fineness)
+        upper.push(stitcher.corner(view.direction(x, upper_y), pose, pictures.lens_px))
+        lower.push(stitcher.corner(view.direction(x, lower_y), pose, pictures.lens_px))
+    }
+    for cell in 0..cells {
+        let left = cell * CELL
+        let right = std.num.min(left + CELL, width)
+        let front_seen = seen(upper[cell].front, upper[cell + 1].front, lower[cell].front, lower[cell + 1].front)
+        let back_seen = seen(upper[cell].back, upper[cell + 1].back, lower[cell].back, lower[cell + 1].back)
+        for row in 0..height {
+            let down = std.simd.f32x8.splat(row.to_f32() / CELL.to_f32())
+            let front = mix8(upper[cell].front, lower[cell].front, down)
+            let back = mix8(upper[cell].back, lower[cell].back, down)
+            let eighth = std.simd.f32x8.splat(1.0 / CELL.to_f32())
+            let front_step = (mix8(upper[cell + 1].front, lower[cell + 1].front, down) - front) * eighth
+            let back_step = (mix8(upper[cell + 1].back, lower[cell + 1].back, down) - back) * eighth
+            for x in left..right {
+                let recorded = std.simd.f32x4.splat(0.0)
+                if front_seen { recorded = recorded + pictures.weighted(0, front) }
+                if back_seen { recorded = recorded + pictures.weighted(1, back) }
+                let colour = to_rgb(recorded)
+                if grade is .Some(table) { colour = table.apply(colour) }
+                colour = colour.clamp(0.0, 1.0)
+                light[row * width + x] = light[row * width + x] + colour * colour
+                front = front + front_step
+                back = back + back_step
+            }
+        }
+    }
+}
+
+priv fn place_in_view(pixel: u64, fineness: u64) -> f64 { (pixel.to_f64() + 0.5) / fineness.to_f64() - 0.5 }
+
+/// Finds a direction of the world in both lenses.
+priv fn Stitcher.corner(stitcher: Stitcher, direction: Vec3, pose: FramePose, lens_px: u64) -> Corner {
+    let middle = pose.camera_from_world[0][POSE_ROWS / 2].apply(direction)
+    let towards_front = middle.z.clamp(-1.0, 1.0).asin()
+    let front_weight = smooth_step((towards_front + BLEND_HALF_WIDTH) / (2.0 * BLEND_HALF_WIDTH))
+    let beside_band = towards_front.abs() < 2.0 * BLEND_HALF_WIDTH
+    let correction = (1.0 - smooth_step(towards_front.abs() / CORRECTION_FADE)) * 0.5
+    let seam = stitcher.seam.at(std.f64.atan2(middle.y, middle.x))
+    let shift = seam.colour * std.simd.f32x4.splat(correction.to_f32())
+    let nearer = seam.apart * correction
+    Corner {
+        front: stitcher.lens_corner(0, direction, -nearer, pose, lens_px, front_weight, beside_band, -shift)
+        back: stitcher.lens_corner(1, direction, nearer, pose, lens_px, 1.0 - front_weight, beside_band, shift)
+    }
+}
+
+/// The row a direction lands on decides when it was read, and so how the camera was turned: start from the middle of the
+/// readout and correct twice. `forwards` moves the direction towards the front of the camera, to where this lens saw it.
+priv fn Stitcher.lens_corner(stitcher: Stitcher, side: u64, direction: Vec3, forwards: f64, pose: FramePose, lens_px: u64, weight: f64, beside_band: bool, shift: simd<f32, 4>) -> simd<f32, 8> {
+    let lens = stitcher.lenses[side]
+    let turns = pose.camera_from_world[side]
+    let moved = Vec3 { x: 0.0, y: 0.0, z: forwards }
+    let (u, v) = lens.project(turns[POSE_ROWS / 2].apply(direction).plus(moved))
+    if weight > 0.0 || beside_band {
+        for _ in 0..2 {
+            let row = (v / lens_px.to_f64()).clamp(0.0, 1.0) * (POSE_ROWS - 1).to_f64()
+            let above = std.num.min(row.to_u64(), POSE_ROWS - 2)
+            let turn = turns[above].mix(turns[above + 1], row - above.to_f64())
+            let found = lens.project(turn.apply(direction).plus(moved))
+            u = found.0
+            v = found.1
+        }
+    }
+    std.simd.f32x8.from_array([u.to_f32(), v.to_f32(), weight.to_f32(), shift.lane(0), shift.lane(1), shift.lane(2), 0.0, 0.0])
+}
+
+priv fn smooth_step(x: f64) -> f64 {
+    let t = x.clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always)
+priv fn seen(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> bool {
+    a.lane(2) + b.lane(2) + c.lane(2) + d.lane(2) > 0.0
+}
+
+@inline(always)
+priv fn mix8(a: simd<f32, 8>, b: simd<f32, 8>, share: simd<f32, 8>) -> simd<f32, 8> { a + (b - a) * share }
+
+@inline(always)
+priv fn LensPictures.weighted(pictures: LensPictures, side: u64, at: simd<f32, 8>) -> simd<f32, 4> {
+    let shift = std.simd.f32x4.from_array([at.lane(3), at.lane(4), at.lane(5), 0.0])
+    (pictures.sample(side, at.lane(0), at.lane(1)) + shift) * std.simd.f32x4.splat(at.lane(2))
+}
+
+/// Y, Cb and Cr at a position of one lens's picture: Y along a Catmull-Rom curve, colour along a straight line.
+@inline(always)
+priv fn LensPictures.sample(pictures: LensPictures, side: u64, u: f32, v: f32) -> simd<f32, 4> {
+    let lens_px = pictures.lens_px
+    let bytes = pictures.bytes
+    let edge = (lens_px - 8).to_f32()
+    let x = u.clamp(2.0, edge)
+    let y = v.clamp(2.0, edge)
+    let column = x.to_u64()
+    let row = y.to_u64()
+    let across = catmull_rom(x - column.to_f32())
+    let down = catmull_rom(y - row.to_f32())
+    let line = lens_px * 4
+    let first = (row - 1) * line + (side * lens_px + column - 1) * 2
+    let mixed = levels(bytes, first) * std.simd.f32x8.splat(down.lane(0))
+        + levels(bytes, first + line) * std.simd.f32x8.splat(down.lane(1))
+        + levels(bytes, first + 2 * line) * std.simd.f32x8.splat(down.lane(2))
+        + levels(bytes, first + 3 * line) * std.simd.f32x8.splat(down.lane(3))
+    let luma = (mixed * across).reduce_add()
+    let colour_x = x * 0.5
+    let colour_y = y * 0.5 - 0.25
+    let colour_column = colour_x.to_u64()
+    let colour_row = colour_y.to_u64()
+    let pairs = lens_px * lens_px * 4 + colour_row * line + (side * lens_px + 2 * colour_column) * 2
+    let upper = levels(bytes, pairs)
+    let colour = upper + (levels(bytes, pairs + line) - upper) * std.simd.f32x8.splat(colour_y - colour_row.to_f32())
+    let share_x = colour_x - colour_column.to_f32()
+    std.simd.f32x4.from_array([
+        luma,
+        colour.lane(0) + (colour.lane(2) - colour.lane(0)) * share_x,
+        colour.lane(1) + (colour.lane(3) - colour.lane(1)) * share_x,
+        0.0,
+    ])
+}
+
+/// Y, Cb and Cr of the pixel at a position.
+@inline(always)
+pub fn LensPictures.nearest(pictures: LensPictures, side: u64, u: f32, v: f32) -> simd<f32, 4> {
+    let lens_px = pictures.lens_px
+    let edge = (lens_px - 1).to_f32()
+    let column = (u + 0.5).clamp(0.0, edge).to_u64()
+    let row = (v + 0.5).clamp(0.0, edge).to_u64()
+    let pair = lens_px * lens_px * 4 + (row / 2 * lens_px * 2 + side * lens_px + column / 2 * 2) * 2
+    std.simd.f32x4.from_array([
+        pictures.bytes.load_u16_le((row * lens_px * 2 + side * lens_px + column) * 2).to_f32(),
+        pictures.bytes.load_u16_le(pair).to_f32(),
+        pictures.bytes.load_u16_le(pair + 2).to_f32(),
+        0.0,
+    ])
+}
+
+/// Eight neighbouring levels. They are unsigned, so the sign the widening adds is masked off.
+@inline(always)
+priv fn levels(bytes: [u8], at: u64) -> simd<f32, 8> {
+    (std.simd.i32x8.widen_i16(std.simd.i16x8.load(bytes, at)) & std.simd.i32x8.splat(65535)).to_f32()
+}
+
+@inline(always)
+priv fn catmull_rom(t: f32) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        ((1.0 - 0.5 * t) * t - 0.5) * t,
+        (1.5 * t - 2.5) * t * t + 1.0,
+        ((2.0 - 1.5 * t) * t + 0.5) * t,
+        (0.5 * t - 0.5) * t * t,
+        0.0, 0.0, 0.0, 0.0,
+    ])
+}
+
+/// Limited-range BT.709 levels to red, green and blue from 0 to 1.
+@inline(always)
+pub fn to_rgb(recorded: simd<f32, 4>) -> simd<f32, 4> {
+    let y = (recorded.lane(0) - 4096.0) / 56064.0
+    let cb = (recorded.lane(1) - 32768.0) / 57344.0
+    let cr = (recorded.lane(2) - 32768.0) / 57344.0
+    std.simd.f32x4.from_array([y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb, 0.0])
+}
+
+@inline(always)
+pub fn store_rgb48(colour: simd<f32, 4>, mut rows: [u8], at: u64) {
+    let levels16 = (colour.clamp(0.0, 1.0) * std.simd.f32x4.splat(65535.0) + std.simd.f32x4.splat(0.5)).to_i32()
+    std.bytes.store_u16_le_slice(mut rows, at, levels16.lane(0).to_u16())
+    std.bytes.store_u16_le_slice(mut rows, at + 2, levels16.lane(1).to_u16())
+    std.bytes.store_u16_le_slice(mut rows, at + 4, levels16.lane(2).to_u16())
+}

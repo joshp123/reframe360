@@ -1,0 +1,185 @@
+/// Makes the two lenses agree where they meet.
+///
+/// The lenses sit 33 mm apart, so along the seam between them they see anything near from two sides, and their colours
+/// differ a little. For each frame this compares a strip of both pictures all the way around, and finds how far apart the
+/// same thing lies in them and how different its colour is. The stitcher then moves and colours both halfway to each other.
+namespace reframe360
+
+/// What to change on either side of the seam. Half of each belongs to each lens.
+@derive(Copy)
+pub struct Disagreement {
+    /// How much further forward the back lens sees things than the front lens does, in radians: 0 for anything far away.
+    pub apart: f64
+    /// Front minus back, in recorded levels of Y, Cb and Cr.
+    pub colour: simd<f32, 4>
+}
+
+priv const STEPS: u64 = 120
+priv const COLUMNS: u64 = 4
+/// The strip runs across the seam in rows this many radians high, about the width of a proxy's pixel.
+priv const ROW_HEIGHT: f64 = 0.0024
+/// Rows on either side that are compared.
+priv const REACH: u64 = 14
+/// How many rows apart a match may lie, beyond `FEWEST`: up to 5°, which something 40 cm away shows.
+priv const CHOICES: u64 = 40
+priv const FEWEST: i64 = -3
+priv const ROWS: u64 = 71
+
+/// What it costs to jump by one row from one step to the next, against a perfect match (0) and no match at all (1).
+priv const JUMP_COST: f32 = 0.05
+priv const MOST_JUMP_COST: f32 = 0.35
+/// Without anything to go by, things are far away.
+priv const DISTANCE_COST: f32 = 0.004
+/// Below about this much variation, in recorded levels, there is nothing to match.
+priv const FAINT_TEXTURE: f32 = 250.0
+
+pub struct Seam {
+    /// Where the front lens (u, v) and the back lens (u, v) see each spot of the strip.
+    priv spots: Vec<[f32; 4]>
+    priv found: Vec<Disagreement>
+}
+
+pub fn Seam.between(lenses: [FisheyeLens; 2]) -> Seam {
+    let spots: Vec<[f32; 4]> = Vec.with_capacity(STEPS * COLUMNS * ROWS)
+    for column in 0..STEPS * COLUMNS {
+        let around = 2.0 * PI * ((column.to_f64() + 0.5) / COLUMNS.to_f64() - 0.5) / STEPS.to_f64()
+        for row in 0..ROWS {
+            let height = (row.to_f64() - (ROWS / 2).to_f64()) * ROW_HEIGHT
+            let direction = Vec3 { x: height.cos() * around.cos(), y: height.cos() * around.sin(), z: height.sin() }
+            let (front_u, front_v) = lenses[0].project(direction)
+            let (back_u, back_v) = lenses[1].project(direction)
+            spots.push([front_u.to_f32(), front_v.to_f32(), back_u.to_f32(), back_v.to_f32()])
+        }
+    }
+    Seam { spots, found: [] }
+}
+
+/// Compares the lenses in one frame. Successive frames of a shot are averaged over about `settle_frames`, so that the
+/// seam follows what moves past it without trembling.
+pub fn Seam.compare(mut seam: Seam, pictures: LensPictures, settle_frames: f64) {
+    let front = [pictures.nearest(0, spot[0], spot[1]) for spot in seam.spots]
+    let back = [pictures.nearest(1, spot[2], spot[3]) for spot in seam.spots]
+    let costs: Vec<f32> = Vec.with_capacity(STEPS * CHOICES)
+    for step in 0..STEPS {
+        for choice in 0..CHOICES { costs.push(mismatch(front, back, step, choice)) }
+    }
+    let first = seam.found.len() == 0
+    let share = if first { 1.0 } else { 1.0 / settle_frames.max(1.0) }
+    let measured: Vec<Disagreement> = Vec.with_capacity(STEPS)
+    let choices = smoothest_round(costs)
+    for step in 0..STEPS {
+        let refined = refined_choice(costs, step, choices[step])
+        measured.push(Disagreement { apart: (refined + FEWEST.to_f64()) * ROW_HEIGHT, colour: colour_apart(front, back, step, choices[step]) })
+    }
+    for step in 0..STEPS {
+        let around = measured[step]
+        around.colour = std.simd.f32x4.splat(0.0)
+        for offset in 0..7 {
+            let weight: f32 = 4.0 - (offset.to_f32() - 3.0).abs()
+            around.colour = around.colour + measured[(step + STEPS + offset - 3) % STEPS].colour * std.simd.f32x4.splat(weight / 16.0)
+        }
+        if first {
+            seam.found.push(around)
+        } else {
+            let before = seam.found[step]
+            seam.found[step] = Disagreement {
+                apart: before.apart + (around.apart - before.apart) * share
+                colour: before.colour + (around.colour - before.colour) * std.simd.f32x4.splat(share.to_f32())
+            }
+        }
+    }
+}
+
+/// The disagreement at an angle around the seam, in radians from -PI to PI.
+pub fn Seam.at(seam: Seam, around: f64) -> Disagreement {
+    if seam.found.len() == 0 { return Disagreement { apart: 0.0, colour: std.simd.f32x4.splat(0.0) } }
+    let turn = around / (2.0 * PI)
+    let place = (if turn < 0.0 { turn + 1.0 } else { turn }) * STEPS.to_f64()
+    let step = place.to_u64()
+    let here = seam.found[step % STEPS]
+    let next = seam.found[(step + 1) % STEPS]
+    let share = place - step.to_f64()
+    Disagreement {
+        apart: here.apart + (next.apart - here.apart) * share
+        colour: here.colour + (next.colour - here.colour) * std.simd.f32x4.splat(share.to_f32())
+    }
+}
+
+/// The rows of the front and back strips that show the same height, when a match lies `choice` rows beyond `FEWEST` apart.
+@inline(always)
+priv fn rows_apart(choice: u64) -> (u64, u64) {
+    let apart = choice.to_i64() + FEWEST
+    let to_front = (apart + 100) / 2 - 50
+    ((((ROWS / 2 - REACH).to_i64()) - to_front).to_u64(), (((ROWS / 2 - REACH).to_i64()) + apart - to_front).to_u64())
+}
+
+/// How little the strips look alike at one step: 0 for the same pattern, 1 for none in common.
+priv fn mismatch(front: [simd<f32, 4>], back: [simd<f32, 4>], step: u64, choice: u64) -> f32 {
+    let (front_row, back_row) = rows_apart(choice)
+    let samples = (COLUMNS * (2 * REACH + 1)).to_f32()
+    let sums = std.simd.f32x4.splat(0.0)
+    let product: f32 = 0.0
+    for column in step * COLUMNS..(step + 1) * COLUMNS {
+        for row in 0..2 * REACH + 1 {
+            let f = front[column * ROWS + front_row + row].lane(0) - 32768.0
+            let b = back[column * ROWS + back_row + row].lane(0) - 32768.0
+            sums = sums + std.simd.f32x4.from_array([f, b, f * f, b * b])
+            product += f * b
+        }
+    }
+    let front_mean = sums.lane(0) / samples
+    let back_mean = sums.lane(1) / samples
+    let front_variation = sums.lane(2) / samples - front_mean * front_mean
+    let back_variation = sums.lane(3) / samples - back_mean * back_mean
+    let faint = FAINT_TEXTURE * FAINT_TEXTURE
+    let alike = (product / samples - front_mean * back_mean) / ((front_variation + faint) * (back_variation + faint)).sqrt()
+    1.0 - alike.max(0.0) + DISTANCE_COST * (choice.to_i64() + FEWEST).abs().to_f32()
+}
+
+/// The choice at each step that together match best without jumping about. Going round twice joins the ends.
+priv fn smoothest_round(costs: [f32]) -> Vec<u64> {
+    let totals: Vec<f32> = [0.0 for _ in 0..CHOICES]
+    let came_from: Vec<u64> = Vec.with_capacity(2 * STEPS * CHOICES)
+    for step in 0..2 * STEPS {
+        let next: Vec<f32> = Vec.with_capacity(CHOICES)
+        for choice in 0..CHOICES {
+            let best = 0u64
+            let least: f32 = 1.0e30
+            for before in 0..CHOICES {
+                let jump = if before > choice { before - choice } else { choice - before }
+                let total = totals[before] + (JUMP_COST * jump.to_f32()).min(MOST_JUMP_COST)
+                if total < least { least = total; best = before }
+            }
+            came_from.push(best)
+            next.push(least + costs[step % STEPS * CHOICES + choice])
+        }
+        totals = next
+    }
+    let choice = 0u64
+    for i in 1..CHOICES { if totals[i] < totals[choice] { choice = i } }
+    let chosen: Vec<u64> = [0 for _ in 0..STEPS]
+    for back in 0..STEPS + STEPS / 2 {
+        let step = 2 * STEPS - 1 - back
+        if back >= STEPS / 2 { chosen[step % STEPS] = choice }
+        choice = came_from[step * CHOICES + choice]
+    }
+    chosen
+}
+
+/// Between rows, where a parabola through the neighbouring costs is lowest.
+priv fn refined_choice(costs: [f32], step: u64, choice: u64) -> f64 {
+    if choice == 0 || choice + 1 == CHOICES { return choice.to_f64() }
+    let at = step * CHOICES + choice
+    let bend = costs[at - 1] - 2.0 * costs[at] + costs[at + 1]
+    if bend <= 1.0e-6 { return choice.to_f64() }
+    choice.to_f64() + (0.5 * (costs[at - 1] - costs[at + 1]) / bend).clamp(-0.5, 0.5).to_f64()
+}
+
+priv fn colour_apart(front: [simd<f32, 4>], back: [simd<f32, 4>], step: u64, choice: u64) -> simd<f32, 4> {
+    let (front_row, back_row) = rows_apart(choice)
+    let total = std.simd.f32x4.splat(0.0)
+    for column in step * COLUMNS..(step + 1) * COLUMNS {
+        for row in 0..2 * REACH + 1 { total = total + front[column * ROWS + front_row + row] - back[column * ROWS + back_row + row] }
+    }
+    total * std.simd.f32x4.splat(1.0 / (COLUMNS * (2 * REACH + 1)).to_f32())
+}

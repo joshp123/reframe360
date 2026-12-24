@@ -1,85 +1,130 @@
 # reframe360
 
-An MCP server and CLI for reframing raw Insta360 X6/X5/X4 360° footage (`.lrv` proxies and 8K `.insv` originals) directly from dual-fisheye video—with 1000 Hz IMU horizon lock, rolling-shutter compensation, and DaVinci Resolve Fusion export.
+Lets an AI agent edit 360° video from Insta360 cameras, without Insta360 Studio.
 
-Built so AI agents (or scripts) can inspect a 360° sphere visually, choose camera moves, render stabilized 16:9 or 9:16 shots, and hand keyframes to DaVinci Resolve without clicking through Insta360 Studio.
+The camera records in every direction at once. The agent looks around the recording, decides where a virtual camera should point at each moment, and gets back a normal video: steady, level, with the two lenses joined and the colour converted. It talks to agents over [MCP](https://modelcontextprotocol.io), and works from the command line too.
 
-## What it does
+[![Four moments of an edit made by an agent](docs/edit.jpg)](https://github.com/joshp123/reframe360/releases/download/v0.3.0/arch.mp4)
 
-- **Factory MEI dual-fisheye stitching (`insta360_meta.py`):** Reads the Insta360 v3 binary trailer (`offset_v3`), extracts both lenses' 56-token MEI calibration and extrinsics, and raycasts rectilinear frames straight from both fisheye sensors in one pass. Uses symmetric overlap gain matching and 3-level Laplacian pyramid blending to avoid hard stitch seams.
-- **1000 Hz IMU horizon lock + rolling shutter:** Reads the embedded 1000 Hz 6-DOF IMU stream (Record `0x03`), exact per-frame exposure timestamps (Records `0x04` and `0x0c`), and vertical readout time (protobuf field 25). Uses centrifugal-gated zero-phase gravity leveling (resistant to fast selfie-stick swings) and 8-band per-row rolling shutter compensation. Supports `world` (locked heading) and `follow` (smooth yaw glide) modes.
-- **Visual sphere scouting (`inspect_sphere`):** Renders a horizon-locked equirectangular contact sheet with yaw, pitch, and dual-lens seam overlays, plus an optional rectilinear crop-box preview of proposed keyframes. Over MCP, returns the contact sheet inline as an image.
-- **Keyframed reframing (`reframe_clip`):** Smooth camera moves using C2 smootherstep (2 keyframes) or monotone cubic PCHIP with optional Gaussian trajectory smoothing (3+ keyframes). Supports `.cube` 3D LUTs (such as Insta360's official `I-Log` to Rec.709 LUT) or a built-in Rec.2020-aware I-Log preview grade.
-- **DaVinci Resolve Fusion export (`export_resolve_fusion`):** Writes a Resolve Fusion `.setting` macro (`SphereMap` → `Shape3D` → `Camera3D` → `Renderer3D` with `BezierSpline` keyframes) for GPU-accelerated finishing.
-- **0.1-second cut QC (`inspect_cuts`):** Generates 10 fps filmstrips (`-0.3s` to `+0.3s`) around cut boundaries and checks EBU R128 loudness (`ebur128`).
+*[Watch the edit](https://github.com/joshp123/reframe360/releases/download/v0.3.0/arch.mp4) (19 seconds, here without its sound and with two passers-by blurred). Claude Opus 5.6 made it from five raw recordings in five minutes, rendering included. It had no other tools, and one instruction: "Make me a landscape video of 15 to 20 seconds out of them, with me in it."*
 
-## Requirements
+## How an agent works with it
 
-- Python 3.10+
-- `ffmpeg` and `ffprobe` on `PATH` (or set `FFMPEG` / `FFPROBE` environment variables)
+**1. It looks around.** `inspect_sphere` lays the whole sphere flat, with the horizon level and a grid of yaw and pitch, so the agent can read off where things are. Yellow is the framing it has in mind, and red dots mark where the two lenses meet.
 
-## MCP setup
+![The whole sphere at two moments, with a planned framing](docs/sphere.jpg)
 
-Run directly with `uvx` (zero manual install):
+**2. It tries a camera move.** `preview_reframe` shows frames of the move in about a second.
+
+![Six frames of a camera move](docs/preview.jpg)
+
+**3. It renders.** `reframe_clip` draws the move from the full 8K recording. The picture stays steady and level whatever the camera did. Here the stick is spun at 850° a second: on the left as recorded, on the right as rendered.
+
+![The same two seconds, spinning as recorded and still as rendered](docs/spin.gif)
+
+## Install
+
+You need [ffmpeg](https://ffmpeg.org/download.html) 5.1 or newer on your `PATH`. Then download reframe360 for your machine: `macos-arm64`, `linux-x86_64` or `linux-arm64`.
+
+```sh
+curl -L https://github.com/joshp123/reframe360/releases/latest/download/reframe360-macos-arm64.tar.gz | tar -xz
+./reframe360 --help
+```
+
+Add it to your agent as an MCP server. In Claude Code:
+
+```sh
+claude mcp add reframe360 -- /path/to/reframe360 mcp
+```
+
+Other clients take the same command in their settings:
 
 ```json
-{
-  "mcpServers": {
-    "reframe360": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "git+https://github.com/joshp123/reframe360",
-        "reframe360-mcp"
-      ]
-    }
-  }
-}
+{ "mcpServers": { "reframe360": { "command": "/path/to/reframe360", "args": ["mcp"] } } }
 ```
 
-Or install into a Python environment and point your MCP client at `reframe360-mcp`:
+A long 4K shot can take minutes to render, and some clients give up on a tool sooner. In Codex, raise `tool_timeout_sec` for this server.
 
-```bash
-pip install git+https://github.com/joshp123/reframe360
-```
+### Coming from v0.2.0
 
-### MCP tools
+The Python version stays available as `git+https://github.com/joshp123/reframe360@v0.2.0`. It is also the one for Windows and Intel Macs, which have no download here. If your setup installs the repository without that `@v0.2.0`, add it or switch to the download above.
 
-| Tool | Purpose |
+The server is now started with `reframe360 mcp`. `yaw_smooth` is called `follow_seconds`, `no_stab` is `mode: camera`, `aspect` is `width` and `height`, and `ease` is `smooth` or `linear`.
+
+## Tools
+
+| Tool | What it does |
 | --- | --- |
-| `inspect_clip_metadata` | Camera model, resolution, layout (`side_by_side` / `dual_track`), fps, duration, IMU rate, rolling shutter ms |
-| `inspect_sphere` | Horizon-locked equirectangular contact sheet with yaw/pitch/seam grid + optional keyframe crop box (returns inline JPEG) |
-| `reframe_clip` | Render stabilized rectilinear 16:9 or 9:16 MP4 directly from `.lrv` or `.insv` |
-| `export_resolve_fusion` | Export a DaVinci Resolve Fusion `.setting` macro with `BezierSpline` camera keyframes |
-| `inspect_cuts` | Render 0.1s cut-boundary strips and EBU R128 loudness summary (returns inline JPEGs) |
+| `list_clips` | Finds the 360 clips in a folder and shows the first moment of each |
+| `inspect_sphere` | Shows everything around the camera at several moments, with a yaw and pitch grid |
+| `preview_reframe` | Shows frames of a planned camera move |
+| `reframe_clip` | Renders the move: `.mp4` for sharing, or 10-bit ProRes `.mov` for editing in Resolve and the like |
+| `join_shots` | Joins rendered shots into one video |
+| `inspect_cuts` | Shows the frames around every cut in a finished video, and measures its loudness |
 
-## CLI usage
+The command line has the same tools with the same arguments, and `reframe360 <tool> --help` explains them:
 
-```bash
-# 1. Read clip metadata and IMU/calibration info
-reframe360 clip-info clip.lrv
-
-# 2. Render a horizon-locked 360° sphere sheet with yaw/pitch/seam grid
-reframe360 inspect-sphere clip.lrv sphere.jpg --count 6
-
-# 3. Preview proposed keyframes as a rectilinear crop box on the sphere
-reframe360 inspect-sphere clip.lrv sphere_check.jpg \
-  --keyframes '[{"t":1.0,"yaw":118,"pitch":-4,"fov":86},{"t":7.0,"yaw":148,"pitch":2,"fov":78}]'
-
-# 4. Render a seamless 16:9 (or 9:16) stabilized clip
-reframe360 reframe clip.lrv out.mp4 \
-  --keyframes '[{"t":1.0,"yaw":118,"pitch":-4,"fov":86},{"t":7.0,"yaw":148,"pitch":2,"fov":78}]' \
-  --width 1280 --height 720 --mode world --lut X6_I-Log_To_Rec.709.cube
-
-# 5. Export a DaVinci Resolve Fusion comp
-reframe360 export-resolve \
-  '[{"t":1.0,"yaw":118,"pitch":-4,"fov":86},{"t":7.0,"yaw":148,"pitch":2,"fov":78}]' \
-  move.setting --fps 25 --width 1920 --height 1080
-
-# 6. Inspect cut boundaries at 0.1s resolution + EBU R128 loudness
-reframe360 inspect-cuts final.mp4 qc_dir/
+```sh
+reframe360 list-clips DCIM/Camera01 -o clips.jpg
+reframe360 inspect-sphere clip.insv -t 2,4,6 -o sphere.jpg
+reframe360 reframe-clip clip.insv -o shot.mp4 \
+  --keyframes '[{"t":3.4,"yaw":3,"pitch":-6,"fov":72},{"t":8.6,"yaw":2,"pitch":24,"fov":150}]'
 ```
 
-## License
+A keyframe says where the virtual camera looks at a time `t`, in seconds: `yaw` to the right, `pitch` above the horizon and `fov` across, all in degrees. The camera passes through every keyframe exactly and moves smoothly between them. A `fov` of 200 or more with `pitch` -90 makes a little planet.
 
-MIT
+## Compared with v0.2.0
+
+Version 0.3 is a rewrite in [Blood](https://github.com/anomalyco/blood). The left picture is v0.2.0, the right one is this version, with the same clip, moment and aim:
+
+![The same frame from v0.2.0 and from this version](docs/old-and-new.jpg)
+
+| Measured on X6 recordings | v0.2.0 | v0.3.0 |
+| --- | --- | --- |
+| 8K originals | upside down | right |
+| How far apart the lenses put distant scenery where they meet | 0.22° | 0.07° |
+| The same, for things up to about 3 m away | 1.08° | 0.09° |
+| Distant scenery filmed through an ND filter | 4.90° | 0.11° |
+| Things near the camera filmed through an ND filter | 5.25° | 0.31° |
+| Shake left in a locked shot while the camera swings, its worst 5% of frames | 0.30° | 0.17° |
+| I-Log colour, average difference from Insta360's own LUT, in 8-bit levels | 17.0 | 1.4 |
+| Time to render a 6 s, 720p shot from the small proxy, on an M4 MacBook Pro | 43 s | 2.7 s |
+
+In a 1080p picture, 1° is about 20 pixels. The rows about the join compare small patches of both lenses' pictures all the way around it, in about 50 moments of seven clips, and give the median. The match is not always found: near the camera and through an ND filter, the worst tenth is still about 2° out. Shake is how much the motion changes from one frame to the next.
+
+`export_resolve_fusion` is gone: its Fusion setup needed a stitched video that the tool could not make. For Resolve, render a `.mov` with `grade` set to `none`.
+
+## How it does it
+
+- **The lenses.** Every camera stores its own factory calibration in each file. reframe360 corrects it for ND filters and lens guards, which the calibration leaves out.
+- **The join.** The lenses sit 33 mm apart, so they see near things from two sides. For every frame, reframe360 finds how far apart the two pictures are all around the join, and moves both halfway.
+- **Steadiness.** The gyro is read about 1000 times a second, its constant error is worked out from gravity, and every row of the picture is placed by the moment the sensor read it.
+- **Sharpness.** Each pixel of the video is looked up in the recording once. Nothing is stitched first and cropped later.
+- **Blur.** When the virtual camera moves, each frame is averaged over the time a film camera's shutter would be open. `shutter_angle` changes or stops this.
+
+## Which cameras
+
+| Camera | State |
+| --- | --- |
+| Insta360 X6 | Tested with 8K originals and proxies, in I-Log and standard colour, with bare lenses and ND64 filters. Not tested with Dolby Vision or lens guards |
+| Insta360 X5, X4 and X4 Air | Written from what others have documented of their files, and not yet tried on a real recording. If a clip fails, please [open an issue](https://github.com/joshp123/reframe360/issues) |
+| X3 and older | Not supported |
+
+Give it the files as they came off the camera (`.insv` or `.lrv`). Editing apps drop the lens and motion data when they export. Keep each `.lrv` beside its `.insv`: looking uses the small one, rendering the full one.
+
+## Building it
+
+With [devenv](https://devenv.sh), or with Blood 0.0.22 and Clang 16 or newer:
+
+```sh
+devenv shell      # brings Blood and ffmpeg
+blood pkg fetch   # gets Blood's own packages, once
+blood test
+blood build -o reframe360
+```
+
+## Thanks
+
+[Gyroflow's telemetry-parser](https://github.com/AdrianEddy/telemetry-parser) and the format notes of [orbis-reframe](https://github.com/Schabo/orbis-reframe) made the recordings readable. No code of theirs is used. The I-Log curve comes from Insta360's white paper.
+
+MIT licensed.

@@ -1,0 +1,53 @@
+namespace reframe360
+
+/// A minute of a camera being tipped and turned by hand, recorded by a gyro with a constant error.
+priv fn handheld_minute(gyro_error: Vec3) -> (Recording, Vec<Quat>) {
+    let motion: Vec<MotionSample> = []
+    let truth: Vec<Quat> = []
+    let current = Quat.about_x(0.6)
+    for i in 0..12_000 {
+        let time = i.to_f64() * 0.005
+        let turn_rate = Vec3 { x: 0.5 * (time * 0.9).sin(), y: 0.4 * (time * 0.6).cos(), z: 0.45 * (time * 0.7 + 1.0).sin() }
+        current = current.after(Quat.from_rotation_vector(turn_rate.scaled(0.005))).normalized()
+        truth.push(current)
+        motion.push(MotionSample { time, turn_rate: turn_rate.plus(gyro_error), force: current.inverse().apply(UP) })
+    }
+    let recording = Recording {
+        camera: "test", colour_mode: "", calibration: [[], []], window_side: 1.0, cover_scale: 1.0, front_track: 0, readout_seconds: 0.0
+        motion, frame_times: [[0.0], [0.0]]
+    }
+    (recording, truth)
+}
+
+/// The angle between where a distant landmark is and where the solved orientation puts it, ignoring the shared heading.
+priv fn landmark_error_degrees(track: OrientationTrack, truth: [Quat], at: u64) -> f64 {
+    let landmark = Vec3 { x: 0.6, y: -0.2, z: 0.77 }.normalized()
+    let seen_at_start = truth[0].inverse().apply(landmark)
+    let seen_now = truth[at].inverse().apply(landmark)
+    let placed_at_start = track.at(0.0).apply(seen_at_start)
+    let placed_now = track.at(at.to_f64() * 0.005).apply(seen_now)
+    degrees(placed_at_start.dot(placed_now).clamp(-1.0, 1.0).acos())
+}
+
+test "a faulty gyro is corrected from gravity, so a distant landmark stays put" {
+    let error = Vec3 { x: radians(0.24), y: radians(-0.28), z: radians(0.27) }
+    let (recording, truth) = handheld_minute(error)
+    let track = OrientationTrack.solve(recording, .World, 1.0)
+    // Left alone, this error would carry the landmark more than 20 degrees away in a minute.
+    assert landmark_error_degrees(track, truth, 11_999) < 5.0
+}
+
+test "the horizon is level whichever way the camera is held" {
+    let (recording, truth) = handheld_minute(ZERO)
+    let track = OrientationTrack.solve(recording, .World, 1.0)
+    for at in [0u64, 3_000, 7_500, 11_999] {
+        let up = track.at(at.to_f64() * 0.005).apply(truth[at].inverse().apply(UP))
+        assert degrees(up.dot(UP).clamp(-1.0, 1.0).acos()) < 0.5
+    }
+}
+
+test "yaw 0 is where the front lens faced in the first frame" {
+    let (recording, _) = handheld_minute(ZERO)
+    let track = OrientationTrack.solve(recording, .World, 1.0)
+    assert heading_of(track.at(0.0).apply(FORWARD)).abs() < 1.0e-6
+}

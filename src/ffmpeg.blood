@@ -1,0 +1,200 @@
+/// Video files in and out, through the ffmpeg on this machine.
+namespace reframe360
+
+pub fn ffmpeg_path() -> str needs { std.sys.Env } { std.sys.Env.var("FFMPEG") ?? "ffmpeg" }
+
+pub fn ffprobe_path() -> str needs { std.sys.Env } { std.sys.Env.var("FFPROBE") ?? "ffprobe" }
+
+/// What a tool printed: its results, and its remarks.
+pub struct Printed { pub results: str, pub remarks: str }
+
+pub fn run_tool(program: str, move args: Vec<str>) -> Printed needs { std.sys.Process } fails { Problem } {
+    let done = std.sys.Process.run_status(command(program, move args)) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(program, kind),
+    }
+    if !(done.status is .Code(0)) { fail problem("$program failed: ${last_line(done.stderr)}") }
+    Printed { results: done.stdout, remarks: done.stderr }
+}
+
+/// Runs a tool that reads `input`.
+pub fn feed_tool(program: str, move args: Vec<str>, input: str) needs { std.sys.Process } fails { Problem } {
+    let child = std.sys.spawn_stdin(command(program, move args)) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(program, kind),
+    }
+    let written = try std.sys.PipeChild.write_all(mut child, std.bytes.of_str(input))
+    let done = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => fail problem("$program did not finish: $kind"),
+    }
+    if !(done.status is .Code(0)) || written is .Err(_) { fail problem("$program failed: ${last_line(done.stderr)}") }
+}
+
+priv fn command(program: str, move args: Vec<str>) -> std.sys.Command {
+    std.sys.Command { program: program.clone(), args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+}
+
+priv fn could_not_start(program: str, kind: std.sys.IoKind) -> Problem {
+    problem("cannot run $program ($kind). Install ffmpeg so that ffmpeg and ffprobe are on PATH, or set FFMPEG and FFPROBE to their paths")
+}
+
+priv fn last_line(text: str) -> str {
+    let lines = text.trim().lines()
+    if lines.len() == 0 { "it gave no reason" } else { lines[lines.len() - 1].clone() }
+}
+
+/// The command that prints `count` frames from `first`, each as the bytes of a `LensPictures`. Seeking to half a frame
+/// before the first cannot land on its neighbour.
+priv fn decode_command(clip: Clip, first: u64, count: u64, lens_px: u64) -> std.sys.RawCommand needs { std.sys.Env } {
+    let on_video_hardware = clip.track_per_lens && std.os.target() is .MacOs
+    let args: Vec<str> = [ffmpeg_path(), "-nostdin", "-v", "error", "-filter_complex_threads", "1"]
+    if on_video_hardware { args.append_move(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"]) }
+    if first > 0 { args.append_move(["-ss", "${clip.time_of(first) - 0.5 * clip.time_of(1)}"]) }
+    let front = clip.recording.front_track
+    let filter = "[0:v:0]null"
+    if on_video_hardware {
+        let fetch = "hwdownload,format=${if clip.is_10_bit { "p010le" } else { "nv12" }}"
+        filter = "[0:v:$front]$fetch[front];[0:v:${1 - front}]$fetch[back];[front][back]hstack"
+    } else if clip.track_per_lens {
+        filter = "[0:v:$front][0:v:${1 - front}]hstack"
+    }
+    if lens_px != clip.lens_px { filter.push(",scale=${lens_px * 2}:$lens_px:flags=area") }
+    if !clip.is_limited_bt709 { filter.push(",scale=out_range=tv:out_color_matrix=bt709") }
+    filter.push(",format=p010le")
+    args.append_move([
+        "-i", clip.path.clone(), "-filter_complex", filter, "-frames:v", "$count", "-fps_mode", "passthrough",
+        "-thread_queue_size", "1", "-f", "rawvideo", "-",
+    ])
+    raw_command(args)
+}
+
+priv fn raw_command(args: [str]) -> std.sys.RawCommand { std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(arg)) for arg in args]) }
+
+/// Decodes single frames, a few at a time. An 8K original takes ffmpeg gigabytes, a proxy very little.
+pub fn read_single_frames(clip: Clip, frames: [u64], lens_px: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let commands = [decode_command(clip, frame, 1, lens_px) for frame in frames]
+    read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, lens_pictures_bytes(lens_px), clip.path)?
+}
+
+/// Stills of any video at some moments, as 16-bit red, green, blue.
+pub fn read_stills(path: str, times: [f64], width: u64, height: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let commands = [
+        raw_command([
+            ffmpeg_path(), "-nostdin", "-v", "error", "-ss", "${time.max(0.0)}", "-i", path.clone(), "-map", "0:v:0", "-frames:v", "1",
+            "-vf", "scale=$width:$height:flags=area", "-pix_fmt", "rgb48le", "-f", "rawvideo", "-",
+        ])
+        for time in times
+    ]
+    read_pictures(commands, 4, width * height * 6, path)?
+}
+
+priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_bytes: u64, path: str) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let done = std.sys.run_bytes_batch(commands, at_once) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
+    }
+    let pictures: Vec<Vec<u8>> = []
+    for output in move done {
+        if output.stdout.len() != picture_bytes {
+            fail problem("a frame of $path could not be decoded: ${last_line(std.text.from_utf8_lossy(output.stderr))}")
+        }
+        pictures.push(output.stdout)
+    }
+    pictures
+}
+
+/// Decodes consecutive frames of a clip, each as the bytes of a `LensPictures`.
+pub linear struct FrameReader { priv ffmpeg: std.sys.ReadPipeChild, priv frame_bytes: u64, priv read_ahead: std.bytes.Bytes }
+
+pub fn FrameReader.open(clip: Clip, first: u64, count: u64, lens_px: u64) -> FrameReader needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let ffmpeg = std.sys.spawn_stdout_raw(decode_command(clip, first, count, lens_px), options) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
+    }
+    FrameReader { ffmpeg, frame_bytes: lens_pictures_bytes(lens_px), read_ahead: std.bytes.Bytes.new() }
+}
+
+/// Fills `frame` with the next frame; false when there are no more.
+pub fn FrameReader.next(mut reader: FrameReader, mut frame: std.bytes.Bytes) -> bool needs { std.sys.Process } fails { Problem } {
+    frame.clear()
+    frame.push_bytes(reader.read_ahead.view_of())
+    while frame.len() < reader.frame_bytes {
+        let got = std.sys.ReadPipeChild.read_some(mut reader.ffmpeg, mut frame) catch {
+            std.sys.IoError { kind, .. } => fail problem("reading frames from ffmpeg failed: $kind"),
+        }
+        if got == 0 { return false }
+    }
+    reader.read_ahead.clear()
+    reader.read_ahead.push_bytes(frame.view_range(reader.frame_bytes, frame.len()))
+    frame.truncate(reader.frame_bytes)
+    true
+}
+
+pub fn FrameReader.close(move reader: FrameReader) needs { std.sys.Process } {
+    let FrameReader { ffmpeg, frame_bytes: _, read_ahead: _ } = move reader
+    std.sys.ReadPipeChild.abort(move ffmpeg)
+}
+
+/// Encodes a picture and the clip's own sound. The file appears under its name only once it is complete.
+pub linear struct VideoWriter { priv ffmpeg: std.sys.PipeChild, priv unfinished: str, priv finished: str }
+
+/// `.mp4` is H.264 for sharing; `.mov` is 10-bit ProRes 422 HQ for editing and grading.
+pub fn VideoWriter.create(path: str, width: u64, height: u64, is_rec709: bool, clip: Clip, first: u64, count: u64) -> VideoWriter needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let codec: Vec<str> = if path.ends_with(".mp4") {
+        ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4"]
+    } else if path.ends_with(".mov") {
+        ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le", "-movflags", "+write_colr", "-f", "mov"]
+    } else {
+        fail problem("output $path must end in .mp4 (H.264, for sharing) or .mov (10-bit ProRes, for editing)")
+    }
+    make_folder_for(path)?
+    // Log colour gets no name for its primaries and curve, because players know none that fits.
+    let colour_names = if is_rec709 { ":color_primaries=bt709:color_trc=bt709" } else { "" }
+    let rate = "${clip.frame_rate.frames}/${clip.frame_rate.seconds}"
+    let unfinished = "$path.part"
+    let args: Vec<str> = [
+        "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", "${width}x$height", "-r", rate, "-i", "pipe:0",
+        "-ss", "${clip.time_of(first)}", "-t", "${clip.time_of(count)}", "-i", clip.path.clone(), "-map", "0:v:0", "-map", "1:a:0?",
+        "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,setparams=colorspace=bt709:range=tv$colour_names",
+    ]
+    args.append_move(move codec)
+    args.push(unfinished.clone())
+    let ffmpeg = std.sys.spawn_stdin(command(ffmpeg_path(), move args)) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
+    }
+    VideoWriter { ffmpeg, unfinished, finished: path.clone() }
+}
+
+pub fn VideoWriter.add(mut writer: VideoWriter, rgb48: [u8]) needs { std.sys.Process } fails { Problem } {
+    std.sys.PipeChild.write_all(mut writer.ffmpeg, rgb48) catch {
+        std.sys.IoError { kind, .. } => fail problem("ffmpeg stopped accepting frames: $kind"),
+    }
+}
+
+pub fn VideoWriter.finish(move writer: VideoWriter) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let VideoWriter { ffmpeg, unfinished, finished } = move writer
+    let done = std.sys.PipeChild.close(move ffmpeg) catch {
+        std.sys.IoError { kind, .. } => fail problem("ffmpeg did not finish: $kind"),
+    }
+    if !(done.status is .Code(0)) {
+        let _ = try std.sys.Fs.remove(unfinished)
+        fail problem("ffmpeg could not write $finished: ${last_line(done.stderr)}")
+    }
+    put_in_place(unfinished, finished)?
+}
+
+pub fn make_folder_for(path: str) needs { std.sys.Fs } fails { Problem } {
+    let folder = std.path.parent(path) ?? ""
+    if folder.is_empty() { return }
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail problem("cannot create the folder $folder: $kind") }
+}
+
+pub fn put_in_place(unfinished: str, finished: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.rename(unfinished, finished) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot put the finished video at $finished: $kind"),
+    }
+}
+
+/// Gives up and leaves nothing behind.
+pub fn VideoWriter.discard(move writer: VideoWriter) needs { std.sys.Process, std.sys.Fs } {
+    let VideoWriter { ffmpeg, unfinished, finished: _ } = move writer
+    std.sys.PipeChild.abort(move ffmpeg)
+    let _ = try std.sys.Fs.remove(unfinished)
+}

@@ -1,0 +1,139 @@
+/// Directions and rotations. Every frame here is X right, Y down, Z forward.
+namespace reframe360
+
+pub const PI: f64 = 3.141592653589793
+
+pub fn radians(degrees: f64) -> f64 { degrees * PI / 180.0 }
+
+pub fn degrees(radians: f64) -> f64 { radians * 180.0 / PI }
+
+/// The angle between two directions, in degrees.
+pub fn angle_between(a: Vec3, b: Vec3) -> f64 { degrees(std.f64.atan2(a.cross(b).length(), a.dot(b))) }
+
+/// Rounded to two decimals, for facts that someone reads.
+pub fn hundredths(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+@derive(Copy)
+pub struct Vec3 { pub x: f64, pub y: f64, pub z: f64 }
+
+pub const ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+pub fn Vec3.plus(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+pub fn Vec3.minus(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+pub fn Vec3.scaled(a: Vec3, k: f64) -> Vec3 { Vec3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+
+pub fn Vec3.length(a: Vec3) -> f64 { a.dot(a).sqrt() }
+
+pub fn Vec3.normalized(a: Vec3) -> Vec3 { a.scaled(1.0 / a.length().max(1.0e-12)) }
+
+/// The matrix whose product with any vector `v` is `a` times `b.dot(v)`.
+pub fn Vec3.outer(a: Vec3, b: Vec3) -> Mat3 { Mat3 { x: b.scaled(a.x), y: b.scaled(a.y), z: b.scaled(a.z) } }
+
+/// Three rows: usually a rotation, for turning many directions.
+@derive(Copy)
+pub struct Mat3 { pub x: Vec3, pub y: Vec3, pub z: Vec3 }
+
+pub const ZERO_MATRIX: Mat3 = Mat3 { x: ZERO, y: ZERO, z: ZERO }
+
+pub fn Mat3.plus(a: Mat3, b: Mat3) -> Mat3 { Mat3 { x: a.x.plus(b.x), y: a.y.plus(b.y), z: a.z.plus(b.z) } }
+
+pub fn Mat3.scaled(m: Mat3, k: f64) -> Mat3 { Mat3 { x: m.x.scaled(k), y: m.y.scaled(k), z: m.z.scaled(k) } }
+
+/// The vector that a symmetric matrix turns into `result`.
+pub fn Mat3.solve(m: Mat3, result: Vec3) -> Vec3 {
+    let columns = Mat3 { x: m.y.cross(m.z), y: m.z.cross(m.x), z: m.x.cross(m.y) }
+    columns.x.scaled(result.x).plus(columns.y.scaled(result.y)).plus(columns.z.scaled(result.z)).scaled(1.0 / m.x.dot(columns.x))
+}
+
+pub fn Mat3.apply(m: Mat3, v: Vec3) -> Vec3 { Vec3 { x: m.x.dot(v), y: m.y.dot(v), z: m.z.dot(v) } }
+
+/// The row-by-row mix of two nearby rotations: close enough to a rotation for steps of a few degrees.
+pub fn Mat3.mix(a: Mat3, b: Mat3, t: f64) -> Mat3 { a.scaled(1.0 - t).plus(b.scaled(t)) }
+
+@derive(Copy)
+pub struct Quat { pub x: f64, pub y: f64, pub z: f64, pub w: f64 }
+
+pub const NO_ROTATION: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+pub fn Quat.about_x(angle: f64) -> Quat { Quat { x: (angle * 0.5).sin(), y: 0.0, z: 0.0, w: (angle * 0.5).cos() } }
+
+pub fn Quat.about_y(angle: f64) -> Quat { Quat { x: 0.0, y: (angle * 0.5).sin(), z: 0.0, w: (angle * 0.5).cos() } }
+
+pub fn Quat.about_z(angle: f64) -> Quat { Quat { x: 0.0, y: 0.0, z: (angle * 0.5).sin(), w: (angle * 0.5).cos() } }
+
+/// The rotation about `v` by its length in radians.
+pub fn Quat.from_rotation_vector(v: Vec3) -> Quat {
+    let half = v.length() * 0.5
+    let k = if half < 1.0e-8 { 0.5 } else { half.sin() / (half * 2.0) }
+    Quat { x: v.x * k, y: v.y * k, z: v.z * k, w: half.cos() }
+}
+
+/// The smallest rotation that carries `from` onto `to`.
+pub fn Quat.between(from_direction: Vec3, to_direction: Vec3) -> Quat {
+    let a = from_direction.normalized()
+    let b = to_direction.normalized()
+    let w = 1.0 + a.dot(b)
+    if w < 1.0e-9 {
+        // Opposite directions: half a turn about any axis at right angles to them.
+        let aside = if a.x.abs() < 0.9 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } } else { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+        let axis = a.cross(aside).normalized()
+        return Quat { x: axis.x, y: axis.y, z: axis.z, w: 0.0 }
+    }
+    let c = a.cross(b)
+    Quat { x: c.x, y: c.y, z: c.z, w }.normalized()
+}
+
+pub fn Quat.normalized(q: Quat) -> Quat {
+    let k = 1.0 / (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
+    Quat { x: q.x * k, y: q.y * k, z: q.z * k, w: q.w * k }
+}
+
+/// `first`, then `q`.
+pub fn Quat.after(q: Quat, first: Quat) -> Quat {
+    Quat {
+        x: q.w * first.x + q.x * first.w + q.y * first.z - q.z * first.y
+        y: q.w * first.y - q.x * first.z + q.y * first.w + q.z * first.x
+        z: q.w * first.z + q.x * first.y - q.y * first.x + q.z * first.w
+        w: q.w * first.w - q.x * first.x - q.y * first.y - q.z * first.z
+    }
+}
+
+pub fn Quat.inverse(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+/// Between two nearby rotations, the short way round.
+pub fn Quat.mix(a: Quat, b: Quat, t: f64) -> Quat {
+    let side = if a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0 { -t } else { t }
+    let keep = 1.0 - t
+    Quat {
+        x: a.x * keep + b.x * side
+        y: a.y * keep + b.y * side
+        z: a.z * keep + b.z * side
+        w: a.w * keep + b.w * side
+    }.normalized()
+}
+
+pub fn Quat.matrix(q: Quat) -> Mat3 {
+    Mat3 {
+        x: Vec3 { x: 1.0 - 2.0 * (q.y * q.y + q.z * q.z), y: 2.0 * (q.x * q.y - q.z * q.w), z: 2.0 * (q.x * q.z + q.y * q.w) }
+        y: Vec3 { x: 2.0 * (q.x * q.y + q.z * q.w), y: 1.0 - 2.0 * (q.x * q.x + q.z * q.z), z: 2.0 * (q.y * q.z - q.x * q.w) }
+        z: Vec3 { x: 2.0 * (q.x * q.z - q.y * q.w), y: 2.0 * (q.y * q.z + q.x * q.w), z: 1.0 - 2.0 * (q.x * q.x + q.y * q.y) }
+    }
+}
+
+pub fn Quat.apply(q: Quat, v: Vec3) -> Vec3 { q.matrix().apply(v) }
+
+/// Compass heading of a direction: 0 forward, positive to the right.
+pub fn heading_of(direction: Vec3) -> f64 { std.f64.atan2(direction.x, direction.z) }
+
+/// `angle` moved by whole turns to within half a turn of `reference`.
+pub fn nearest_turn(angle: f64, reference: f64) -> f64 {
+    angle - 2.0 * PI * ((angle - reference) / (2.0 * PI)).round()
+}
