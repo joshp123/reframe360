@@ -1,0 +1,59 @@
+/// One fisheye lens of the camera, as the factory calibrated it.
+///
+/// Insta360 stores each lens as a unified-sphere (Mei) model of 27 numbers. The thirteen distortion terms are read as
+/// Gyroflow reads them and the three angles act about the calibration image's own axes; both readings were checked on
+/// X6 footage, where the two lenses then place distant scenery within 0.1° of each other.
+namespace reframe360
+
+@derive(Copy)
+pub struct FisheyeLens {
+    pub mirror: f64
+    pub focal_x: f64
+    pub focal_y: f64
+    pub centre_x: f64
+    pub centre_y: f64
+    /// The distortion terms in file order: radial r² to r¹⁰, tangential, tangential growth with r², prism r², prism r⁴.
+    pub distortion: [f64; 13]
+    pub lens_from_camera: Mat3
+}
+
+pub const CALIBRATION_NUMBERS_PER_LENS: u64 = 27
+
+/// Reads one lens from its 27 calibration numbers, for a picture `lens_px` across that shows the middle `window_side` of
+/// the frame the lens was calibrated in.
+pub fn FisheyeLens.from_calibration(numbers: [f64], window_side: f64, lens_px: f64, faces_back: bool) -> FisheyeLens {
+    let frame_width = numbers[24] * 0.5
+    let frame_height = numbers[25]
+    let scale = lens_px / window_side
+    let distortion: [f64; 13] = [0.0; 13]
+    for i in 0..13 { distortion[i] = numbers[11 + i] }
+    let tilt = Quat.about_x(radians(numbers[5])).after(Quat.about_y(radians(numbers[6])))
+    let front = Quat.about_z(radians(90.0 - numbers[7])).after(tilt)
+    let mounted = if faces_back { front.after(Quat.about_y(PI)) } else { front }
+    let centre_in_frame = if numbers[3] >= frame_width { numbers[3] - frame_width } else { numbers[3] }
+    FisheyeLens {
+        mirror: numbers[0]
+        focal_x: numbers[1] * scale
+        focal_y: numbers[2] * scale
+        centre_x: (centre_in_frame - (frame_width - window_side) * 0.5) * scale
+        centre_y: (numbers[4] - (frame_height - window_side) * 0.5) * scale
+        distortion
+        lens_from_camera: mounted.matrix()
+    }
+}
+
+/// Where a direction in the camera's frame lands in this lens's picture, in pixels.
+pub fn FisheyeLens.project(lens: FisheyeLens, direction: Vec3) -> (f64, f64) {
+    let ray = lens.lens_from_camera.apply(direction)
+    let inverse_depth = 1.0 / (ray.z + lens.mirror * ray.length())
+    let x = ray.x * inverse_depth
+    let y = ray.y * inverse_depth
+    let d = lens.distortion
+    let r2 = x * x + y * y
+    let radial = 1.0 + r2 * (d[0] + r2 * (d[1] + r2 * (d[2] + r2 * (d[3] + r2 * d[4]))))
+    let tangential_x = d[5] + d[7] * r2
+    let tangential_y = d[6] + d[8] * r2
+    let bent_x = x * radial + (r2 + 2.0 * x * x) * tangential_x + 2.0 * x * y * tangential_y + r2 * (d[9] + r2 * d[11])
+    let bent_y = y * radial + (r2 + 2.0 * y * y) * tangential_y + 2.0 * x * y * tangential_x + r2 * (d[10] + r2 * d[12])
+    (lens.focal_x * bent_x + lens.centre_x, lens.focal_y * bent_y + lens.centre_y)
+}

@@ -1,0 +1,96 @@
+/// Colour: from what the camera recorded to what a screen shows.
+namespace reframe360
+
+/// A colour table over red, green and blue, from 0 to 1 each.
+pub struct Grade { priv side: u64, priv table: Vec<f32> }
+
+priv const GRADE_SIDE: u64 = 65
+
+/// Insta360's I-Log to Rec.709: the published curve and BT.2020 gamut (10-bit I-Log white paper, June 2026), then a
+/// display curve fitted to Insta360's own X6 table, which it follows to within 1.4 of 255 levels on average.
+pub fn Grade.i_log() -> Grade {
+    let table: Vec<f32> = Vec.with_capacity(GRADE_SIDE * GRADE_SIDE * GRADE_SIDE * 4)
+    let step = 1.0 / (GRADE_SIDE - 1).to_f64()
+    for b in 0..GRADE_SIDE {
+        for g in 0..GRADE_SIDE {
+            for r in 0..GRADE_SIDE {
+                let red = i_log_to_light(r.to_f64() * step)
+                let green = i_log_to_light(g.to_f64() * step)
+                let blue = i_log_to_light(b.to_f64() * step)
+                let shown = [
+                    light_to_display(1.660491 * red - 0.587641 * green - 0.07285 * blue),
+                    light_to_display(-0.12455 * red + 1.1329 * green - 0.008349 * blue),
+                    light_to_display(-0.018151 * red - 0.100579 * green + 1.11873 * blue),
+                ]
+                let grey = 0.2126 * shown[0] + 0.7152 * shown[1] + 0.0722 * shown[2]
+                for c in shown { table.push((grey + (c - grey) * DISPLAY_SATURATION).clamp(0.0, 1.0).to_f32()) }
+                table.push(0.0)
+            }
+        }
+    }
+    Grade { side: GRADE_SIDE, table }
+}
+
+/// A `.cube` file.
+pub fn Grade.from_cube(path: str) -> Grade needs { std.sys.Fs } fails { Problem } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read the LUT $path: $kind"),
+        std.Malformed { .. } => fail problem("$path is not a text .cube LUT"),
+    }
+    let (side, _, _, colours) = color.CubeLut.parse_3d(text, 129) catch {
+        color.CubeError { line, .. } => fail problem("$path is not a 3D .cube LUT this can read (line $line)"),
+    }
+    let table: Vec<f32> = Vec.with_capacity(colours.len() * 4)
+    for colour in colours {
+        table.push(colour.r)
+        table.push(colour.g)
+        table.push(colour.b)
+        table.push(0.0)
+    }
+    Grade { side, table }
+}
+
+/// Red, green and blue in the first three lanes.
+@inline(always)
+pub fn Grade.apply(grade: Grade, colour: simd<f32, 4>) -> simd<f32, 4> {
+    let side = grade.side
+    let steps = std.simd.f32x4.splat((side - 1).to_f32())
+    let place = colour.clamp(0.0, 1.0) * steps
+    let corner = place.min(steps - std.simd.f32x4.splat(1.0)).to_i32()
+    let share = place - corner.to_f32()
+    let r = corner.lane(0).to_u64()
+    let g = corner.lane(1).to_u64()
+    let b = corner.lane(2).to_u64()
+    let table: [f32] = grade.table
+    let at = ((b * side + g) * side + r) * 4
+    let red = std.simd.f32x4.splat(share.lane(0))
+    let green = std.simd.f32x4.splat(share.lane(1))
+    let blue = std.simd.f32x4.splat(share.lane(2))
+    let near = mix4(along_red(table, at, red), along_red(table, at + side * 4, red), green)
+    let far = at + side * side * 4
+    mix4(near, mix4(along_red(table, far, red), along_red(table, far + side * 4, red), green), blue)
+}
+
+@inline(always)
+priv fn along_red(table: [f32], at: u64, share: simd<f32, 4>) -> simd<f32, 4> {
+    mix4(std.simd.f32x4.load_slice(table, at), std.simd.f32x4.load_slice(table, at + 4), share)
+}
+
+@inline(always)
+priv fn mix4(a: simd<f32, 4>, b: simd<f32, 4>, share: simd<f32, 4>) -> simd<f32, 4> { a + (b - a) * share }
+
+priv const DISPLAY_EXPOSURE: f64 = 0.07374
+priv const DISPLAY_CONTRAST: f64 = 0.86829
+priv const DISPLAY_SHOULDER: f64 = 0.0399
+priv const DISPLAY_SATURATION: f64 = 1.11893
+
+priv fn i_log_to_light(code: f64) -> f64 {
+    if code < 0.154402 { return (code - 0.09055934) / 5.77837328 }
+    ((code - 0.623992) / 0.280055 * 2.302585092994046).exp() - 0.01
+}
+
+priv fn light_to_display(light: f64) -> f64 {
+    if light <= 0.0 { return 0.0 }
+    let exposed = (light * DISPLAY_EXPOSURE).pow(DISPLAY_CONTRAST)
+    (exposed * (1.0 + DISPLAY_SHOULDER) / (exposed + DISPLAY_SHOULDER)).min(1.0)
+}

@@ -1,0 +1,27 @@
+namespace reframe360
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    provide { std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            let clip = Clip.open(args[0])?
+            let path = CameraPath.through(std.json.decode<Vec<Keyframe>>(args[2])?)?
+            let track = OrientationTrack.solve(clip.recording, .World, 1.2)
+            let first = clip.frame_at(path.starts_at())
+            let count = clip.frame_at(path.ends_at()) - first
+            let grade: Option<Grade> = if clip.records_i_log() { .Some(Grade.i_log()) } else { .None }
+            let width = std.num.parse_u64(args[3])?
+            let height = std.num.parse_u64(args[4])?
+            let shot = Shot { clip, track, grade }
+            let t0 = std.perf.now_ns()
+            let frames = shot.render(path, first, count, width, height, args[1], { _ => () })?
+            let seconds = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+            std.sys.Stdio.write_out("$frames frames in ${seconds}s, ${frames.to_f64() / seconds} fps\n")?
+            0
+        } catch {
+            Problem { message } => { std.sys.Stdio.eprintln(message); 1 },
+            _ => { std.sys.Stdio.eprintln("usage"); 2 },
+        }
+    }
+}

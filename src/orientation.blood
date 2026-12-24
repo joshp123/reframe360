@@ -1,0 +1,252 @@
+/// Where the camera pointed at every moment, with the horizon level.
+///
+/// The gyro gives smooth, exact turns that slowly drift; gravity gives the true "up", but only when the camera is not
+/// being swung. The gyro is integrated at full rate, its constant error is worked out from gravity, and a slow correction
+/// leans the result onto gravity.
+namespace reframe360
+
+/// What the picture holds on to.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Hold {
+    /// Level horizon, fixed compass direction.
+    World
+    /// Level horizon, turning smoothly with the camera.
+    Follow
+    /// Nothing: the picture moves with the camera.
+    Camera
+}
+
+priv const UP: Vec3 = Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+pub const FORWARD: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+/// Averaging the accelerometer over this long removes handling and engine vibration before gravity is judged.
+priv const GRAVITY_STEP_SECONDS: f64 = 0.1
+/// Gravity is trusted when the averaged force is within about this much of 1 g ...
+priv const GRAVITY_TOLERANCE_G: f64 = 0.08
+/// ... and the camera turns slower than about this.
+priv const GRAVITY_TURN_LIMIT: f64 = 0.61
+priv const GRAVITY_SMOOTHING_SECONDS: f64 = 4.0
+
+pub struct OrientationTrack {
+    priv times: Vec<f64>
+    priv world_from_camera: Vec<Quat>
+}
+
+/// One `GRAVITY_STEP_SECONDS` of the recording, averaged.
+@derive(Copy)
+priv struct SlowStep {
+    /// What the accelerometer felt, in the frame the gyro has carried along since the start.
+    force: Vec3
+    turn_rate: Vec3
+    /// How far each unit of constant gyro error has turned that frame by now.
+    error_reach: Mat3
+}
+
+/// How much one step's gravity can be relied on when fitting the gyro's error, as a likely error in g ...
+priv const GRAVITY_NOISE_G: f64 = 0.18
+/// ... how large that gyro error may be before anything is known, in radians per second ...
+priv const LIKELY_GYRO_ERROR: f64 = 0.007
+/// ... and how exactly a motionless second shows it.
+priv const MOTIONLESS_READING_ERROR: f64 = 0.0009
+priv const MOTIONLESS_SPREAD: f64 = 0.0026
+
+/// Yaw 0 is the direction the front lens faces in the first video frame.
+pub fn OrientationTrack.solve(recording: Recording, hold: Hold, follow_seconds: f64) -> OrientationTrack {
+    if hold is .Camera { return OrientationTrack { times: [0.0], world_from_camera: [NO_ROTATION] } }
+    let motion = recording.motion.view_of()
+    let gyro_error = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for _ in 0..2 { gyro_error = gyro_error.plus(gyro_error_left(slow_steps(motion, integrate_gyro(motion, gyro_error)), gyro_error)) }
+    let rotations = integrate_gyro(motion, gyro_error)
+    let times = [sample.time for sample in motion]
+    level(mut rotations, times, slow_steps(motion, rotations))
+    let first_frame = if recording.frame_times[0].len() > 0 { recording.frame_times[0][0] } else { 0.0 }
+    let track = OrientationTrack { times, world_from_camera: rotations }
+    let start_heading = heading_of(track.at(first_frame).apply(FORWARD))
+    if hold is .Follow {
+        follow_heading(mut track, follow_seconds)
+    } else {
+        let face_start = Quat.about_y(-start_heading)
+        for i in 0..track.times.len() { track.world_from_camera[i] = face_start.after(track.world_from_camera[i]) }
+    }
+    track
+}
+
+/// The camera's orientation at a moment of the camera's clock.
+pub fn OrientationTrack.at(track: OrientationTrack, time: f64) -> Quat {
+    let after = track.times.view_of().partition_point { t => t <= time }
+    if after == 0 { return track.world_from_camera[0] }
+    if after == track.times.len() { return track.world_from_camera[after - 1] }
+    let before = after - 1
+    let step = track.times[after] - track.times[before]
+    track.world_from_camera[before].mix(track.world_from_camera[after], (time - track.times[before]) / step)
+}
+
+priv fn integrate_gyro(motion: [MotionSample], gyro_error: Vec3) -> Vec<Quat> {
+    let rotations: Vec<Quat> = Vec.with_capacity(motion.len())
+    let current = NO_ROTATION
+    rotations.push(current)
+    for i in 1..motion.len() {
+        let seconds = motion[i].time - motion[i - 1].time
+        if seconds > 0.0 && seconds < 0.05 {
+            let turn_rate = motion[i].turn_rate.plus(motion[i - 1].turn_rate).scaled(0.5).minus(gyro_error)
+            current = current.after(Quat.from_rotation_vector(turn_rate.scaled(seconds))).normalized()
+        }
+        rotations.push(current)
+    }
+    rotations
+}
+
+priv fn slow_steps(motion: [MotionSample], rotations: [Quat]) -> Vec<SlowStep> {
+    let steps: Vec<SlowStep> = []
+    let reach = ZERO_MATRIX
+    let at: u64 = 0
+    while at < motion.len() {
+        let step_end = motion[0].time + (steps.len() + 1).to_f64() * GRAVITY_STEP_SECONDS
+        let total = SlowStep { force: ZERO, turn_rate: ZERO, error_reach: ZERO_MATRIX }
+        let count: f64 = 0.0
+        while at < motion.len() && motion[at].time < step_end {
+            let rotation = rotations[at].matrix()
+            if at > 0 { reach = reach.plus(rotation.scaled(motion[at].time - motion[at - 1].time)) }
+            total.force = total.force.plus(rotation.apply(motion[at].force))
+            total.turn_rate = total.turn_rate.plus(motion[at].turn_rate)
+            total.error_reach = total.error_reach.plus(reach)
+            count += 1.0
+            at += 1
+        }
+        let share = 1.0 / count.max(1.0)
+        steps.push(SlowStep {
+            force: total.force.scaled(share)
+            turn_rate: total.turn_rate.scaled(share)
+            error_reach: total.error_reach.scaled(share)
+        })
+    }
+    steps
+}
+
+/// From 0 to 1: high when the averaged force is gravity alone.
+priv fn SlowStep.trust(step: SlowStep) -> f64 {
+    let off_1g = (step.force.length() - 1.0) / GRAVITY_TOLERANCE_G
+    let turning = step.turn_rate.length() / GRAVITY_TURN_LIMIT
+    (-(off_1g * off_1g) - turning * turning).exp()
+}
+
+/// The constant error still in the gyro after taking off `assumed`. Gravity must keep one direction in the carried frame;
+/// whatever constant error best explains its wandering is the answer (least squares). A second without any movement shows
+/// the error directly. With little evidence the answer stays near zero.
+priv fn gyro_error_left(steps: [SlowStep], assumed: Vec3) -> Vec3 {
+    let total_trust = 0.0
+    let mean_force = ZERO
+    let mean_reach = ZERO_MATRIX
+    for step in steps {
+        let trust = step.trust()
+        total_trust += trust
+        mean_force = mean_force.plus(step.force.scaled(trust))
+        mean_reach = mean_reach.plus(step.error_reach.scaled(trust))
+    }
+    mean_force = mean_force.scaled(1.0 / total_trust.max(1.0e-9))
+    mean_reach = mean_reach.scaled(1.0 / total_trust.max(1.0e-9))
+    let up = mean_force.normalized()
+    let prior = 1.0 / (LIKELY_GYRO_ERROR * LIKELY_GYRO_ERROR)
+    let evidence = NO_ROTATION.matrix().scaled(prior)
+    let pull = assumed.scaled(-prior)
+    for step in steps {
+        let weight = step.trust() / (GRAVITY_NOISE_G * GRAVITY_NOISE_G)
+        let reach = step.error_reach.plus(mean_reach.scaled(-1.0))
+        let wander = step.force.minus(mean_force)
+        let tilts = Mat3 {
+            x: reach.y.scaled(up.z).minus(reach.z.scaled(up.y))
+            y: reach.z.scaled(up.x).minus(reach.x.scaled(up.z))
+            z: reach.x.scaled(up.y).minus(reach.y.scaled(up.x))
+        }
+        for (tilt, seen_as) in [(tilts.x, wander.x), (tilts.y, wander.y), (tilts.z, wander.z)] {
+            evidence = evidence.plus(tilt.outer(tilt).scaled(weight))
+            pull = pull.plus(tilt.scaled(weight * seen_as))
+        }
+    }
+    let direct = 1.0 / (MOTIONLESS_READING_ERROR * MOTIONLESS_READING_ERROR)
+    for second in 0..steps.len() / 10 {
+        if motionless_reading(steps[second * 10..second * 10 + 10]) is .Some(reading) {
+            evidence = evidence.plus(NO_ROTATION.matrix().scaled(direct))
+            pull = pull.plus(reading.minus(assumed).scaled(direct))
+        }
+    }
+    evidence.solve(pull)
+}
+
+/// What the gyro reads over these steps, if it reads the same throughout.
+priv fn motionless_reading(steps: [SlowStep]) -> Option<Vec3> {
+    let least = steps[0].turn_rate
+    let most = steps[0].turn_rate
+    let total = ZERO
+    for step in steps {
+        let rate = step.turn_rate
+        least = Vec3 { x: least.x.min(rate.x), y: least.y.min(rate.y), z: least.z.min(rate.z) }
+        most = Vec3 { x: most.x.max(rate.x), y: most.y.max(rate.y), z: most.z.max(rate.z) }
+        total = total.plus(rate)
+    }
+    let spread = most.minus(least)
+    if spread.x.max(spread.y).max(spread.z) > MOTIONLESS_SPREAD { return .None }
+    .Some(total.scaled(1.0 / steps.len().to_f64()))
+}
+
+/// Leans every rotation so that gravity, as far as it can be trusted around that moment, points straight down.
+priv fn level(mut rotations: Vec<Quat>, times: [f64], steps: [SlowStep]) {
+    let trust = [step.trust() for step in steps]
+    if trust.fold(0.0, { total, t => total + t }) < 1.0 { for t in mut trust { t += 0.001 } }
+    let seconds = (steps.len().to_f64() * GRAVITY_STEP_SECONDS * 0.25).min(GRAVITY_SMOOTHING_SECONDS).max(0.3)
+    let spread = seconds / GRAVITY_STEP_SECONDS
+    let up_x = smoothed([steps[i].force.x * trust[i] for i in 0..steps.len()], spread)
+    let up_y = smoothed([steps[i].force.y * trust[i] for i in 0..steps.len()], spread)
+    let up_z = smoothed([steps[i].force.z * trust[i] for i in 0..steps.len()], spread)
+    let lean = [Quat.between(Vec3 { x: up_x[i], y: up_y[i], z: up_z[i] }, UP) for i in 0..steps.len()]
+    for i in 0..rotations.len() {
+        let (before, after, share) = slow_step_at(times[i] - times[0], steps.len())
+        rotations[i] = lean[before].mix(lean[after], share).after(rotations[i])
+    }
+}
+
+/// Turns the world with the camera's own heading, smoothed, so that yaw 0 stays ahead of the camera.
+priv fn follow_heading(mut track: OrientationTrack, follow_seconds: f64) {
+    let duration = track.times[track.times.len() - 1] - track.times[0]
+    let steps = (duration / GRAVITY_STEP_SECONDS).to_u64() + 1
+    let headings: Vec<f64> = Vec.with_capacity(steps)
+    let previous = 0.0
+    for i in 0..steps {
+        let time = track.times[0] + (i.to_f64() + 0.5) * GRAVITY_STEP_SECONDS
+        previous = nearest_turn(heading_of(track.at(time).apply(FORWARD)), previous)
+        headings.push(previous)
+    }
+    let ahead = smoothed(headings, follow_seconds / GRAVITY_STEP_SECONDS)
+    for i in 0..track.times.len() {
+        let (before, after, share) = slow_step_at(track.times[i] - track.times[0], steps)
+        let heading = ahead[before] * (1.0 - share) + ahead[after] * share
+        track.world_from_camera[i] = Quat.about_y(-heading).after(track.world_from_camera[i])
+    }
+}
+
+/// The two slow steps whose middles lie around `seconds`, and how far it is from the first to the second.
+priv fn slow_step_at(seconds: f64, steps: u64) -> (u64, u64, f64) {
+    let position = (seconds / GRAVITY_STEP_SECONDS - 0.5).max(0.0)
+    let before = std.num.min(position.to_u64(), steps - 1)
+    (before, std.num.min(before + 1, steps - 1), (position - before.to_f64()).min(1.0))
+}
+
+/// A bell-curve average, `spread` steps wide, holding the first and last values beyond the ends.
+priv fn smoothed(values: [f64], spread: f64) -> Vec<f64> {
+    let reach = (spread * 3.0).ceil().to_i64()
+    let weights = [(-0.5 * (offset.to_f64() / spread) * (offset.to_f64() / spread)).exp() for offset in 0..=reach]
+    let last = values.len().to_i64() - 1
+    let out: Vec<f64> = Vec.with_capacity(values.len())
+    for i in 0..=last {
+        let total = 0.0
+        let weight = 0.0
+        for offset in -reach..=reach {
+            let w = weights[offset.abs().to_u64()]
+            total += w * values[std.num.clamp(i + offset, 0, last).to_u64()]
+            weight += w
+        }
+        out.push(total / weight)
+    }
+    out
+}

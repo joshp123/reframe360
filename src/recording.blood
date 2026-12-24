@@ -1,0 +1,223 @@
+/// What the camera wrote after the video: lens calibration, motion samples and the time of every exposure.
+///
+/// An Insta360 file is an MP4 followed by a trailer of numbered records, with a directory of them at the very end.
+/// Times are the camera's own microsecond clock, held here as seconds since the first motion sample.
+namespace reframe360
+
+
+priv const TRAILER_MAGIC: str = "8db42d694ccc418790edff439fe026bf"
+priv const RECORD_METADATA: u8 = 1
+priv const RECORD_MOTION: u8 = 3
+priv const RECORD_EXPOSURE_FRONT: u8 = 4
+priv const RECORD_EXPOSURE_BACK: u8 = 12
+priv const MOTION_SAMPLE_BYTES: u64 = 20
+priv const EXPOSURE_SAMPLE_BYTES: u64 = 16
+
+/// The middle row of a frame is exposed this much before `gyro_timestamp` says: measured by matching image motion to the
+/// gyro on X5 (0.5 ms, 0.3 ms scatter) and consistent with X6 footage.
+priv const SENSOR_LAG_SECONDS: f64 = 0.0005
+
+pub struct Recording {
+    pub camera: str
+    /// The camera's name for its colour mode, such as `I_Log`.
+    pub colour_mode: str
+    /// The calibration numbers of the front lens, then the back lens.
+    pub calibration: [Vec<f64>; 2]
+    /// Side of the square of the calibration frame that the video shows.
+    pub window_side: f64
+    /// In a file with one video track per lens, the track that holds the front lens.
+    pub front_track: u64
+    /// Time the sensor takes to read a frame from its top row to its bottom row.
+    pub readout_seconds: f64
+    pub motion: Vec<MotionSample>
+    /// For each lens, when the middle row of each video frame was exposed.
+    pub frame_times: [Vec<f64>; 2]
+}
+
+@derive(Copy)
+pub struct MotionSample {
+    pub time: f64
+    /// Turn rate in radians per second.
+    pub turn_rate: Vec3
+    /// What the accelerometer felt, in g: about 1 g upwards when the camera is still.
+    pub force: Vec3
+}
+
+@derive(Copy)
+priv struct Span { from_byte: u64, to_byte: u64 }
+
+/// The fields of the camera's metadata message that reframing needs.
+priv struct Metadata {
+    camera: str = "Insta360"
+    colour_mode: str = ""
+    first_frame_us: u64 = 0
+    readout_ms: f64 = 0.0
+    window_side: f64 = 0.0
+    motion_delay_ms: f64 = 0.0
+    force_range_g: f64 = 16.0
+    turn_range_dps: f64 = 2000.0
+    tracks_in_calibration_order: bool = false
+    calibration: str = ""
+    short_calibration: str = ""
+}
+
+pub fn Recording.open(path: str) -> Recording needs { std.sys.Fs } fails { Problem } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot open $path: $kind"),
+    }
+    let parsed = try parse_recording(map.view_of(), path)
+    let _ = try std.ReadMap.close(move map)
+    parsed?
+}
+
+priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
+    let metadata_span = record(file, RECORD_METADATA) ?? fail problem("$path has no Insta360 trailer. Use the file as it came off the camera (.insv or .lrv); exporting or trimming in another app drops the lens and motion data")
+    let metadata = parse_metadata(file[metadata_span.from_byte..metadata_span.to_byte]) catch {
+        proto.Error { .. } => fail problem("$path has damaged camera metadata"),
+    }
+    let calibration = lens_calibrations(metadata) ?? fail problem("$path (${metadata.camera}) has no factory lens calibration reframe360 can read")
+    let motion_span = record(file, RECORD_MOTION) ?? fail problem("$path has no motion data, so its horizon cannot be levelled")
+    let motion_bytes = file[motion_span.from_byte..motion_span.to_byte]
+    if motion_bytes.len() < 2 * MOTION_SAMPLE_BYTES { fail problem("$path has no motion samples") }
+    let clock_start = motion_bytes.load_u64_le(0)
+    let front = record(file, RECORD_EXPOSURE_FRONT) ?? fail problem("$path has no exposure times, so its frames cannot be matched to the camera's motion")
+    let back = record(file, RECORD_EXPOSURE_BACK) ?? front
+    Recording {
+        camera: metadata.camera.clone()
+        colour_mode: metadata.colour_mode.clone()
+        window_side: if metadata.window_side > 0.0 { metadata.window_side } else { calibration[0][25] }
+        calibration
+        front_track: if metadata.tracks_in_calibration_order { 0 } else { 1 }
+        readout_seconds: metadata.readout_ms / 1000.0
+        motion: motion_samples(motion_bytes, clock_start, metadata)
+        frame_times: [
+            frame_times(file[front.from_byte..front.to_byte], clock_start, metadata),
+            frame_times(file[back.from_byte..back.to_byte], clock_start, metadata),
+        ]
+    }
+}
+
+/// Finds a record through the directory at the end of the file.
+priv fn record(file: [u8], wanted: u8) -> Option<Span> {
+    let footer_bytes: u64 = 78
+    if file.len() < footer_bytes { return .None }
+    let footer = file.len() - footer_bytes
+    if !file[file.len() - 32..].eq(TRAILER_MAGIC) { return .None }
+    let trailer_bytes = file.load_u32_le(footer + 38).to_u64()
+    let directory_bytes = file.load_u32_le(footer + 2).to_u64()
+    if trailer_bytes > file.len() || directory_bytes > footer { return .None }
+    let trailer = file.len() - trailer_bytes
+    let entry = footer - directory_bytes
+    while entry + 10 <= footer {
+        let size = file.load_u32_le(entry + 2).to_u64()
+        let start = trailer + file.load_u32_le(entry + 6).to_u64()
+        if file[entry] == wanted && size > 0 && start + size <= footer {
+            return .Some(Span { from_byte: start, to_byte: start + size })
+        }
+        entry += 10
+    }
+    .None
+}
+
+priv fn parse_metadata(message: [u8]) -> Metadata fails { proto.Error } {
+    let found = Metadata {}
+    let reader = proto.Reader.new(message, proto.Options {})?
+    while reader.next(message)? is .Some(field) {
+        match field.number() {
+            2 => found.camera = reader.string(message, field)?,
+            22 => found.colour_mode = reader.string(message, field)?,
+            24 => found.first_frame_us = reader.uint64(message, field)?,
+            25 => found.readout_ms = reader.double(message, field)?,
+            27 => found.window_side = child_number(message, reader, field, 3)?.to_f64(),
+            28 => found.motion_delay_ms = reader.double(message, field)?,
+            54 => found.short_calibration = reader.string(message, field)?,
+            65 => {
+                found.force_range_g = child_number(message, reader, field, 1)?.to_f64()
+                found.turn_range_dps = child_number(message, reader, field, 2)?.to_f64()
+            },
+            80 => found.tracks_in_calibration_order = reader.uint64(message, field)? == 2,
+            111 => found.calibration = reader.string(message, field)?,
+            _ => (),
+        }
+    }
+    found
+}
+
+priv fn child_number(message: [u8], parent: proto.Reader, field: proto.Field, wanted: u32) -> u64 fails { proto.Error } {
+    let reader = parent.child(message, field)?
+    while reader.next(message)? is .Some(inner) {
+        if inner.number() == wanted { return reader.uint64(message, inner)? }
+    }
+    0
+}
+
+/// The calibration is text: a lens count, the front lens's numbers, the back lens's numbers, and a trailing flag. Older
+/// firmware writes only a shorter form of the same model, which is laid out here as the long one.
+priv fn lens_calibrations(metadata: Metadata) -> Option<[Vec<f64>; 2]> {
+    let long = calibration_numbers(metadata.calibration)
+    if long.len() > 2 * CALIBRATION_NUMBERS_PER_LENS {
+        let per_lens = CALIBRATION_NUMBERS_PER_LENS
+        return .Some([long.slice(1, 1 + per_lens), long.slice(1 + per_lens, 1 + 2 * per_lens)])
+    }
+    let short = calibration_numbers(metadata.short_calibration)
+    if short.len() > 2 * 19 { return .Some([lengthened(short.slice(1, 20)), lengthened(short.slice(20, 39))]) }
+    .None
+}
+
+priv fn calibration_numbers(text: str) -> Vec<f64> {
+    let numbers: Vec<f64> = []
+    for word in text.split("_") {
+        if (try std.num.parse_f64(word)).ok() is .Some(n) { numbers.push(n) }
+    }
+    numbers
+}
+
+/// Short form: mirror, focal x y, centre x y, yaw pitch roll, offset x y z, k1 k2 k3, p1 p2, width height type.
+priv fn lengthened(short: Vec<f64>) -> Vec<f64> {
+    let long: Vec<f64> = [0.0 for _ in 0..CALIBRATION_NUMBERS_PER_LENS]
+    for i in 0..14 { long[i] = short[i] }
+    long[16] = short[15]
+    long[17] = short[14]
+    for i in 0..3 { long[24 + i] = short[16 + i] }
+    long
+}
+
+/// The motion chip sits turned in the body: the front lens's right, down and forward are its -z, x and -y.
+priv fn motion_samples(bytes: [u8], clock_start: u64, metadata: Metadata) -> Vec<MotionSample> {
+    let force_unit = metadata.force_range_g / 32768.0
+    let turn_unit = radians(metadata.turn_range_dps) / 32768.0
+    let count = bytes.len() / MOTION_SAMPLE_BYTES
+    let samples: Vec<MotionSample> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * MOTION_SAMPLE_BYTES
+        samples.push(MotionSample {
+            time: (bytes.load_u64_le(at) - clock_start).to_f64() / 1.0e6
+            force: chip_axes_to_camera(bytes, at + 8).scaled(force_unit)
+            turn_rate: chip_axes_to_camera(bytes, at + 14).scaled(turn_unit)
+        })
+    }
+    samples
+}
+
+priv fn chip_axes_to_camera(bytes: [u8], at: u64) -> Vec3 {
+    let x = bytes.load_u16_le(at).to_f64() - 32768.0
+    let y = bytes.load_u16_le(at + 2).to_f64() - 32768.0
+    let z = bytes.load_u16_le(at + 4).to_f64() - 32768.0
+    Vec3 { x: -z, y: x, z: -y }
+}
+
+/// Exposures are recorded from before the first video frame, so counting starts at the one stamped as that frame. The
+/// stamp marks the end of the exposure; the picture shows its middle.
+priv fn frame_times(bytes: [u8], clock_start: u64, metadata: Metadata) -> Vec<f64> {
+    let times: Vec<f64> = []
+    for i in 0..bytes.len() / EXPOSURE_SAMPLE_BYTES {
+        let at = i * EXPOSURE_SAMPLE_BYTES
+        let stamp = bytes.load_u64_le(at)
+        if stamp + 1000 >= metadata.first_frame_us {
+            let exposure_seconds = std.f64.from_bits(bytes.load_u64_le(at + 8))
+            let since_start = stamp.to_i64() - clock_start.to_i64()
+            times.push(since_start.to_f64() / 1.0e6 + metadata.motion_delay_ms / 1000.0 - SENSOR_LAG_SECONDS - exposure_seconds * 0.5)
+        }
+    }
+    times
+}

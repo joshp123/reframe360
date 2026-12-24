@@ -1,0 +1,62 @@
+/// The JSON Schema an MCP client shows its model, written by the compiler from the struct the tool decodes into: field
+/// names, types, defaults and doc comments cannot drift from the code that reads them.
+namespace reframe360
+
+@deriver(reframe360.derive_tool_schema)
+pub trait ToolSchema { fn json_schema(probe: Option<Self>) -> str }
+
+pub fn derive_tool_schema(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let text = definition_schema(schema, schema.target)?
+        let b = std.meta.builder(schema)
+        std.meta.emit_one(b, "json_schema", std.meta.OverflowMode.Default, quote { $text })
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn definition_schema(schema: std.meta.Schema, definition: std.meta.Def) -> str fails { std.meta.Refused } {
+    let info = std.meta.def_info(schema, definition)
+    match info.shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            let properties: Vec<str> = []
+            let required: Vec<str> = []
+            for field in fields {
+                properties.push("${std.json.encode(field.name)}:${field_schema(schema, field)?}")
+                if field.r#default is .Required && !is_option(schema, field.ty) { required.push(std.json.encode(field.name)) }
+            }
+            "{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":[${std.text.join(required, ",")}],\"additionalProperties\":false}"
+        },
+        std.meta.DefShape.Enum { variants, .. } => {
+            let names = [std.json.encode(std.text.ascii_lower_str(variant.name)) for variant in variants]
+            "{\"type\":\"string\",\"enum\":[${std.text.join(names, ",")}]}"
+        },
+        _ => fail std.meta.Refused { field: "", reason: "a tool argument must be a struct or a plain enum" },
+    }
+}
+
+priv fn field_schema(schema: std.meta.Schema, field: std.meta.Field) -> str fails { std.meta.Refused } {
+    let shape = type_schema(schema, field.ty, field.name)?
+    if field.doc.is_empty() { fail std.meta.Refused { field: field.name.clone(), reason: "needs a `///` comment: it is what the model reads" } }
+    let described: view str = shape[..shape.len() - 1]
+    "$described,\"description\":${std.json.encode(field.doc)}}"
+}
+
+priv fn type_schema(schema: std.meta.Schema, ty: std.meta.Ty, field: str) -> str fails { std.meta.Refused } {
+    match std.meta.ty_node(schema, ty) {
+        std.meta.TyNode.Bool => "{\"type\":\"boolean\"}",
+        std.meta.TyNode.Str => "{\"type\":\"string\"}",
+        std.meta.TyNode.Scalar { kind } => if kind is .F64 { "{\"type\":\"number\"}" } else { "{\"type\":\"integer\"}" },
+        std.meta.TyNode.Named { def, args } => {
+            let path = std.meta.def_info(schema, def).path
+            if path == "std.Option" { return type_schema(schema, args[0], field)? }
+            if path == "std.Vec" { return "{\"type\":\"array\",\"items\":${type_schema(schema, args[0], field)?}}" }
+            definition_schema(schema, def)?
+        },
+        _ => fail std.meta.Refused { field: field.clone(), reason: "has a type JSON Schema cannot describe" },
+    }
+}
+
+priv fn is_option(schema: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    std.meta.ty_node(schema, ty) is .Named { def, .. } && std.meta.def_info(schema, def).path == "std.Option"
+}
