@@ -17,6 +17,10 @@ pub fn shot_range(clip: Clip, path: CameraPath, start: Option<f64>, end: Option<
     ShotRange { first, count: after - first }
 }
 
+pub fn check_shutter(shutter_angle: f64) fails { Problem } {
+    if !(shutter_angle >= 0.0 && shutter_angle <= 360.0) { fail problem("`shutter_angle` should be from 0 to 360") }
+}
+
 pub fn check_size(width: u64, height: u64) fails { Problem } {
     for side in [width, height] {
         if side < 16 || side > 7680 || side % 2 != 0 { fail problem("a video of ${width}x$height cannot be made: width and height should be even, from 16 to 7680") }
@@ -54,16 +58,17 @@ priv struct RenderFacts {
 pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> ()) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let path = CameraPath.through(asked.keyframes.list)?
     check_size(asked.width, asked.height)?
+    check_shutter(asked.shutter_angle)?
     let rendered_from = original_beside(asked.input_path)
     let shot = Shot.open(rendered_from, asked.mode, asked.follow_seconds, asked.grade, asked.lut_path)?
     let clip = shot.clip
     let range = shot_range(clip, path, asked.start, asked.end)?
-    let frames = shot.render(path, asked.shutter_angle, range.first, range.count, asked.width, asked.height, asked.output_path, { done => report(done, range.count) })?
+    shot.render(path, asked.shutter_angle, range.first, range.count, asked.width, asked.height, asked.output_path, { done => report(done, range.count) })?
     let facts = RenderFacts {
         output_path: asked.output_path.clone()
         note: if rendered_from.ends_with(".lrv") { .Some("Only the small proxy was there. Put the .insv original beside it for full quality.") } else { .None }
         rendered_from
-        seconds: hundredths(clip.time_of(frames))
+        seconds: hundredths(clip.time_of(range.count))
         width: asked.width
         height: asked.height
         frames_per_second: hundredths(clip.frame_rate.per_second())

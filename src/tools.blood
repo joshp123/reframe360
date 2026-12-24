@@ -54,7 +54,7 @@ pub struct InspectSphere {
     pub width: u64 = 1920
     /// Height of the planned video, for the shape of the outline.
     pub height: u64 = 1080
-    /// What yaw is measured from. `world`: where the front lens faced in the first frame, all through the clip. `follow`: the camera's own heading, smoothed. `camera`: the front lens, with nothing stabilised. Render with the mode you looked with.
+    /// What yaw is measured from. `world`, the default: where the front lens faced in the first frame, all through the clip. `follow`: the camera's own heading, smoothed. `camera`: the front lens, with nothing stabilised. Render with the mode you looked with.
     pub mode: Hold = Hold.World
     /// In `follow` mode, over how many seconds the view catches up with the camera.
     pub follow_seconds: f64 = 1.2
@@ -81,13 +81,13 @@ pub struct PreviewReframe {
     pub width: u64 = 1920
     /// Height of the planned video in pixels.
     pub height: u64 = 1080
-    /// What the picture holds on to. `world`: a level horizon and a fixed direction. `follow`: a level horizon, turning smoothly with the camera. `camera`: nothing, so it shakes as the camera did.
+    /// What the picture holds on to. `world`, the default: a level horizon and a fixed direction. `follow`: a level horizon, turning smoothly with the camera. `camera`: nothing, so it shakes as the camera did.
     pub mode: Hold = Hold.World
     /// In `follow` mode, over how many seconds the view catches up with the camera.
     pub follow_seconds: f64 = 1.2
     /// Blur for the virtual camera's own moves, as the shutter angle of a film camera: 180 looks natural, 0 keeps every frame sharp, 360 smears most.
     pub shutter_angle: f64 = 180.0
-    /// `auto` turns I-Log recordings into normal Rec.709 colour and leaves others as they are. `none` keeps the recorded colour.
+    /// `auto`, the default, turns I-Log recordings into normal Rec.709 colour and leaves others as they are. `none` keeps the recorded colour.
     pub grade: Grading = Grading.Auto
     /// A .cube colour table to use instead of the built-in I-Log conversion.
     pub lut_path: Option<str> = .None
@@ -115,13 +115,13 @@ pub struct ReframeClip {
     pub width: u64 = 1920
     /// Height in pixels.
     pub height: u64 = 1080
-    /// What the picture holds on to. `world`: a level horizon and a fixed direction. `follow`: a level horizon, turning smoothly with the camera. `camera`: nothing, so it shakes as the camera did.
+    /// What the picture holds on to. `world`, the default: a level horizon and a fixed direction. `follow`: a level horizon, turning smoothly with the camera. `camera`: nothing, so it shakes as the camera did.
     pub mode: Hold = Hold.World
     /// In `follow` mode, over how many seconds the view catches up with the camera.
     pub follow_seconds: f64 = 1.2
     /// Blur for the virtual camera's own moves, as the shutter angle of a film camera: 180 looks natural, 0 keeps every frame sharp, 360 smears most.
     pub shutter_angle: f64 = 180.0
-    /// `auto` turns I-Log recordings into normal Rec.709 colour and leaves others as they are. `none` keeps the recorded colour, for grading elsewhere.
+    /// `auto`, the default, turns I-Log recordings into normal Rec.709 colour and leaves others as they are. `none` keeps the recorded colour, for grading elsewhere.
     pub grade: Grading = Grading.Auto
     /// A .cube colour table to use instead of the built-in I-Log conversion.
     pub lut_path: Option<str> = .None
@@ -215,6 +215,7 @@ pub fn Tool.run(tool: Tool, report: (u64, u64) -> ()) -> Reply needs { std.tasks
         .InspectCuts(asked) => inspect_cuts(asked)?,
     }
     if reply.picture is .Some(picture) && tool.output_path() is .Some(path) {
+        make_folder_for(path)?
         std.sys.Fs.write_atomic(path, picture) catch {
             std.sys.IoError { kind, .. } => fail problem("cannot write $path: $kind"),
         }

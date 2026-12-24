@@ -22,12 +22,14 @@ priv struct CameraTurning { seconds_per_value: f64, most_degrees_per_second: Vec
 
 pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let path: Option<CameraPath> = if asked.keyframes.list.is_empty() { .None } else { .Some(CameraPath.through(asked.keyframes.list)?) }
+    check_size(asked.width, asked.height)?
     let looked_at = proxy_beside(asked.input_path)
     let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, .Auto, .None)?
     let clip = shot.clip
     let start = asked.start ?? match path { .Some(planned) => planned.starts_at(), .None => 0.0 }
     let end = asked.end ?? match path { .Some(planned) => planned.ends_at(), .None => clip.duration() }
     let frames = if asked.times.is_empty() {
+        if start > end { fail problem("`start` (${hundredths(start)} s) comes after `end` (${hundredths(end)} s)") }
         spread(clip.frame_at(start)?, clip.frame_at(end)?, asked.count)
     } else {
         let chosen: Vec<u64> = []
@@ -81,7 +83,8 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
     let range = shot_range(clip, path, asked.start, asked.end)?
     if asked.count == 0 || asked.count > MOST_FRAMES { fail problem("ask for 1 to $MOST_FRAMES frames at a time") }
     check_size(asked.width, asked.height)?
-    let frames = spread(range.first, range.first + range.count - 1, std.num.min(asked.count, range.count))
+    check_shutter(asked.shutter_angle)?
+    let frames = spread(range.first, range.first + range.count - 1, asked.count)
     let sheet = Sheet.new(frames.len(), 1, asked.width, asked.height)
     let aims = [path.at(clip.time_of(frame)) for frame in frames]
     let views = [shot.views_during(path, frame, asked.shutter_angle, sheet.tile_width, sheet.tile_height) for frame in frames]
@@ -99,8 +102,9 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
     Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
 }
 
-/// Evenly spread from the first frame to the last, both included.
-priv fn spread(first: u64, last: u64, count: u64) -> Vec<u64> {
+/// Evenly spread from the first frame to the last, both included; each frame once.
+priv fn spread(first: u64, last: u64, most: u64) -> Vec<u64> {
+    let count = std.num.min(most, last - first + 1)
     if count == 1 { return [(first + last) / 2] }
     [first + (last - first) * i / (count - 1) for i in 0..count]
 }
