@@ -73,6 +73,7 @@ priv struct Metadata {
     motion_delay_ms: f64 = 0.0
     force_range_g: f64 = 16.0
     turn_range_dps: f64 = 2000.0
+    motion_is_raw: bool = false
     cover_setting: u64 = 0
     cover_detected: u64 = 0
     tracks_in_calibration_order: bool = false
@@ -155,6 +156,7 @@ priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
     let metadata = read_metadata(file, path)?
     let calibration = lens_calibrations(metadata) ?? fail problem("$path (${metadata.camera}) has no factory lens calibration reframe360 can read")
     let motion_span = record(file, RECORD_MOTION) ?? fail problem("$path has no motion data, so its horizon cannot be levelled")
+    if !metadata.motion_is_raw { fail problem("$path (${metadata.camera}) records its motion in an older form. reframe360 reads the X4, X5 and X6") }
     let motion_bytes = file[motion_span.from_byte..motion_span.to_byte]
     if motion_bytes.len() < 2 * MOTION_SAMPLE_BYTES { fail problem("$path has no motion samples") }
     let clock_start = motion_bytes.load_u64_le(0)
@@ -212,6 +214,7 @@ priv fn parse_metadata(message: [u8]) -> Metadata fails { proto.Error } {
             27 => found.window_side = child_number(message, reader, field, 3)?.to_f64(),
             28 => found.motion_delay_ms = reader.double(message, field)?,
             54 => found.short_calibration = reader.string(message, field)?,
+            62 => found.motion_is_raw = reader.uint64(message, field)? == 1,
             65 => {
                 found.force_range_g = child_number(message, reader, field, 1)?.to_f64()
                 found.turn_range_dps = child_number(message, reader, field, 2)?.to_f64()
