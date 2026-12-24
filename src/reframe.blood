@@ -1,0 +1,77 @@
+/// The tool that renders a shot.
+namespace reframe360
+
+/// The frames of a clip that a shot covers.
+@derive(Copy)
+pub struct ShotRange { pub first: u64, pub count: u64 }
+
+/// From the first keyframe to the last, unless told otherwise.
+pub fn shot_range(clip: Clip, path: CameraPath, start: Option<f64>, end: Option<f64>) -> ShotRange fails { Problem } {
+    let from_time = start ?? path.starts_at()
+    let to_time = end ?? path.ends_at()
+    let first = clip.frame_at(from_time)?
+    let after = if to_time >= clip.duration() { clip.frame_at(to_time)? + 1 } else { clip.frame_at(to_time)? }
+    if after <= first {
+        fail problem("the shot runs from ${hundredths(from_time)} to ${hundredths(to_time)} s, which leaves nothing to show. Give a later keyframe, or a later `end`")
+    }
+    ShotRange { first, count: after - first }
+}
+
+pub fn check_size(width: u64, height: u64) fails { Problem } {
+    for side in [width, height] {
+        if side < 16 || side > 7680 || side % 2 != 0 { fail problem("a video of ${width}x$height cannot be made: width and height should be even, from 16 to 7680") }
+    }
+}
+
+@derive(std.Json)
+pub struct FastestPan { pub degrees_per_second: f64, pub at: f64 }
+
+/// Where the virtual camera moves fastest, which stills cannot show.
+pub fn fastest_pan(clip: Clip, path: CameraPath, range: ShotRange) -> FastestPan {
+    let fastest = FastestPan { degrees_per_second: 0.0, at: clip.time_of(range.first) }
+    for frame in range.first..range.first + range.count - 1 {
+        let speed = angle_between(path.at(clip.time_of(frame)), path.at(clip.time_of(frame + 1))) * clip.frame_rate.per_second()
+        if speed > fastest.degrees_per_second { fastest = FastestPan { degrees_per_second: speed, at: clip.time_of(frame) } }
+    }
+    FastestPan { degrees_per_second: fastest.degrees_per_second.round(), at: hundredths(fastest.at) }
+}
+
+priv fn angle_between(a: Aim, b: Aim) -> f64 {
+    let turned = Quat.about_y(radians(b.yaw)).after(Quat.about_x(radians(b.pitch))).apply(FORWARD)
+    let before = Quat.about_y(radians(a.yaw)).after(Quat.about_x(radians(a.pitch))).apply(FORWARD)
+    degrees(std.f64.atan2(before.cross(turned).length(), before.dot(turned)))
+}
+
+@derive(std.Json)
+priv struct RenderFacts {
+    output_path: str
+    rendered_from: str
+    seconds: f64
+    width: u64
+    height: u64
+    frames_per_second: f64
+    fastest_pan: FastestPan
+    @std.Json(omit_empty: true)
+    note: Option<str>
+}
+
+pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> ()) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = CameraPath.through(asked.keyframes.list)?
+    check_size(asked.width, asked.height)?
+    let rendered_from = original_beside(asked.input_path)
+    let shot = Shot.open(rendered_from, asked.mode, asked.follow_seconds, asked.grade, asked.lut_path)?
+    let clip = shot.clip
+    let range = shot_range(clip, path, asked.start, asked.end)?
+    let frames = shot.render(path, range.first, range.count, asked.width, asked.height, asked.output_path, { done => report(done, range.count) })?
+    let facts = RenderFacts {
+        output_path: asked.output_path.clone()
+        note: if rendered_from.ends_with(".lrv") { .Some("Only the small proxy was there. Put the .insv original beside it for full quality.") } else { .None }
+        rendered_from
+        seconds: hundredths(clip.time_of(frames))
+        width: asked.width
+        height: asked.height
+        frames_per_second: hundredths(clip.frame_rate.per_second())
+        fastest_pan: fastest_pan(clip, path, range)
+    }
+    Reply { facts: std.json.encode(facts), picture: .None }
+}

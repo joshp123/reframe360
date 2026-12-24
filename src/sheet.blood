@@ -1,0 +1,53 @@
+/// Pictures in rows, each under a caption, on one canvas that a model can take in at a glance.
+namespace reframe360
+
+/// Models shrink a picture larger than this before they look at it.
+priv const SHEET_SIDE: u64 = 1536
+priv const CAPTION_HEIGHT: u64 = 20
+priv const CAPTION_INSET: i64 = 4
+
+pub struct Sheet {
+    pub canvas: Canvas
+    pub tile_width: u64
+    pub tile_height: u64
+    priv columns: u64
+}
+
+/// Lays out `tiles` pictures, as large as fits, with `groups_of` (or a multiple of it) in each row.
+pub fn Sheet.new(tiles: u64, groups_of: u64, width: u64, height: u64) -> Sheet {
+    let columns = groups_of
+    let rows = tiles
+    let tile = (0u64, 0u64)
+    while true {
+        tile = tile_size(columns, width, height)
+        rows = (tiles + columns - 1) / columns
+        if rows * (tile.1 + CAPTION_HEIGHT) <= SHEET_SIDE { break }
+        columns += groups_of
+    }
+    Sheet {
+        canvas: Canvas.new(std.num.min(columns, tiles) * tile.0, rows * (tile.1 + CAPTION_HEIGHT))
+        tile_width: tile.0
+        tile_height: tile.1
+        columns
+    }
+}
+
+/// How many rows of `groups_of` pictures one sheet holds.
+pub fn Sheet.most_groups(groups_of: u64, width: u64, height: u64) -> u64 { SHEET_SIDE / (tile_size(groups_of, width, height).1 + CAPTION_HEIGHT) }
+
+/// The left and top edge of a tile's picture.
+pub fn Sheet.corner(sheet: Sheet, tile: u64) -> (u64, u64) {
+    (tile % sheet.columns * sheet.tile_width, tile / sheet.columns * (sheet.tile_height + CAPTION_HEIGHT) + CAPTION_HEIGHT)
+}
+
+pub fn Sheet.put(mut sheet: Sheet, tile: u64, rgb48: [u8], caption: str) {
+    let corner = sheet.corner(tile)
+    sheet.canvas.place(rgb48, sheet.tile_width, corner.0, corner.1)
+    sheet.canvas.write(corner.0.to_i64() + CAPTION_INSET, corner.1.to_i64() - CAPTION_HEIGHT.to_i64() + 2, sheet.tile_width - 8, caption, WHITE)
+}
+
+/// Even sizes, which every video format can hold.
+priv fn tile_size(columns: u64, width: u64, height: u64) -> (u64, u64) {
+    let tile_width = SHEET_SIDE / columns / 2 * 2
+    (tile_width, std.num.max(tile_width * height / width / 2 * 2, 2))
+}

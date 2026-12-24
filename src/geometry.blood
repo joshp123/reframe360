@@ -7,6 +7,9 @@ pub fn radians(degrees: f64) -> f64 { degrees * PI / 180.0 }
 
 pub fn degrees(radians: f64) -> f64 { radians * 180.0 / PI }
 
+/// Rounded to two decimals, for facts that someone reads.
+pub fn hundredths(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
 @derive(Copy)
 pub struct Vec3 { pub x: f64, pub y: f64, pub z: f64 }
 

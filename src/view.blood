@@ -23,11 +23,11 @@ pub fn View.through_camera(aim: Aim, width: u64, height: u64) -> View {
     }
 }
 
-/// How finely a view shows the middle of its picture.
-pub fn View.pixels_per_degree(fov: f64, width: u64) -> f64 {
-    match View.through_camera(Aim { yaw: 0.0, pitch: 0.0, roll: 0.0, fov }, width, width) {
+/// How finely the middle of the picture shows the world.
+pub fn View.pixels_per_degree(view: View) -> f64 {
+    match view {
         .Camera { focal, .. } => focal * PI / 180.0,
-        .Sphere { width: across, .. } => across / 360.0,
+        .Sphere { width, .. } => width / 360.0,
     }
 }
 
@@ -47,4 +47,10 @@ pub fn View.direction(view: View, x: f64, y: f64) -> Vec3 {
             Vec3 { x: pitch.cos() * yaw.sin(), y: -pitch.sin(), z: pitch.cos() * yaw.cos() }
         },
     }
+}
+
+/// Where a direction lies on a map of the whole sphere: the opposite of `View.Sphere`'s `direction`.
+pub fn place_on_sphere(direction: Vec3, width: f64, height: f64) -> (f64, f64) {
+    let pitch = (-direction.y).clamp(-1.0, 1.0).asin()
+    ((heading_of(direction) / PI + 1.0) * 0.5 * width, (0.5 - pitch / PI) * height)
 }

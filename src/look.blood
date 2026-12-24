@@ -1,0 +1,160 @@
+/// The tools that show an agent what surrounds the camera, and what a camera move would look like.
+namespace reframe360
+
+priv const MOST_MOMENTS: u64 = 18
+priv const MOST_FRAMES: u64 = 24
+priv const TURNING_STEPS: f64 = 40.0
+
+@derive(std.Json)
+priv struct SphereFacts {
+    looked_at: str
+    camera: str
+    seconds: f64
+    frames_per_second: f64
+    shown_at: Vec<f64>
+    camera_turning: CameraTurning
+}
+
+/// How fast the camera itself was turned, for each stretch of the whole clip: swings and throws stand out, still
+/// stretches are near 0.
+@derive(std.Json)
+priv struct CameraTurning { seconds_per_value: f64, most_degrees_per_second: Vec<u64> }
+
+pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path: Option<CameraPath> = if asked.keyframes.list.is_empty() { .None } else { .Some(CameraPath.through(asked.keyframes.list)?) }
+    let looked_at = proxy_beside(asked.input_path)
+    let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, .Auto, .None)?
+    let clip = shot.clip
+    let start = asked.start ?? match path { .Some(planned) => planned.starts_at(), .None => 0.0 }
+    let end = asked.end ?? match path { .Some(planned) => planned.ends_at(), .None => clip.duration() }
+    let frames = if asked.times.is_empty() {
+        spread(clip.frame_at(start)?, clip.frame_at(end)?, asked.count)
+    } else {
+        let chosen: Vec<u64> = []
+        for time in asked.times { chosen.push(clip.frame_at(time)?) }
+        chosen
+    }
+    if frames.is_empty() || frames.len() > MOST_MOMENTS { fail problem("ask for 1 to $MOST_MOMENTS moments at a time") }
+    let sheet = Sheet.new(frames.len(), 1, 2, 1)
+    let view = View.Sphere { width: sheet.tile_width.to_f64(), height: sheet.tile_height.to_f64() }
+    let stills = shot.stills(frames, [view for _ in frames], sheet.tile_width, sheet.tile_height)?
+    for i in 0..frames.len() {
+        let exposed_at = clip.exposed_at(0, frames[i])
+        let turning = clip.recording.fastest_turn(exposed_at - 0.05, exposed_at + 0.05)
+        sheet.put(i, stills[i], "${hundredths(clip.time_of(frames[i]))} s   camera turning ${turning.round().to_i64()} deg/s")
+        draw_grid(mut sheet, i)
+        draw_lens_seam(mut sheet, i, shot.track.at(exposed_at))
+        if path is .Some(planned) { draw_framing(mut sheet, i, planned.at(clip.time_of(frames[i])), asked.width, asked.height) }
+    }
+    let step = (clip.duration() / TURNING_STEPS).max(0.5)
+    let starts = clip.exposed_at(0, 0)
+    let facts = SphereFacts {
+        looked_at
+        camera: clip.recording.camera.clone()
+        seconds: hundredths(clip.duration())
+        frames_per_second: hundredths(clip.frame_rate.per_second())
+        shown_at: [hundredths(clip.time_of(frame)) for frame in frames]
+        camera_turning: CameraTurning {
+            seconds_per_value: hundredths(step)
+            most_degrees_per_second: [
+                clip.recording.fastest_turn(starts + i.to_f64() * step, starts + (i + 1).to_f64() * step).round().to_u64()
+                for i in 0..(clip.duration() / step).ceil().to_u64()
+            ]
+        }
+    }
+    Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
+}
+
+@derive(std.Json)
+priv struct PreviewFacts {
+    looked_at: str
+    shot_seconds: f64
+    shown_at: Vec<f64>
+    fastest_pan: FastestPan
+}
+
+pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = CameraPath.through(asked.keyframes.list)?
+    let looked_at = proxy_beside(asked.input_path)
+    let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, asked.grade, asked.lut_path)?
+    let clip = shot.clip
+    let range = shot_range(clip, path, asked.start, asked.end)?
+    if asked.count == 0 || asked.count > MOST_FRAMES { fail problem("ask for 1 to $MOST_FRAMES frames at a time") }
+    check_size(asked.width, asked.height)?
+    let frames = spread(range.first, range.first + range.count - 1, std.num.min(asked.count, range.count))
+    let sheet = Sheet.new(frames.len(), 1, asked.width, asked.height)
+    let aims = [path.at(clip.time_of(frame)) for frame in frames]
+    let views = [View.through_camera(aim, sheet.tile_width, sheet.tile_height) for aim in aims]
+    let stills = shot.stills(frames, views, sheet.tile_width, sheet.tile_height)?
+    for i in 0..frames.len() {
+        let aim = aims[i]
+        sheet.put(i, stills[i], "${hundredths(clip.time_of(frames[i]))} s  yaw ${aim.yaw.round().to_i64()} pitch ${aim.pitch.round().to_i64()} fov ${aim.fov.round().to_i64()}")
+    }
+    let facts = PreviewFacts {
+        looked_at
+        shot_seconds: hundredths(clip.time_of(range.count))
+        shown_at: [hundredths(clip.time_of(frame)) for frame in frames]
+        fastest_pan: fastest_pan(clip, path, range)
+    }
+    Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
+}
+
+/// Evenly spread from the first frame to the last, both included.
+priv fn spread(first: u64, last: u64, count: u64) -> Vec<u64> {
+    if count == 1 { return [(first + last) / 2] }
+    [first + (last - first) * i / (count - 1) for i in 0..count]
+}
+
+/// Dotted lines every 30° of yaw and pitch, with a denser one on the horizon.
+priv fn draw_grid(mut sheet: Sheet, tile: u64) {
+    let corner = sheet.corner(tile)
+    let left = corner.0.to_i64()
+    let top = corner.1.to_i64()
+    let width = sheet.tile_width.to_i64()
+    let height = sheet.tile_height.to_i64()
+    for i in 1..12i64 {
+        for y in 0..height / 6 { sheet.canvas.pixel(left + width * i / 12, top + y * 6, WHITE) }
+    }
+    for i in 1..6i64 {
+        let gap = if i == 3 { 2i64 } else { 6 }
+        for x in 0..width / gap { sheet.canvas.pixel(left + x * gap, top + height * i / 6, WHITE) }
+    }
+    let yaw_labels_apart = if width >= 768 { 1i64 } else { 2 }
+    for i in 1..12i64 {
+        if (i - 6) % yaw_labels_apart != 0 { continue }
+        let label = "${i * 30 - 180}"
+        sheet.canvas.label(left + width * i / 12 - text_width(label).to_i64() / 2, top + height - 18, label, WHITE)
+    }
+    for i in 1..6i64 {
+        sheet.canvas.label(left, top + height * i / 6 - 8, "${90 - i * 30}", WHITE)
+    }
+}
+
+/// Red dots where one lens hands over to the other, turned the way the camera was. Things close to the camera can look
+/// broken there.
+priv fn draw_lens_seam(mut sheet: Sheet, tile: u64, world_from_camera: Quat) {
+    for i in 0..180 {
+        let around = radians(i.to_f64() * 2.0)
+        mark(mut sheet, tile, world_from_camera.apply(Vec3 { x: around.cos(), y: around.sin(), z: 0.0 }), RED)
+    }
+}
+
+/// The edge of the planned picture, in yellow.
+priv fn draw_framing(mut sheet: Sheet, tile: u64, aim: Aim, width: u64, height: u64) {
+    let view = View.through_camera(aim, width, height)
+    let right = width.to_f64() - 1.0
+    let bottom = height.to_f64() - 1.0
+    for i in 0..=400 {
+        let along = i.to_f64() / 400.0
+        for y in [0.0f64, bottom] { mark(mut sheet, tile, view.direction(along * right, y), YELLOW) }
+        for x in [0.0f64, right] { mark(mut sheet, tile, view.direction(x, along * bottom), YELLOW) }
+    }
+}
+
+priv fn mark(mut sheet: Sheet, tile: u64, direction: Vec3, ink: Ink) {
+    let corner = sheet.corner(tile)
+    let place = place_on_sphere(direction, sheet.tile_width.to_f64(), sheet.tile_height.to_f64())
+    let x = std.num.min(place.0.to_u64(), sheet.tile_width - 2)
+    let y = std.num.min(place.1.to_u64(), sheet.tile_height - 2)
+    sheet.canvas.dot((corner.0 + x).to_i64(), (corner.1 + y).to_i64(), ink)
+}

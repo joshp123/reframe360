@@ -1,62 +1,81 @@
-/// The JSON Schema an MCP client shows its model, written by the compiler from the struct the tool decodes into: field
-/// names, types, defaults and doc comments cannot drift from the code that reads them.
+/// What an MCP client tells its model about each tool, written by the compiler from the types the arguments decode into.
+/// Names, types and comments cannot drift from the code that reads them.
 namespace reframe360
 
-@deriver(reframe360.derive_tool_schema)
-pub trait ToolSchema { fn json_schema(probe: Option<Self>) -> str }
-
-pub fn derive_tool_schema(schema: std.meta.Schema) -> std.meta.DerivePlan {
-    try {
-        let text = definition_schema(schema, schema.target)?
-        let b = std.meta.builder(schema)
-        std.meta.emit_one(b, "json_schema", std.meta.OverflowMode.Default, quote { $text })
-    } catch {
-        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
-    }
+/// A type a tool argument can have.
+@deriver(reframe360.derive_argument_type, uses: [reframe360.followed_by])
+pub trait ArgumentType {
+    /// Its JSON Schema, without the outer braces.
+    fn schema_members() -> str
 }
 
-priv fn definition_schema(schema: std.meta.Schema, definition: std.meta.Def) -> str fails { std.meta.Refused } {
-    let info = std.meta.def_info(schema, definition)
-    match info.shape {
+/// The tools themselves: an enum with one variant for each, holding the struct of its arguments.
+@deriver(reframe360.derive_tool_list, uses: [reframe360.followed_by, reframe360.ArgumentType])
+pub trait ToolList {
+    /// The `tools` array of an MCP `tools/list` answer.
+    fn tools_json() -> str
+}
+
+impl ArgumentType for str { fn schema_members() -> str { "\"type\":\"string\"" } }
+impl ArgumentType for f64 { fn schema_members() -> str { "\"type\":\"number\"" } }
+impl ArgumentType for u64 { fn schema_members() -> str { "\"type\":\"integer\",\"minimum\":0" } }
+impl<T: ArgumentType> ArgumentType for std.Option<T> { fn schema_members() -> str { ArgumentType.schema_members<T>() } }
+impl<T: ArgumentType> ArgumentType for std.Vec<T> { fn schema_members() -> str { "\"type\":\"array\",\"items\":{${ArgumentType.schema_members<T>()}}" } }
+
+pub fn followed_by(a: str, b: str) -> str { "$a$b" }
+
+pub fn derive_argument_type(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(schema)
+    let written = match std.meta.def_info(schema, schema.target).shape {
         std.meta.DefShape.Struct { fields, .. } => {
-            let properties: Vec<str> = []
-            let required: Vec<str> = []
-            for field in fields {
-                properties.push("${std.json.encode(field.name)}:${field_schema(schema, field)?}")
-                if field.r#default is .Required && !is_option(schema, field.ty) { required.push(std.json.encode(field.name)) }
+            let start = "\"type\":\"object\",\"additionalProperties\":false,\"properties\":{"
+            let written = quote { $start }
+            for i in 0..fields.len() {
+                let field = fields[i].clone()
+                if field.doc.is_empty() { return std.meta.DerivePlan.Refuse { field: field.name, reason: "needs a `///` comment: it is what the model reads" } }
+                let opening = "${if i == 0 { "" } else { "," }}${std.json.encode(field.name)}:{\"description\":${std.json.encode(field.doc)},"
+                let closing = "}"
+                written = quote { $(schema.uses[0])($(schema.uses[0])($written, $opening), $(schema.uses[0])($(schema.trait_def).schema_members::<$(field.ty)>(), $closing)) }
             }
-            "{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":[${std.text.join(required, ",")}],\"additionalProperties\":false}"
+            let required = [std.json.encode(field.name) for field in fields if field.r#default is .Required]
+            let ending = "},\"required\":[${std.text.join(required, ",")}]"
+            quote { $(schema.uses[0])($written, $ending) }
         },
         std.meta.DefShape.Enum { variants, .. } => {
-            let names = [std.json.encode(std.text.ascii_lower_str(variant.name)) for variant in variants]
-            "{\"type\":\"string\",\"enum\":[${std.text.join(names, ",")}]}"
+            let choices = [std.json.encode(std.text.ascii_lower_str(variant.name)) for variant in variants]
+            let written = "\"type\":\"string\",\"enum\":[${std.text.join(choices, ",")}]"
+            quote { $written }
         },
-        _ => fail std.meta.Refused { field: "", reason: "a tool argument must be a struct or a plain enum" },
+        _ => return std.meta.DerivePlan.Refuse { field: "", reason: "a tool argument is a struct or an enum" },
     }
+    std.meta.emit_one(b, "schema_members", std.meta.OverflowMode.Default, written)
 }
 
-priv fn field_schema(schema: std.meta.Schema, field: std.meta.Field) -> str fails { std.meta.Refused } {
-    let shape = type_schema(schema, field.ty, field.name)?
-    if field.doc.is_empty() { fail std.meta.Refused { field: field.name.clone(), reason: "needs a `///` comment: it is what the model reads" } }
-    let described: view str = shape[..shape.len() - 1]
-    "$described,\"description\":${std.json.encode(field.doc)}}"
-}
-
-priv fn type_schema(schema: std.meta.Schema, ty: std.meta.Ty, field: str) -> str fails { std.meta.Refused } {
-    match std.meta.ty_node(schema, ty) {
-        std.meta.TyNode.Bool => "{\"type\":\"boolean\"}",
-        std.meta.TyNode.Str => "{\"type\":\"string\"}",
-        std.meta.TyNode.Scalar { kind } => if kind is .F64 { "{\"type\":\"number\"}" } else { "{\"type\":\"integer\"}" },
-        std.meta.TyNode.Named { def, args } => {
-            let path = std.meta.def_info(schema, def).path
-            if path == "std.Option" { return type_schema(schema, args[0], field)? }
-            if path == "std.Vec" { return "{\"type\":\"array\",\"items\":${type_schema(schema, args[0], field)?}}" }
-            definition_schema(schema, def)?
-        },
-        _ => fail std.meta.Refused { field: field.clone(), reason: "has a type JSON Schema cannot describe" },
+pub fn derive_tool_list(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    let std.meta.DefShape.Enum { variants, .. } = std.meta.def_info(schema, schema.target).shape else {
+        return std.meta.DerivePlan.Refuse { field: "", reason: "the tools are an enum with one variant for each" }
     }
+    let b = std.meta.builder(schema)
+    let start = "["
+    let written = quote { $start }
+    for i in 0..variants.len() {
+        let variant = variants[i].clone()
+        let opening = "${if i == 0 { "" } else { "," }}{\"name\":${std.json.encode(snake_case(variant.name))},\"description\":${std.json.encode(variant.doc)},\"inputSchema\":{"
+        let closing = "}}"
+        written = quote { $(schema.uses[0])($(schema.uses[0])($written, $opening), $(schema.uses[0])($(schema.uses[1]).schema_members::<$(variant.fields[0].ty)>(), $closing)) }
+    }
+    let ending = "]"
+    std.meta.emit_one(b, "tools_json", std.meta.OverflowMode.Default, quote { $(schema.uses[0])($written, $ending) })
 }
 
-priv fn is_option(schema: std.meta.Schema, ty: std.meta.Ty) -> bool {
-    std.meta.ty_node(schema, ty) is .Named { def, .. } && std.meta.def_info(schema, def).path == "std.Option"
+/// `InspectSphere` as `inspect_sphere`.
+priv fn snake_case(name: str) -> str {
+    let letters: [u8] = name
+    let written: Vec<u8> = []
+    for letter in letters {
+        let is_capital = letter >= 'A' && letter <= 'Z'
+        if is_capital && !written.is_empty() { written.push('_') }
+        written.push(if is_capital { letter + 32 } else { letter })
+    }
+    std.text.from_utf8_lossy(written)
 }

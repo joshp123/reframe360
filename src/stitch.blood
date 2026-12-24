@@ -83,22 +83,25 @@ pub fn Stitcher.match_colours(mut stitcher: Stitcher, pictures: LensPictures, se
     }
 }
 
-/// Draws the view as 16-bit red, green, blue, `width` across, into `out`.
-pub fn Stitcher.draw(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, mut out: [u8]) needs { std.tasks.Tasks } {
+/// Draws the view as 16-bit red, green, blue, `width` across, into `out`. `fineness` pixels are drawn for each pixel of
+/// the view in both directions.
+pub fn Stitcher.draw(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, mut out: [u8]) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut out, width * CELL * 6) { strip, mut rows =>
-        stitcher.draw_strip(pictures, view, pose, grade, width, strip * CELL, mut rows)
+        stitcher.draw_strip(pictures, view, pose, grade, width, fineness, strip * CELL, mut rows)
     }
 }
 
-priv fn Stitcher.draw_strip(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, top: u64, mut rows: [u8]) {
+priv fn Stitcher.draw_strip(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, top: u64, mut rows: [u8]) {
     let height = rows.len() / (width * 6)
     let cells = (width + CELL - 1) / CELL
     let upper: Vec<Corner> = Vec.with_capacity(cells + 1)
     let lower: Vec<Corner> = Vec.with_capacity(cells + 1)
+    let upper_y = place_in_view(top, fineness)
+    let lower_y = place_in_view(top + CELL, fineness)
     for i in 0..=cells {
-        let x = (i * CELL).to_f64()
-        upper.push(stitcher.corner(view.direction(x, top.to_f64()), pose, pictures.lens_px))
-        lower.push(stitcher.corner(view.direction(x, (top + CELL).to_f64()), pose, pictures.lens_px))
+        let x = place_in_view(i * CELL, fineness)
+        upper.push(stitcher.corner(view.direction(x, upper_y), pose, pictures.lens_px))
+        lower.push(stitcher.corner(view.direction(x, lower_y), pose, pictures.lens_px))
     }
     for cell in 0..cells {
         let left = cell * CELL
@@ -125,6 +128,8 @@ priv fn Stitcher.draw_strip(stitcher: Stitcher, pictures: LensPictures, view: Vi
         }
     }
 }
+
+priv fn place_in_view(pixel: u64, fineness: u64) -> f64 { (pixel.to_f64() + 0.5) / fineness.to_f64() - 0.5 }
 
 /// Finds a direction of the world in both lenses.
 priv fn Stitcher.corner(stitcher: Stitcher, direction: Vec3, pose: FramePose, lens_px: u64) -> Corner {
@@ -258,7 +263,7 @@ priv fn catmull_rom(t: f32) -> simd<f32, 8> {
 
 /// Limited-range BT.709 levels to red, green and blue from 0 to 1.
 @inline(always)
-priv fn to_rgb(recorded: simd<f32, 4>) -> simd<f32, 4> {
+pub fn to_rgb(recorded: simd<f32, 4>) -> simd<f32, 4> {
     let y = (recorded.lane(0) - 4096.0) / 56064.0
     let cb = (recorded.lane(1) - 32768.0) / 57344.0
     let cr = (recorded.lane(2) - 32768.0) / 57344.0
@@ -266,7 +271,7 @@ priv fn to_rgb(recorded: simd<f32, 4>) -> simd<f32, 4> {
 }
 
 @inline(always)
-priv fn store_rgb48(colour: simd<f32, 4>, mut rows: [u8], at: u64) {
+pub fn store_rgb48(colour: simd<f32, 4>, mut rows: [u8], at: u64) {
     let levels16 = (colour.clamp(0.0, 1.0) * std.simd.f32x4.splat(65535.0) + std.simd.f32x4.splat(0.5)).to_i32()
     std.bytes.store_u16_le_slice(mut rows, at, levels16.lane(0).to_u16())
     std.bytes.store_u16_le_slice(mut rows, at + 2, levels16.lane(1).to_u16())

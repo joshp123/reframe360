@@ -1,0 +1,98 @@
+/// The tool that shows which clips there are.
+namespace reframe360
+
+/// As many as one sheet holds with their names readable.
+priv const MOST_CLIPS: u64 = 28
+
+@derive(std.Json)
+priv struct ClipList {
+    clips_found: u64
+    /// Each one once: the .insv original where there is one, otherwise the .lrv proxy.
+    clips: Vec<ListedClip>
+    @std.Json(omit_empty: true)
+    unreadable: Vec<str>
+    @std.Json(omit_empty: true)
+    note: Option<str>
+}
+
+@derive(std.Json)
+priv struct ListedClip { path: str, camera: str, recorded_at: str, seconds: u64 }
+
+pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs } fails { Problem } {
+    let paths = clips_in(asked.folder)?
+    if asked.skip >= paths.len() { fail problem("${asked.folder} has ${paths.len()} Insta360 clips (.insv or .lrv), so there are none after the first ${asked.skip}") }
+    let after = std.num.min(asked.skip + MOST_CLIPS, paths.len())
+    let sheet = Sheet.new(after - asked.skip, 1, 2, 1)
+    let i_log = Grade.i_log()
+    let clips: Vec<ListedClip> = []
+    let unreadable: Vec<str> = []
+    for path in paths[asked.skip..after] {
+        let overview = Overview.read(path) catch {
+            Problem { message } => {
+                unreadable.push(message)
+                continue
+            },
+        }
+        let still = match overview.thumbnail {
+            .Some(thumbnail) => thumbnail.drawn(i_log, overview.colour_mode == "I_Log", sheet.tile_width, sheet.tile_height),
+            .None => [],
+        }
+        sheet.put(clips.len(), still, "${std.path.file_name(path) ?? path} ${overview.seconds}s")
+        clips.push(ListedClip { path: path.clone(), camera: overview.camera, recorded_at: overview.recorded_at, seconds: overview.seconds })
+    }
+    let note: Option<str> = if after < paths.len() { .Some("There are more. Call again with `skip` $after.") } else { .None }
+    Reply {
+        facts: std.json.encode(ClipList { clips_found: paths.len(), clips, unreadable, note })
+        picture: .Some(Canvas.jpeg(sheet.canvas)?)
+    }
+}
+
+/// Every recording under a folder once, in the order of their names.
+priv fn clips_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let entries = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot look in $folder: $kind"),
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    let found: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let path = std.path.join(folder, entry.name)
+        if entry.kind is .Dir {
+            found.append_move(clips_in(path)?)
+        } else if entry.name.ends_with(".insv") || entry.name.ends_with(".lrv") && original_beside(path) == path {
+            found.push(path)
+        }
+    }
+    found
+}
+
+/// The picture made smaller, as 16-bit red, green, blue.
+priv fn Thumbnail.drawn(thumbnail: Thumbnail, i_log: Grade, is_i_log: bool, width: u64, height: u64) -> Vec<u8> {
+    let still = std.bytes.Bytes.zeroed(width * height * 6)
+    let rows = still.slice_mut(0, width * height * 6)
+    let colours = thumbnail.width * thumbnail.height
+    for y in 0..height {
+        for x in 0..width {
+            let left = x * thumbnail.width / width
+            let top = y * thumbnail.height / height
+            let light: u64 = 0
+            let covered: u64 = 0
+            for row in top..(y + 1) * thumbnail.height / height {
+                for column in left..(x + 1) * thumbnail.width / width {
+                    light += thumbnail.nv12[row * thumbnail.width + column].to_u64()
+                    covered += 1
+                }
+            }
+            let pair = colours + top / 2 * thumbnail.width + left / 2 * 2
+            let recorded = std.simd.f32x4.from_array([
+                light.to_f32() / covered.to_f32() * 256.0,
+                thumbnail.nv12[pair].to_f32() * 256.0,
+                thumbnail.nv12[pair + 1].to_f32() * 256.0,
+                0.0,
+            ])
+            let colour = to_rgb(recorded)
+            store_rgb48(if is_i_log { i_log.apply(colour) } else { colour }, mut rows, (y * width + x) * 6)
+        }
+    }
+    still.view_of().to_vec()
+}

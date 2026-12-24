@@ -4,9 +4,9 @@
 /// Times are the camera's own microsecond clock, held here as seconds since the first motion sample.
 namespace reframe360
 
-
 priv const TRAILER_MAGIC: str = "8db42d694ccc418790edff439fe026bf"
 priv const RECORD_METADATA: u8 = 1
+priv const RECORD_THUMBNAIL: u8 = 2
 priv const RECORD_MOTION: u8 = 3
 priv const RECORD_EXPOSURE_FRONT: u8 = 4
 priv const RECORD_EXPOSURE_BACK: u8 = 12
@@ -43,12 +43,27 @@ pub struct MotionSample {
     pub force: Vec3
 }
 
+/// What a clip is, without reading its motion or decoding its video.
+pub struct Overview {
+    pub camera: str
+    /// By the camera's clock, as `2026-11-06 14:02:05`.
+    pub recorded_at: str
+    pub seconds: u64
+    pub colour_mode: str
+    pub thumbnail: Option<Thumbnail>
+}
+
+/// The first moment of a clip as the camera itself stitched it: the whole sphere, as limited-range NV12.
+pub struct Thumbnail { pub width: u64, pub height: u64, pub nv12: Vec<u8> }
+
 @derive(Copy)
 priv struct Span { from_byte: u64, to_byte: u64 }
 
 /// The fields of the camera's metadata message that reframing needs.
 priv struct Metadata {
     camera: str = "Insta360"
+    recorded_at: u64 = 0
+    seconds: u64 = 0
     colour_mode: str = ""
     first_frame_us: u64 = 0
     readout_ms: f64 = 0.0
@@ -62,19 +77,78 @@ priv struct Metadata {
 }
 
 pub fn Recording.open(path: str) -> Recording needs { std.sys.Fs } fails { Problem } {
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
-        std.sys.IoError { kind, .. } => fail problem("cannot open $path: $kind"),
-    }
+    let map = open_map(path)?
     let parsed = try parse_recording(map.view_of(), path)
     let _ = try std.ReadMap.close(move map)
     parsed?
 }
 
-priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
-    let metadata_span = record(file, RECORD_METADATA) ?? fail problem("$path has no Insta360 trailer. Use the file as it came off the camera (.insv or .lrv); exporting or trimming in another app drops the lens and motion data")
-    let metadata = parse_metadata(file[metadata_span.from_byte..metadata_span.to_byte]) catch {
+pub fn Overview.read(path: str) -> Overview needs { std.sys.Fs } fails { Problem } {
+    let map = open_map(path)?
+    let parsed = try parse_overview(map.view_of(), path)
+    let _ = try std.ReadMap.close(move map)
+    parsed?
+}
+
+/// The fastest the camera was turned between two moments of its clock, in degrees per second, averaged over tenths of a
+/// second.
+pub fn Recording.fastest_turn(recording: Recording, from_time: f64, to_time: f64) -> f64 {
+    let motion = recording.motion.view_of()
+    let i = motion.partition_point { sample => sample.time < from_time }
+    let fastest: f64 = 0.0
+    while i < motion.len() && motion[i].time < to_time {
+        let tenth_ends = motion[i].time + 0.1
+        let turned = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let samples: f64 = 0.0
+        while i < motion.len() && motion[i].time < tenth_ends {
+            turned = turned.plus(motion[i].turn_rate)
+            samples += 1.0
+            i += 1
+        }
+        fastest = fastest.max(turned.length() / samples)
+    }
+    degrees(fastest)
+}
+
+priv fn open_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot open $path: $kind"),
+    }
+}
+
+priv fn read_metadata(file: [u8], path: str) -> Metadata fails { Problem } {
+    let span = record(file, RECORD_METADATA) ?? fail problem("$path has no Insta360 trailer. Use the file as it came off the camera (.insv or .lrv); exporting or trimming in another app drops the lens and motion data")
+    parse_metadata(file[span.from_byte..span.to_byte]) catch {
         proto.Error { .. } => fail problem("$path has damaged camera metadata"),
     }
+}
+
+priv fn parse_overview(file: [u8], path: str) -> Overview fails { Problem } {
+    let metadata = read_metadata(file, path)?
+    let digits = "${metadata.recorded_at}"
+    Overview {
+        camera: metadata.camera
+        recorded_at: if digits.len() == 14 { "${digits[0..4]}-${digits[4..6]}-${digits[6..8]} ${digits[8..10]}:${digits[10..12]}:${digits[12..14]}" } else { "" }
+        seconds: metadata.seconds
+        colour_mode: metadata.colour_mode
+        thumbnail: thumbnail(file)
+    }
+}
+
+/// A header of ten numbers, of which the fifth and sixth are the width and height, then the picture.
+priv fn thumbnail(file: [u8]) -> Option<Thumbnail> {
+    let header_bytes: u64 = 40
+    let span = record(file, RECORD_THUMBNAIL) ?? return .None
+    let bytes = file[span.from_byte..span.to_byte]
+    if bytes.len() < header_bytes { return .None }
+    let width = bytes.load_u32_le(16).to_u64()
+    let height = bytes.load_u32_le(20).to_u64()
+    if width == 0 || width % 2 != 0 || height % 2 != 0 || bytes.len() - header_bytes != width * height * 3 / 2 { return .None }
+    .Some(Thumbnail { width, height, nv12: bytes[header_bytes..].to_vec() })
+}
+
+priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
+    let metadata = read_metadata(file, path)?
     let calibration = lens_calibrations(metadata) ?? fail problem("$path (${metadata.camera}) has no factory lens calibration reframe360 can read")
     let motion_span = record(file, RECORD_MOTION) ?? fail problem("$path has no motion data, so its horizon cannot be levelled")
     let motion_bytes = file[motion_span.from_byte..motion_span.to_byte]
@@ -125,6 +199,8 @@ priv fn parse_metadata(message: [u8]) -> Metadata fails { proto.Error } {
     while reader.next(message)? is .Some(field) {
         match field.number() {
             2 => found.camera = reader.string(message, field)?,
+            7 => found.recorded_at = reader.uint64(message, field)?,
+            10 => found.seconds = reader.uint64(message, field)?,
             22 => found.colour_mode = reader.string(message, field)?,
             24 => found.first_frame_us = reader.uint64(message, field)?,
             25 => found.readout_ms = reader.double(message, field)?,
