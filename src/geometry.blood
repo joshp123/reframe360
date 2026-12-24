@@ -81,7 +81,12 @@ pub fn Quat.between(from_direction: Vec3, to_direction: Vec3) -> Quat {
     let a = from_direction.normalized()
     let b = to_direction.normalized()
     let w = 1.0 + a.dot(b)
-    if w < 1.0e-9 { return Quat.about_x(PI) }
+    if w < 1.0e-9 {
+        // Opposite directions: half a turn about any axis at right angles to them.
+        let aside = if a.x.abs() < 0.9 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } } else { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+        let axis = a.cross(aside).normalized()
+        return Quat { x: axis.x, y: axis.y, z: axis.z, w: 0.0 }
+    }
     let c = a.cross(b)
     Quat { x: c.x, y: c.y, z: c.z, w }.normalized()
 }

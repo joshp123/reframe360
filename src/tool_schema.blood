@@ -34,7 +34,7 @@ pub fn derive_argument_type(schema: std.meta.Schema) -> std.meta.DerivePlan {
                 let field = fields[i].clone()
                 if field.doc.is_empty() { return std.meta.DerivePlan.Refuse { field: field.name, reason: "needs a `///` comment: it is what the model reads" } }
                 let opening = "${if i == 0 { "" } else { "," }}${std.json.encode(field.name)}:{\"description\":${std.json.encode(field.doc)},"
-                let closing = "}"
+                let closing = "${default_member(field.r#default)}}"
                 written = quote { $(schema.uses[0])($(schema.uses[0])($written, $opening), $(schema.uses[0])($(schema.trait_def).schema_members::<$(field.ty)>(), $closing)) }
             }
             let required = [std.json.encode(field.name) for field in fields if field.r#default is .Required]
@@ -49,6 +49,18 @@ pub fn derive_argument_type(schema: std.meta.Schema) -> std.meta.DerivePlan {
         _ => return std.meta.DerivePlan.Refuse { field: "", reason: "a tool argument is a struct or an enum" },
     }
     std.meta.emit_one(b, "schema_members", std.meta.OverflowMode.Default, written)
+}
+
+/// The value a left-out argument takes, where the declaration writes it out.
+priv fn default_member(declared: std.meta.Default) -> str {
+    let std.meta.Default.Literal { value } = declared else { return "" }
+    match value {
+        .Str { value } => ",\"default\":${std.json.encode(value)}",
+        .U64 { value } => ",\"default\":$value",
+        .Int { low, .. } => ",\"default\":$low",
+        .F64 { bits } | .Float { bits } => ",\"default\":${std.json.encode(std.f64.from_bits(bits))}",
+        _ => "",
+    }
 }
 
 pub fn derive_tool_list(schema: std.meta.Schema) -> std.meta.DerivePlan {

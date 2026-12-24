@@ -4,9 +4,9 @@ Lets an AI agent edit 360° video from Insta360 cameras, without Insta360 Studio
 
 The camera records in every direction at once. The agent looks around the recording, decides where a virtual camera should point at each moment, and gets back a normal video: steady, level, with the two lenses joined and the colour converted. It talks to agents over [MCP](https://modelcontextprotocol.io), and works from the command line too.
 
-[![Four moments of an edit made by an agent](docs/edit.jpg)](https://github.com/joshp123/reframe360/releases/latest/download/arch.mp4)
+[![Four moments of an edit made by an agent](docs/edit.jpg)](https://github.com/joshp123/reframe360/releases/download/v0.3.0/arch.mp4)
 
-*[Watch the edit](https://github.com/joshp123/reframe360/releases/latest/download/arch.mp4) (19 seconds, here without its sound). Claude Opus 5.6 made it from five raw recordings in five minutes, rendering included. It had no other tools, and one instruction: "Make me a landscape video of 15 to 20 seconds out of them, with me in it."*
+*[Watch the edit](https://github.com/joshp123/reframe360/releases/download/v0.3.0/arch.mp4) (19 seconds, here without its sound). Claude Opus 5.6 made it from five raw recordings in five minutes, rendering included. It had no other tools, and one instruction: "Make me a landscape video of 15 to 20 seconds out of them, with me in it."*
 
 ## How an agent works with it
 
@@ -77,11 +77,11 @@ Version 0.3 is a rewrite in [Blood](https://github.com/anomalyco/blood). The lef
 | How far apart the lenses put distant scenery where they meet | 0.22° | 0.07° |
 | The same, for things up to about 3 m away | 1.08° | 0.09° |
 | The same for distant scenery, filmed through an ND filter | 4.90° | 0.11° |
-| Shake left in a locked shot while the camera swings fast | 0.33° | 0.13° |
+| Shake left in a locked shot while the camera swings, its worst 5% of frames | 0.30° | 0.17° |
 | I-Log colour, average difference from Insta360's own LUT, in 8-bit levels | 17.0 | 1.4 |
-| A 6 s, 720p shot from the small proxy, on a busy M4 MacBook Pro | 40 to 58 s | 3 to 4 s |
+| Time to render a 6 s, 720p shot from the small proxy, on an M4 MacBook Pro | 43 s | 2.7 s |
 
-In a 1080p picture, 1° is about 20 pixels. The first four rows compare small patches of both lenses' pictures all around the join, in about 60 moments of seven clips, and give the median. Shake is the root mean square change of motion from frame to frame.
+In a 1080p picture, 1° is about 20 pixels. The rows about the join compare small patches of both lenses' pictures all the way around it, in about 50 moments of seven clips, and give the median. Shake is how much the motion changes from one frame to the next.
 
 `export_resolve_fusion` is gone: its Fusion setup needed a stitched video that the tool could not make. For Resolve, render a `.mov` with `grade` set to `none`.
 

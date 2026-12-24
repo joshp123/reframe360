@@ -15,7 +15,7 @@ pub struct Keyframe {
     pub roll: f64 = 0.0
     /// Horizontal field of view in degrees. 40-100 looks like a normal lens, 120-180 like an ultra-wide, and 200-320 with pitch -90 makes a little planet.
     pub fov: f64 = 80.0
-    /// How the move leaves this keyframe: `smooth` eases in and out, `linear` keeps a constant speed.
+    /// How the move leaves this keyframe: `smooth`, the default, eases in and out; `linear` keeps a constant speed.
     pub ease: Ease = Ease.Smooth
 }
 
