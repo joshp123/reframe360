@@ -15,13 +15,18 @@ pub struct FisheyeLens {
     /// The distortion terms in file order: radial r² to r¹⁰, tangential, tangential growth with r², prism r², prism r⁴.
     pub distortion: [f64; 13]
     pub lens_from_camera: Mat3
+    /// How much a filter or guard over the lens enlarges the picture 90° from its axis; 1 without one.
+    pub cover_scale: f64
 }
 
 pub const CALIBRATION_NUMBERS_PER_LENS: u64 = 27
 
+/// A cover enlarges the middle of the picture by this much less than the edge: the shape of Insta360's own X5 guard profile.
+priv const COVER_SCALE_GROWTH: f64 = 0.0052
+
 /// Reads one lens from its 27 calibration numbers, for a picture `lens_px` across that shows the middle `window_side` of
 /// the frame the lens was calibrated in.
-pub fn FisheyeLens.from_calibration(numbers: [f64], window_side: f64, lens_px: f64, faces_back: bool) -> FisheyeLens {
+pub fn FisheyeLens.from_calibration(numbers: [f64], window_side: f64, lens_px: f64, cover_scale: f64, faces_back: bool) -> FisheyeLens {
     let frame_width = numbers[24] * 0.5
     let frame_height = numbers[25]
     let scale = lens_px / window_side
@@ -39,13 +44,14 @@ pub fn FisheyeLens.from_calibration(numbers: [f64], window_side: f64, lens_px: f
         centre_y: (numbers[4] - (frame_height - window_side) * 0.5) * scale
         distortion
         lens_from_camera: mounted.matrix()
+        cover_scale
     }
 }
 
 /// Where a direction in the camera's frame lands in this lens's picture, in pixels.
 pub fn FisheyeLens.project(lens: FisheyeLens, direction: Vec3) -> (f64, f64) {
-    let ray = lens.lens_from_camera.apply(direction)
-    let inverse_depth = 1.0 / (ray.z + lens.mirror * ray.length())
+    let ray = lens.lens_from_camera.apply(direction).normalized()
+    let inverse_depth = 1.0 / (ray.z + lens.mirror)
     let x = ray.x * inverse_depth
     let y = ray.y * inverse_depth
     let d = lens.distortion
@@ -55,5 +61,11 @@ pub fn FisheyeLens.project(lens: FisheyeLens, direction: Vec3) -> (f64, f64) {
     let tangential_y = d[6] + d[8] * r2
     let bent_x = x * radial + (r2 + 2.0 * x * x) * tangential_x + 2.0 * x * y * tangential_y + r2 * (d[9] + r2 * d[11])
     let bent_y = y * radial + (r2 + 2.0 * y * y) * tangential_y + 2.0 * x * y * tangential_x + r2 * (d[10] + r2 * d[12])
-    (lens.focal_x * bent_x + lens.centre_x, lens.focal_y * bent_y + lens.centre_y)
+    let enlarged = if lens.cover_scale == 1.0 {
+        1.0
+    } else {
+        let from_axis = ray.z.clamp(-1.0, 1.0).acos() / (PI * 0.5)
+        lens.cover_scale - COVER_SCALE_GROWTH * (1.0 - from_axis * from_axis)
+    }
+    (lens.focal_x * bent_x * enlarged + lens.centre_x, lens.focal_y * bent_y * enlarged + lens.centre_y)
 }
