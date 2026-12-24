@@ -1,0 +1,47 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, name: macos-arm64 }
+          - { runner: ubuntu-24.04, name: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, name: linux-arm64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    env:
+      # The newest Clang on the runner; Apple's own on a Mac.
+      BLOOD_CC: ${{ startsWith(matrix.name, 'linux') && 'clang-18' || 'clang' }}
+      # Runs on processors older than the runner's.
+      BLOOD_CPU: ${{ startsWith(matrix.name, 'linux') && 'generic' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: blood build -o reframe360
+      - name: Pack
+        run: |
+          ./reframe360 --version
+          tar -czf reframe360-${{ matrix.name }}.tar.gz reframe360 LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reframe360-${{ matrix.name }}
+          path: reframe360-${{ matrix.name }}.tar.gz
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: gh release upload "$GITHUB_REF_NAME" reframe360-${{ matrix.name }}.tar.gz --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
