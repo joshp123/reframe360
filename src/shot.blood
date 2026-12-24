@@ -18,8 +18,8 @@ pub fn Shot.open(path: str, hold: Hold, follow_seconds: f64, grading: Grading, l
     Shot { clip, track, grade }
 }
 
-/// About how long the colour match between the lenses is averaged over.
-priv const COLOUR_SETTLE_SECONDS: f64 = 0.25
+/// About how long the agreement between the lenses is averaged over.
+priv const SEAM_SETTLE_SECONDS: f64 = 0.25
 
 /// Draws `count` frames from `first` through the camera path and encodes them with the clip's sound. Calls `report` with
 /// the number of frames done after each one, and returns it at the end.
@@ -49,14 +49,14 @@ priv fn Shot.read_and_draw(shot: Shot, path: CameraPath, first: u64, count: u64,
 /// While one picture is drawn, the one before it is written and the next frame is read.
 priv fn Shot.draw_all(shot: Shot, path: CameraPath, first: u64, width: u64, height: u64, lens_px: u64, mut reader: FrameReader, mut writer: VideoWriter, report: u64 -> ()) -> u64 needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
     let stitcher = Stitcher.new(shot.clip.lenses(lens_px))
-    let settle_frames = COLOUR_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
+    let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
     let frame = std.bytes.Bytes.new()
     let next_frame = std.bytes.Bytes.new()
     let picture = std.bytes.Bytes.new()
     let done: u64 = 0
     let has_frame = reader.next(mut frame)?
     while has_frame {
-        stitcher.match_colours(LensPictures { bytes: frame.view_of(), lens_px }, settle_frames)
+        stitcher.match_lenses(LensPictures { bytes: frame.view_of(), lens_px }, settle_frames)
         scope {
             let drawing = fork { shot.draw(stitcher, LensPictures { bytes: frame.view_of(), lens_px }, path, first + done, width, height) }
             let written: Result<(), Problem> = if done > 0 { try writer.add(picture.view_of()) } else { .Ok(()) }
@@ -89,7 +89,7 @@ pub fn Shot.stills(shot: Shot, frames: [u64], views: [View], width: u64, height:
         let pictures = LensPictures { bytes: recorded, lens_px }
         let i = stills.len()
         let twice_as_fine = std.bytes.Bytes.zeroed(width * height * 24)
-        stitcher.match_colours(pictures, 1.0)
+        stitcher.match_lenses(pictures, 1.0)
         stitcher.draw(pictures, views[i], shot.clip.pose(shot.track, frames[i]), shot.grade, width * 2, 2, mut twice_as_fine.slice_mut(0, twice_as_fine.len()))
         stills.push(averaged_by_twos(twice_as_fine.view_of(), width))
     }
