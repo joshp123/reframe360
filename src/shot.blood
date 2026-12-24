@@ -9,7 +9,7 @@ pub struct Shot {
 
 /// Reads a clip and works out how the camera was held. A `.cube` table at `lut_path` replaces the built-in colour.
 pub fn Shot.open(path: str, hold: Hold, follow_seconds: f64, grading: Grading, lut_path: Option<str>) -> Shot needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
-    if hold is .Follow && follow_seconds <= 0.0 { fail problem("`follow_seconds` should be more than 0") }
+    if hold is .Follow && !(follow_seconds > 0.0) { fail problem("`follow_seconds` should be more than 0") }
     let clip = Clip.open(path)?
     let track = OrientationTrack.solve(clip.recording, hold, follow_seconds)
     let grade: Option<Grade> = match lut_path {

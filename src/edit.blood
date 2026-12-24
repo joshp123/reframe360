@@ -44,10 +44,12 @@ pub fn join_shots(asked: JoinShots) -> Reply needs { std.sys.Fs, std.sys.Process
     }
     make_folder_for(asked.output_path)?
     let unfinished = "${asked.output_path}.part"
-    feed_tool(ffmpeg_path(), [
+    let joined = try feed_tool(ffmpeg_path(), [
         "-v", "error", "-y", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe,fd", "-i", "pipe:0",
         "-c", "copy", "-movflags", "+faststart", "-f", container, unfinished.clone(),
-    ], list)?
+    ], list)
+    if joined is .Err(_) { let _ = try std.sys.Fs.remove(unfinished) }
+    joined?
     put_in_place(unfinished, asked.output_path)?
     let facts = JoinFacts { output_path: asked.output_path.clone(), seconds: hundredths(seconds), cuts: shot_ends.slice(0, shot_ends.len() - 1) }
     Reply { facts: std.json.encode(facts), picture: .None }
