@@ -97,8 +97,8 @@ pub fn Clip.decode_size(clip: Clip, pixels_per_degree: f64) -> u64 {
 pub fn Clip.lenses(clip: Clip, lens_px: u64) -> [FisheyeLens; 2] {
     let window_side = clip.recording.window_side
     let lenses = [
-        FisheyeLens.from_calibration(clip.recording.calibration[0], window_side, lens_px.to_f64(), false),
-        FisheyeLens.from_calibration(clip.recording.calibration[1], window_side, lens_px.to_f64(), true),
+        FisheyeLens.from_calibration(clip.recording.calibration[0], window_side, lens_px.to_f64(), clip.recording.cover_scale, false),
+        FisheyeLens.from_calibration(clip.recording.calibration[1], window_side, lens_px.to_f64(), clip.recording.cover_scale, true),
     ]
     let centre_shift = (lens_px.to_f64() / clip.lens_px.to_f64() - 1.0) * 0.5
     for i in 0..2 {

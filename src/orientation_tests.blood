@@ -13,7 +13,7 @@ priv fn handheld_minute(gyro_error: Vec3) -> (Recording, Vec<Quat>) {
         motion.push(MotionSample { time, turn_rate: turn_rate.plus(gyro_error), force: current.inverse().apply(UP) })
     }
     let recording = Recording {
-        camera: "test", colour_mode: "", calibration: [[], []], window_side: 1.0, front_track: 0, readout_seconds: 0.0
+        camera: "test", colour_mode: "", calibration: [[], []], window_side: 1.0, cover_scale: 1.0, front_track: 0, readout_seconds: 0.0
         motion, frame_times: [[0.0], [0.0]]
     }
     (recording, truth)

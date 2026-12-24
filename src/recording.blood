@@ -25,6 +25,8 @@ pub struct Recording {
     pub calibration: [Vec<f64>; 2]
     /// Side of the square of the calibration frame that the video shows.
     pub window_side: f64
+    /// See `FisheyeLens.cover_scale`.
+    pub cover_scale: f64
     /// In a file with one video track per lens, the track that holds the front lens.
     pub front_track: u64
     /// Time the sensor takes to read a frame from its top row to its bottom row.
@@ -71,6 +73,8 @@ priv struct Metadata {
     motion_delay_ms: f64 = 0.0
     force_range_g: f64 = 16.0
     turn_range_dps: f64 = 2000.0
+    cover_setting: u64 = 0
+    cover_detected: u64 = 0
     tracks_in_calibration_order: bool = false
     calibration: str = ""
     short_calibration: str = ""
@@ -161,6 +165,7 @@ priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
         colour_mode: metadata.colour_mode.clone()
         window_side: if metadata.window_side > 0.0 { metadata.window_side } else { calibration[0][25] }
         calibration
+        cover_scale: cover_scale(metadata)
         front_track: if metadata.tracks_in_calibration_order { 0 } else { 1 }
         readout_seconds: metadata.readout_ms / 1000.0
         motion: motion_samples(motion_bytes, clock_start, metadata)
@@ -211,7 +216,9 @@ priv fn parse_metadata(message: [u8]) -> Metadata fails { proto.Error } {
                 found.force_range_g = child_number(message, reader, field, 1)?.to_f64()
                 found.turn_range_dps = child_number(message, reader, field, 2)?.to_f64()
             },
+            68 => found.cover_setting = reader.uint64(message, field)?,
             80 => found.tracks_in_calibration_order = reader.uint64(message, field)? == 2,
+            104 => found.cover_detected = reader.uint64(message, field)?,
             111 => found.calibration = reader.string(message, field)?,
             _ => (),
         }
@@ -225,6 +232,20 @@ priv fn child_number(message: [u8], parent: proto.Reader, field: proto.Field, wa
         if inner.number() == wanted { return reader.uint64(message, inner)? }
     }
     0
+}
+
+/// The calibration describes bare lenses, whatever is fitted over them. The camera notes a guard or ND filter it was told
+/// of or found by itself. Its effect was measured where the two lenses must agree: X6 with ND64 filters on four clips of
+/// our own, the guards of X4 and X5 in orbis-reframe's notes.
+priv fn cover_scale(metadata: Metadata) -> f64 {
+    let was_set = match metadata.cover_setting { 4 | 5 | 7 | 8 | 9 | 12 => true, _ => false }
+    let was_found = match metadata.cover_detected { 1 | 2 | 4 | 5 | 6 | 7 | 8 => true, _ => false }
+    if !was_set && !was_found { return 1.0 }
+    match metadata.camera {
+        "Insta360 X4" => 1.015,
+        "Insta360 X5" => 1.024,
+        _ => 1.0225,
+    }
 }
 
 /// The calibration is text: a lens count, the front lens's numbers, the back lens's numbers, and a trailing flag. Older
