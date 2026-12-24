@@ -4,7 +4,7 @@ namespace reframe360
 
 /// Turns 360 footage from Insta360 cameras into normal video: look around the whole sphere, aim a virtual camera, render.
 @derive(cli.Command, ToolList)
-@cli.Command(name: "reframe360", version: "0.3.0", after_help: "To offer the same tools to an AI agent over MCP, run `reframe360 mcp`.")
+@cli.Command(after_help: "To offer the same tools to an AI agent over MCP, run `reframe360 mcp`.")
 pub enum Tool {
     /// Finds the 360 clips in a folder and shows the first moment of each, with its length. Use it to choose a clip.
     ListClips(ListClips)

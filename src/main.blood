@@ -1,18 +1,29 @@
 /// `reframe360 <tool> ...` runs one tool; `reframe360 mcp` serves them all to an agent.
 namespace reframe360
 
+pub const VERSION: str = "0.3.0"
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     std.sys.Process.ignore_sigpipe()
-    let tool = cli.parse<Tool>(std.os.args()) catch { usage => return cli.report(usage) }
+    let args = std.os.args()
     provide { std.tasks.PoolTasks } {
         try {
-            if tool.output_path() is .None { fail problem("add `--output-path sheet.jpg` to say where the picture goes") }
-            let reply = tool.run({ done, total => std.sys.Stdio.eprintln("$done of $total") })?
-            std.sys.Stdio.write_out("${reply.facts}\n")?
+            if args.len() == 1 && args[0] == "mcp" { serve_mcp()? } else { return run_command(args)? }
             0
         } catch {
             Problem { message } => { std.sys.Stdio.eprintln("reframe360: $message"); 1 },
             std.sys.IoError { .. } => 1,
         }
     }
+}
+
+/// Prints the facts and leaves the picture or video where the caller asked.
+priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let tool = cli.parse_versioned<Tool>("reframe360", VERSION, args) catch { usage => return cli.report(usage) }
+    if tool.output_path() is .None { fail problem("add `--output-path sheet.jpg` to say where the picture goes") }
+    let shows_progress = std.sys.Stdio.is_tty(2)
+    let reply = tool.run({ done, total => if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r$done of $total frames") } })?
+    if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[K") }
+    std.sys.Stdio.write_out("${reply.facts}\n")?
+    0
 }
