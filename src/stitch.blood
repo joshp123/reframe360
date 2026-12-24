@@ -20,68 +20,20 @@ pub struct FramePose { pub camera_from_world: [[Mat3; 9]; 2] }
 pub const POSE_ROWS: u64 = 9
 priv const CELL: u64 = 8
 /// Half the width of the band around the camera, 90° from both lenses, where one lens fades into the other.
-priv const BLEND_HALF_WIDTH: f64 = 0.0611
-/// The lenses' colours are matched where they meet, and the correction fades out this far into each lens.
-priv const COLOUR_FADE: f64 = 0.4363
-priv const COLOUR_STEPS: u64 = 72
-priv const PROBES_PER_STEP: u64 = 25
+priv const BLEND_HALF_WIDTH: f64 = 0.0349
+/// What the lenses disagree about is put right where they meet, and less and less up to this far into each lens.
+priv const CORRECTION_FADE: f64 = 0.4363
 
-pub struct Stitcher {
-    priv lenses: [FisheyeLens; 2]
-    /// Where each lens sees the same spots around the band, `PROBES_PER_STEP` for each step.
-    priv probes: Vec<[f32; 4]>
-    /// Front minus back, for each step around the band, in recorded levels of Y, Cb and Cr.
-    priv colour_difference: Vec<simd<f32, 4>>
-}
+pub struct Stitcher { priv lenses: [FisheyeLens; 2], priv seam: Seam }
 
 /// What a lens contributes at a cell corner: position (u, v), weight, and colour shift (Y, Cb, Cr).
 @derive(Copy)
 priv struct Corner { front: simd<f32, 8>, back: simd<f32, 8> }
 
-pub fn Stitcher.new(lenses: [FisheyeLens; 2]) -> Stitcher {
-    let probes: Vec<[f32; 4]> = Vec.with_capacity(COLOUR_STEPS * PROBES_PER_STEP)
-    for step in 0..COLOUR_STEPS {
-        for across in 0..5 {
-            for along in 0..5 {
-                let around = 2.0 * PI * (step.to_f64() + (along.to_f64() - 2.0) * 0.2) / COLOUR_STEPS.to_f64()
-                let height = (across.to_f64() - 2.0) * 0.5 * BLEND_HALF_WIDTH
-                let direction = Vec3 { x: height.cos() * around.cos(), y: height.cos() * around.sin(), z: height.sin() }
-                let (front_u, front_v) = lenses[0].project(direction)
-                let (back_u, back_v) = lenses[1].project(direction)
-                probes.push([front_u.to_f32(), front_v.to_f32(), back_u.to_f32(), back_v.to_f32()])
-            }
-        }
-    }
-    Stitcher { lenses, probes, colour_difference: [] }
-}
+pub fn Stitcher.new(lenses: [FisheyeLens; 2]) -> Stitcher { Stitcher { seam: Seam.between(lenses), lenses } }
 
-/// Measures how far apart the lenses' colours are in this frame. Successive frames of a shot are averaged over about
-/// `settle_frames`, so exposure changes are followed without flicker.
-pub fn Stitcher.match_colours(mut stitcher: Stitcher, pictures: LensPictures, settle_frames: f64) {
-    let measured: Vec<simd<f32, 4>> = Vec.with_capacity(COLOUR_STEPS)
-    for step in 0..COLOUR_STEPS {
-        let total = std.simd.f32x4.splat(0.0)
-        for i in 0..PROBES_PER_STEP {
-            let probe = stitcher.probes[step * PROBES_PER_STEP + i]
-            total = total + pictures.nearest(0, probe[0], probe[1]) - pictures.nearest(1, probe[2], probe[3])
-        }
-        measured.push(total * std.simd.f32x4.splat(1.0 / PROBES_PER_STEP.to_f32()))
-    }
-    let first = stitcher.colour_difference.len() == 0
-    let share = std.simd.f32x4.splat(if first { 1.0 } else { (1.0 / settle_frames.max(1.0)).to_f32() })
-    for step in 0..COLOUR_STEPS {
-        let around = std.simd.f32x4.splat(0.0)
-        for offset in 0..5 {
-            let weight: f32 = 3.0 - (offset.to_f32() - 2.0).abs()
-            around = around + measured[(step + COLOUR_STEPS + offset - 2) % COLOUR_STEPS] * std.simd.f32x4.splat(weight / 9.0)
-        }
-        if first {
-            stitcher.colour_difference.push(around)
-        } else {
-            stitcher.colour_difference[step] = stitcher.colour_difference[step] + (around - stitcher.colour_difference[step]) * share
-        }
-    }
-}
+/// Brings the lenses into agreement for the next frame to be drawn. See `Seam.compare`.
+pub fn Stitcher.match_lenses(mut stitcher: Stitcher, pictures: LensPictures, settle_frames: f64) { stitcher.seam.compare(pictures, settle_frames) }
 
 /// Draws the view as 16-bit red, green, blue, `width` across, into `out`. `fineness` pixels are drawn for each pixel of
 /// the view in both directions.
@@ -136,43 +88,35 @@ priv fn Stitcher.corner(stitcher: Stitcher, direction: Vec3, pose: FramePose, le
     let middle = pose.camera_from_world[0][POSE_ROWS / 2].apply(direction)
     let towards_front = middle.z.clamp(-1.0, 1.0).asin()
     let front_weight = smooth_step((towards_front + BLEND_HALF_WIDTH) / (2.0 * BLEND_HALF_WIDTH))
-    let shift = stitcher.colour_shift(middle, towards_front)
     let beside_band = towards_front.abs() < 2.0 * BLEND_HALF_WIDTH
+    let correction = (1.0 - smooth_step(towards_front.abs() / CORRECTION_FADE)) * 0.5
+    let seam = stitcher.seam.at(std.f64.atan2(middle.y, middle.x))
+    let shift = seam.colour * std.simd.f32x4.splat(correction.to_f32())
+    let nearer = seam.apart * correction
     Corner {
-        front: stitcher.lens_corner(0, direction, pose, lens_px, front_weight, beside_band, shift * std.simd.f32x4.splat(-0.5))
-        back: stitcher.lens_corner(1, direction, pose, lens_px, 1.0 - front_weight, beside_band, shift * std.simd.f32x4.splat(0.5))
+        front: stitcher.lens_corner(0, direction, -nearer, pose, lens_px, front_weight, beside_band, -shift)
+        back: stitcher.lens_corner(1, direction, nearer, pose, lens_px, 1.0 - front_weight, beside_band, shift)
     }
 }
 
 /// The row a direction lands on decides when it was read, and so how the camera was turned: start from the middle of the
-/// readout and correct twice.
-priv fn Stitcher.lens_corner(stitcher: Stitcher, side: u64, direction: Vec3, pose: FramePose, lens_px: u64, weight: f64, beside_band: bool, shift: simd<f32, 4>) -> simd<f32, 8> {
+/// readout and correct twice. `forwards` moves the direction towards the front of the camera, to where this lens saw it.
+priv fn Stitcher.lens_corner(stitcher: Stitcher, side: u64, direction: Vec3, forwards: f64, pose: FramePose, lens_px: u64, weight: f64, beside_band: bool, shift: simd<f32, 4>) -> simd<f32, 8> {
     let lens = stitcher.lenses[side]
     let turns = pose.camera_from_world[side]
-    let (u, v) = lens.project(turns[POSE_ROWS / 2].apply(direction))
+    let moved = Vec3 { x: 0.0, y: 0.0, z: forwards }
+    let (u, v) = lens.project(turns[POSE_ROWS / 2].apply(direction).plus(moved))
     if weight > 0.0 || beside_band {
         for _ in 0..2 {
             let row = (v / lens_px.to_f64()).clamp(0.0, 1.0) * (POSE_ROWS - 1).to_f64()
             let above = std.num.min(row.to_u64(), POSE_ROWS - 2)
             let turn = turns[above].mix(turns[above + 1], row - above.to_f64())
-            let found = lens.project(turn.apply(direction))
+            let found = lens.project(turn.apply(direction).plus(moved))
             u = found.0
             v = found.1
         }
     }
     std.simd.f32x8.from_array([u.to_f32(), v.to_f32(), weight.to_f32(), shift.lane(0), shift.lane(1), shift.lane(2), 0.0, 0.0])
-}
-
-/// Front minus back at this point of the band, fading out into both lenses.
-priv fn Stitcher.colour_shift(stitcher: Stitcher, in_camera: Vec3, towards_front: f64) -> simd<f32, 4> {
-    let fade = 1.0 - smooth_step(towards_front.abs() / COLOUR_FADE)
-    if fade <= 0.0 || stitcher.colour_difference.len() == 0 { return std.simd.f32x4.splat(0.0) }
-    let turn = std.f64.atan2(in_camera.y, in_camera.x) / (2.0 * PI)
-    let place = (if turn < 0.0 { turn + 1.0 } else { turn }) * COLOUR_STEPS.to_f64()
-    let step = place.to_u64()
-    let here = stitcher.colour_difference[step % COLOUR_STEPS]
-    let next = stitcher.colour_difference[(step + 1) % COLOUR_STEPS]
-    (here + (next - here) * std.simd.f32x4.splat((place - step.to_f64()).to_f32())) * std.simd.f32x4.splat(fade.to_f32())
 }
 
 priv fn smooth_step(x: f64) -> f64 {
@@ -229,8 +173,9 @@ priv fn LensPictures.sample(pictures: LensPictures, side: u64, u: f32, v: f32) -
     ])
 }
 
+/// Y, Cb and Cr of the pixel at a position.
 @inline(always)
-priv fn LensPictures.nearest(pictures: LensPictures, side: u64, u: f32, v: f32) -> simd<f32, 4> {
+pub fn LensPictures.nearest(pictures: LensPictures, side: u64, u: f32, v: f32) -> simd<f32, 4> {
     let lens_px = pictures.lens_px
     let edge = (lens_px - 1).to_f32()
     let column = u.clamp(0.0, edge).to_u64()
