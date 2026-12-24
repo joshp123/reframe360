@@ -6,7 +6,7 @@ The camera records in every direction at once. The agent looks around the record
 
 [![Four moments of an edit made by an agent](docs/edit.jpg)](https://github.com/joshp123/reframe360/releases/download/v0.3.0/arch.mp4)
 
-*[Watch the edit](https://github.com/joshp123/reframe360/releases/download/v0.3.0/arch.mp4) (19 seconds, here without its sound). Claude Opus 5.6 made it from five raw recordings in five minutes, rendering included. It had no other tools, and one instruction: "Make me a landscape video of 15 to 20 seconds out of them, with me in it."*
+*[Watch the edit](https://github.com/joshp123/reframe360/releases/download/v0.3.0/arch.mp4) (19 seconds, here without its sound and with two passers-by blurred). Claude Opus 5.6 made it from five raw recordings in five minutes, rendering included. It had no other tools, and one instruction: "Make me a landscape video of 15 to 20 seconds out of them, with me in it."*
 
 ## How an agent works with it
 
@@ -43,6 +43,14 @@ Other clients take the same command in their settings:
 { "mcpServers": { "reframe360": { "command": "/path/to/reframe360", "args": ["mcp"] } } }
 ```
 
+A long 4K shot can take minutes to render, and some clients give up on a tool sooner. In Codex, raise `tool_timeout_sec` for this server.
+
+### Coming from v0.2.0
+
+The Python version stays available as `git+https://github.com/joshp123/reframe360@v0.2.0`. It is also the one for Windows and Intel Macs, which have no download here. If your setup installs the repository without that `@v0.2.0`, add it or switch to the download above.
+
+The server is now started with `reframe360 mcp`. `yaw_smooth` is called `follow_seconds`, `no_stab` is `mode: camera`, `aspect` is `width` and `height`, and `ease` is `smooth` or `linear`.
+
 ## Tools
 
 | Tool | What it does |
@@ -76,12 +84,13 @@ Version 0.3 is a rewrite in [Blood](https://github.com/anomalyco/blood). The lef
 | 8K originals | upside down | right |
 | How far apart the lenses put distant scenery where they meet | 0.22° | 0.07° |
 | The same, for things up to about 3 m away | 1.08° | 0.09° |
-| The same for distant scenery, filmed through an ND filter | 4.90° | 0.11° |
+| Distant scenery filmed through an ND filter | 4.90° | 0.11° |
+| Things near the camera filmed through an ND filter | 5.25° | 0.31° |
 | Shake left in a locked shot while the camera swings, its worst 5% of frames | 0.30° | 0.17° |
 | I-Log colour, average difference from Insta360's own LUT, in 8-bit levels | 17.0 | 1.4 |
 | Time to render a 6 s, 720p shot from the small proxy, on an M4 MacBook Pro | 43 s | 2.7 s |
 
-In a 1080p picture, 1° is about 20 pixels. The rows about the join compare small patches of both lenses' pictures all the way around it, in about 50 moments of seven clips, and give the median. Shake is how much the motion changes from one frame to the next.
+In a 1080p picture, 1° is about 20 pixels. The rows about the join compare small patches of both lenses' pictures all the way around it, in about 50 moments of seven clips, and give the median. The match is not always found: near the camera and through an ND filter, the worst tenth is still about 2° out. Shake is how much the motion changes from one frame to the next.
 
 `export_resolve_fusion` is gone: its Fusion setup needed a stitched video that the tool could not make. For Resolve, render a `.mov` with `grade` set to `none`.
 
