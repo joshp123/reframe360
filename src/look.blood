@@ -14,39 +14,6 @@ priv struct SphereFacts {
     swings: Vec<Swing>
 }
 
-/// A stretch of the clip in which the camera itself was turned fast.
-@derive(std.Json)
-priv struct Swing { r#from: f64, to: f64, most_degrees_per_second: f64 }
-
-/// Slower than this, in degrees per second, is ordinary walking and handling.
-priv const SWING: f64 = 90.0
-priv const MOST_SWINGS: u64 = 12
-
-/// The fastest swings between two moments of a clip, in the order they happen. Fast stretches less than half a second
-/// apart are one swing.
-priv fn swings(clip: Clip, start: f64, end: f64) -> Vec<Swing> {
-    let swings: Vec<Swing> = []
-    for tenth in (start * 10.0).to_u64()..(end * 10.0).to_u64() {
-        let time = tenth.to_f64() / 10.0
-        let recorded_at = clip.exposed_at(0, 0) + time
-        let speed = clip.recording.fastest_turn(recorded_at, recorded_at + 0.1).round()
-        if speed < SWING { continue }
-        let last = swings.len()
-        if last > 0 && time - swings[last - 1].to < 0.5 {
-            swings[last - 1].to = hundredths(time + 0.1)
-            swings[last - 1].most_degrees_per_second = swings[last - 1].most_degrees_per_second.max(speed)
-        } else {
-            swings.push(Swing { r#from: time, to: hundredths(time + 0.1), most_degrees_per_second: speed })
-        }
-    }
-    while swings.len() > MOST_SWINGS {
-        let slowest: u64 = 0
-        for i in 1..swings.len() { if swings[i].most_degrees_per_second < swings[slowest].most_degrees_per_second { slowest = i } }
-        let _ = try swings.remove(slowest)
-    }
-    swings
-}
-
 pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let path: Option<CameraPath> = if asked.keyframes.list.is_empty() { .None } else { .Some(CameraPath.through(asked.keyframes.list)?) }
     check_size(asked.width, asked.height)?
@@ -91,6 +58,7 @@ priv struct PreviewFacts {
     looked_at: str
     shot_seconds: f64
     fastest_pan: FastestPan
+    swings: Vec<Swing>
 }
 
 pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
@@ -119,6 +87,7 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
         looked_at
         shot_seconds: hundredths(clip.time_of(shot.length(path)))
         fastest_pan: fastest_pan(shot, path)
+        swings: swings(clip, path.moment(0.0), path.moment(path.seconds()))
     }
     Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
 }

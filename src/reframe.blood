@@ -43,6 +43,7 @@ priv struct RenderFacts {
     height: u64
     frames_per_second: f64
     fastest_pan: FastestPan
+    swings: Vec<Swing>
     @std.Json(omit_empty: true)
     note: Option<str>
 }
@@ -75,6 +76,7 @@ pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> bool) -> Reply nee
         height
         frames_per_second: hundredths(shot.clip.frame_rate.per_second())
         fastest_pan: fastest_pan(shot, path)
+        swings: swings(shot.clip, path.moment(0.0), path.moment(path.seconds()))
     }
     Reply { facts: std.json.encode(facts), picture: .None }
 }

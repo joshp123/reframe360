@@ -9,7 +9,7 @@ pub enum Tool {
     ListClips(ListClips)
     /// Shows everything around the camera at several moments of a clip: the whole sphere laid flat, horizon level, with a yaw and pitch grid. Use it to find out what happens in a clip, and to read the yaw and pitch of a subject off the grid. Red dots mark where the pictures of the two lenses meet: things near the camera can look broken there. `swings` in the answer says when the camera itself was swung round, from and to which second.
     InspectSphere(InspectSphere)
-    /// Shows frames of a planned camera move just as reframe_clip would render them, within seconds. Use it to check that the subject stays in frame, and adjust the keyframes, before you render. To watch and hear the move, use reframe_clip with `draft`.
+    /// Shows frames of a planned camera move just as reframe_clip would render them, within seconds. Use it to check that the subject stays in frame, and adjust the keyframes, before you render. To watch and hear the move, use reframe_clip with `draft`. `swings` in the answer says between which `t` the camera itself was swung round: the recording is blurred there, more than these small frames show.
     PreviewReframe(PreviewReframe)
     /// Renders a camera move through a 360 clip as a normal video, stabilised and with the clip's sound. With `draft` it takes seconds: watch and listen to that first.
     ReframeClip(ReframeClip)
