@@ -6,7 +6,7 @@ pub const VERSION: str = "0.4.0"
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
         try {
             run_command(args)?
         } catch {
@@ -16,7 +16,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
 }
 
 /// Runs one tool: prints the facts and leaves the picture or video where the caller asked.
-priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let complaint = Complaint.in_command(args)
     let tool = cli.parse_versioned<Tool>("reframe360", VERSION, args) catch {
         usage => {
@@ -31,7 +31,10 @@ priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, s
     let shows_progress = std.sys.Stdio.is_tty(2)
     let answered = try {
         if tool.output_path() is .None { fail problem("add `--output-path sheet.jpg` to say where the picture goes") }
-        tool.run({ done, total => if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r$done of $total frames") } })?
+        tool.run({ done, total =>
+            if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r$done of $total frames") }
+            true
+        })?
     }
     if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[K") }
     let said = match answered { .Ok(reply) => reply.facts.clone(), .Err(Problem { message }) => "reframe360: $message" }

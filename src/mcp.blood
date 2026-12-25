@@ -40,12 +40,13 @@ priv struct TextContent { r#type: str = "text", text: str }
 @derive(std.Json)
 priv struct ImageContent { r#type: str = "image", data: str, @std.Json(rename: "mimeType") mime_type: str = "image/jpeg" }
 
-pub fn serve_mcp() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+pub fn serve_mcp() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let received = std.bytes.Bytes.new()
     while true {
         while std.bytes.find_byte_opt(received.view_of(), '\n') is .Some(line_ends) {
-            let answer = answer_message(received.view_range(0, line_ends))
+            let line = received.view_range(0, line_ends).to_vec()
             received.consume(line_ends + 1)
+            let answer = answer_message(line, mut received)
             if answer.len() > 0 {
                 answer.push_byte('\n')
                 std.sys.Stdio.write_out(answer.view_of())?
@@ -55,8 +56,8 @@ pub fn serve_mcp() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys
     }
 }
 
-/// Empty when the message needs no answer.
-priv fn answer_message(line: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+/// Empty when the message needs no answer. `received` holds what the client has sent since.
+priv fn answer_message(line: [u8], mut received: std.bytes.Bytes) -> std.bytes.Bytes needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let answer = std.bytes.Bytes.new()
     let incoming = jsonrpc.parse_incoming_bytes(line) catch {
         jsonrpc.Error { code, message, .. } => {
@@ -67,7 +68,7 @@ priv fn answer_message(line: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks, s
     match incoming {
         .Single { item: .Request { request } } => {
             try {
-                jsonrpc.encode_result_raw_into(request.id, answer_request(request.method, request.params ?? "{}")?, mut answer)?
+                jsonrpc.encode_result_raw_into(request.id, answer_request(request.id, request.method, request.params ?? "{}", mut received)?, mut answer)?
             } catch {
                 jsonrpc.RpcError { code, message, data } => jsonrpc.encode_error_into(request.id, jsonrpc.RpcError { code, message, data }, mut answer),
                 jsonrpc.Error { code, message, .. } => jsonrpc.encode_error_into(request.id, jsonrpc.RpcError { code, message, data: .None }, mut answer),
@@ -79,7 +80,7 @@ priv fn answer_message(line: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks, s
     answer
 }
 
-priv fn answer_request(method: str, params: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { jsonrpc.RpcError } {
+priv fn answer_request(id: jsonrpc.Id, method: str, params: str, mut received: std.bytes.Bytes) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { jsonrpc.RpcError } {
     match method {
         "initialize" => {
             let asked: Initialize = std.json.decode(params) ?? Initialize {}
@@ -92,15 +93,18 @@ priv fn answer_request(method: str, params: str) -> str needs { std.tasks.Tasks,
             let call: ToolCall = std.json.decode(params) catch {
                 bad => fail jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message: what_does_not_fit(bad), data: .None },
             }
-            call_tool(call)
+            call_tool(id, call, mut received)
         },
         _ => fail jsonrpc.RpcError.method_not_found_name(method),
     }
 }
 
 /// A tool that cannot do what was asked still answers, so that the model reads why and can try again.
-priv fn call_tool(call: ToolCall) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
-    let answered = try { Tool.called(call.name, call.arguments)?.run({ done, total => report_progress(call.meta.progress_token, done, total) })? }
+priv fn call_tool(id: jsonrpc.Id, call: ToolCall, mut received: std.bytes.Bytes) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let answered = try { Tool.called(call.name, call.arguments)?.run({ done, total =>
+        report_progress(call.meta.progress_token, done, total)
+        is_awaited(id, mut received)
+    })? }
     let said = match answered { .Ok(reply) => reply.facts.clone(), .Err(Problem { message }) => message.clone() }
     let content = std.json.encode(TextContent { text: said.clone() })
     if answered is .Ok(reply) && reply.picture is .Some(jpeg) {
@@ -112,6 +116,33 @@ priv fn call_tool(call: ToolCall) -> str needs { std.tasks.Tasks, std.sys.Fs, st
         content.push(std.json.encode(TextContent { text: complaint.pass_on(said) }))
     }
     "{\"content\":[$content]${if answered is .Err(_) { ",\"isError\":true" } else { "" }}}"
+}
+
+@derive(std.Json)
+priv struct Notification { method: str = "", params: Cancelled = Cancelled {} }
+
+@derive(std.Json)
+priv struct Cancelled { @std.Json(rename: "requestId", raw) request_id: str = "null" }
+
+/// Whether the client still waits for the answer to a request: it has neither gone away nor cancelled it, as clients do
+/// when they give up on a slow tool.
+priv fn is_awaited(id: jsonrpc.Id, mut received: std.bytes.Bytes) -> bool needs { std.sys.Stdio, std.os.Libc } {
+    while has_input() {
+        if (std.sys.Stdio.read_in(mut received) ?? 0) == 0 { return false }
+    }
+    let written_id = std.bytes.Bytes.new()
+    jsonrpc.encode_id_into(id, mut written_id)
+    for line in std.text.from_utf8_lossy(received.view_of()).lines() {
+        let sent: Notification = std.json.decode(line) ?? continue
+        if sent.method == "notifications/cancelled" && sent.params.request_id == std.text.from_utf8_lossy(written_id.view_of()) { return false }
+    }
+    true
+}
+
+/// Whether standard input has something to read, its end included.
+priv fn has_input() -> bool needs { std.os.Libc } {
+    let standard_input = std.os.poll_batch(0, std.os.POLLIN)
+    (std.os.Libc.poll(mut standard_input, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
 }
 
 /// Clients that sent a token hear about once a second how far a render is.

@@ -47,7 +47,7 @@ Other clients take the same command in their settings:
 
 In a checkout of this repository, [devenv](https://devenv.sh) is all you need. `devenv shell` gives you a `reframe360` command that is always the code in the checkout, and Claude Code, Codex and Antigravity find the MCP server when you start them there, once you trust the folder. Run `devenv shell` once yourself first: the first time, it downloads and builds for a minute or two, longer than an agent waits.
 
-A long 4K shot can take minutes to render, and some clients give up on a tool sooner. In Codex, raise `tool_timeout_sec` for this server.
+A long 4K shot can take minutes to render, and some clients give up on a tool sooner. Raise `tool_timeout_sec` for this server in Codex, or `timeoutSeconds` in Antigravity. A render stops when the client gives up on it or goes away.
 
 ### Coming from v0.2.0
 

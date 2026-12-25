@@ -56,7 +56,7 @@ priv fn draft_size(width: u64, height: u64) -> (u64, u64) {
     (std.num.max(width * DRAFT_SIDE / longest / 2 * 2, 16), std.num.max(height * DRAFT_SIDE / longest / 2 * 2, 16))
 }
 
-pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> ()) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let path = CameraPath.through(asked.keyframes.list)?
     check_size(asked.width, asked.height)?
     check_shutter(asked.shutter_angle)?

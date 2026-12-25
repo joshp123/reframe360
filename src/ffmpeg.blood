@@ -41,36 +41,46 @@ priv fn last_line(text: str) -> str {
     if lines.len() == 0 { "it gave no reason" } else { lines[lines.len() - 1].clone() }
 }
 
-/// The command that prints `count` frames from `first`, each as the bytes of a `LensPictures`. Seeking to half a frame
-/// before the first cannot land on its neighbour.
-priv fn decode_command(clip: Clip, first: u64, count: u64, lens_px: u64) -> std.sys.RawCommand needs { std.sys.Env } {
+/// The command that prints some frames, in order, each as the bytes of a `LensPictures`. Seeking to half a frame before the
+/// first cannot land on its neighbour.
+priv fn decode_command(clip: Clip, frames: [u64], lens_px: u64) -> std.sys.RawCommand needs { std.sys.Env } {
     let on_video_hardware = clip.track_per_lens && std.os.target() is .MacOs
     let args: Vec<str> = [ffmpeg_path(), "-nostdin", "-v", "error", "-filter_complex_threads", "1"]
-    if on_video_hardware { args.append_move(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"]) }
+    // The hardware decodes one picture at a time. More threads would only each hold on to one, 14 for each lens.
+    if on_video_hardware { args.append_move(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld", "-threads", "1"]) }
+    let first = frames[0]
     if first > 0 { args.append_move(["-ss", "${clip.time_of(first) - 0.5 * clip.time_of(1)}"]) }
     let front = clip.recording.front_track
-    let filter = "[0:v:0]null"
+    let chosen = chosen_frames(frames)
+    let filter = "[0:v:0]$chosen"
     if on_video_hardware {
-        let fetch = "hwdownload,format=${if clip.is_10_bit { "p010le" } else { "nv12" }}"
+        let fetch = "$chosen,hwdownload,format=${if clip.is_10_bit { "p010le" } else { "nv12" }}"
         filter = "[0:v:$front]$fetch[front];[0:v:${1 - front}]$fetch[back];[front][back]hstack"
     } else if clip.track_per_lens {
-        filter = "[0:v:$front][0:v:${1 - front}]hstack"
+        filter = "[0:v:$front]$chosen[front];[0:v:${1 - front}]$chosen[back];[front][back]hstack"
     }
     if lens_px != clip.lens_px { filter.push(",scale=${lens_px * 2}:$lens_px:flags=area") }
     if !clip.is_limited_bt709 { filter.push(",scale=out_range=tv:out_color_matrix=bt709") }
     filter.push(",format=p010le")
     args.append_move([
-        "-i", clip.path.clone(), "-filter_complex", filter, "-frames:v", "$count", "-fps_mode", "passthrough",
+        "-i", clip.path.clone(), "-filter_complex", filter, "-frames:v", "${frames.len()}", "-fps_mode", "passthrough",
         "-thread_queue_size", "1", "-f", "rawvideo", "-",
     ])
     raw_command(args)
+}
+
+/// The filter that lets only these frames through. Copying one from an 8K original costs more than decoding it.
+priv fn chosen_frames(frames: [u64]) -> str {
+    let first = frames[0]
+    if frames[frames.len() - 1] - first + 1 == frames.len() { return "null" }
+    "select='${std.text.join(["eq(n,${frame - first})" for frame in frames], "+")}'"
 }
 
 priv fn raw_command(args: [str]) -> std.sys.RawCommand { std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(arg)) for arg in args]) }
 
 /// Decodes single frames, a few at a time. An 8K original takes ffmpeg gigabytes, a proxy very little.
 pub fn read_single_frames(clip: Clip, frames: [u64], lens_px: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
-    let commands = [decode_command(clip, frame, 1, lens_px) for frame in frames]
+    let commands = [decode_command(clip, [frame], lens_px) for frame in frames]
     let times = [clip.time_of(frame) for frame in frames]
     read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, lens_pictures_bytes(lens_px), clip.path, times)?
 }
@@ -101,41 +111,35 @@ priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_b
     pictures
 }
 
-/// Decodes a stretch of a clip, each frame as the bytes of a `LensPictures`.
-pub linear struct FrameReader { priv ffmpeg: std.sys.ReadPipeChild, priv frame_bytes: u64, priv read_ahead: std.bytes.Bytes, priv upcoming: u64, priv frame_seconds: f64 }
+/// Decodes some frames of a clip, in order, each as the bytes of a `LensPictures`.
+pub linear struct FrameReader { priv ffmpeg: std.sys.ReadPipeChild, priv frame_bytes: u64, priv read_ahead: std.bytes.Bytes, priv times: Vec<f64>, priv done: u64 }
 
-pub fn FrameReader.open(clip: Clip, first: u64, last: u64, lens_px: u64) -> FrameReader needs { std.sys.Process, std.sys.Env } fails { Problem } {
+pub fn FrameReader.open(clip: Clip, frames: [u64], lens_px: u64) -> FrameReader needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
-    let ffmpeg = std.sys.spawn_stdout_raw(decode_command(clip, first, last - first + 1, lens_px), options) catch {
+    let ffmpeg = std.sys.spawn_stdout_raw(decode_command(clip, frames, lens_px), options) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
     }
-    FrameReader { ffmpeg, frame_bytes: lens_pictures_bytes(lens_px), read_ahead: std.bytes.Bytes.new(), upcoming: first, frame_seconds: clip.time_of(1) }
+    FrameReader { ffmpeg, frame_bytes: lens_pictures_bytes(lens_px), read_ahead: std.bytes.Bytes.new(), times: [clip.time_of(frame) for frame in frames], done: 0 }
 }
 
-/// Fills `frame` with the frame of that number. Frames can only be read in order; those in between are passed over.
-pub fn FrameReader.read(mut reader: FrameReader, wanted: u64, mut frame: std.bytes.Bytes) needs { std.sys.Process } fails { Problem } {
-    while reader.upcoming <= wanted {
-        reader.next(mut frame)?
-        reader.upcoming += 1
-    }
-}
-
-priv fn FrameReader.next(mut reader: FrameReader, mut frame: std.bytes.Bytes) needs { std.sys.Process } fails { Problem } {
+/// Fills `frame` with the next one.
+pub fn FrameReader.read(mut reader: FrameReader, mut frame: std.bytes.Bytes) needs { std.sys.Process } fails { Problem } {
     frame.clear()
     frame.push_bytes(reader.read_ahead.view_of())
     while frame.len() < reader.frame_bytes {
         let got = std.sys.ReadPipeChild.read_some(mut reader.ffmpeg, mut frame) catch {
             std.sys.IoError { kind, .. } => fail problem("reading frames from ffmpeg failed: $kind"),
         }
-        if got == 0 { fail problem("the clip breaks off: nothing could be read at ${hundredths(reader.upcoming.to_f64() * reader.frame_seconds)} s") }
+        if got == 0 { fail problem("the clip breaks off: nothing could be read at ${hundredths(reader.times[reader.done])} s") }
     }
     reader.read_ahead.clear()
     reader.read_ahead.push_bytes(frame.view_range(reader.frame_bytes, frame.len()))
     frame.truncate(reader.frame_bytes)
+    reader.done += 1
 }
 
 pub fn FrameReader.close(move reader: FrameReader) needs { std.sys.Process } {
-    let FrameReader { ffmpeg, frame_bytes: _, read_ahead: _, upcoming: _, frame_seconds: _ } = move reader
+    let FrameReader { ffmpeg, frame_bytes: _, read_ahead: _, times: _, done: _ } = move reader
     std.sys.ReadPipeChild.abort(move ffmpeg)
 }
 

@@ -226,8 +226,9 @@ pub fn Tool.output_path(tool: Tool) -> Option<str> {
     }
 }
 
-/// Does what was asked. A long render calls `report` with the frames done and the frames there are.
-pub fn Tool.run(tool: Tool, report: (u64, u64) -> ()) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+/// Does what was asked. A long render calls `report` with the frames done and the frames there are, and stops when it
+/// answers that nobody wants the video any more.
+pub fn Tool.run(tool: Tool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let reply = match tool {
         .ListClips(asked) => list_clips(asked)?,
         .InspectSphere(asked) => inspect_sphere(asked)?,
