@@ -1,12 +1,14 @@
-/// The virtual camera's move: where it looks at each moment, from a few keyframes.
+/// The virtual camera's move through a clip: what moment it shows and where it looks, from a few keyframes.
 namespace reframe360
 
 /// Where the virtual camera looks at one moment.
 @derive(Copy, std.Json, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct Keyframe {
-    /// Seconds from the start of the clip.
+    /// The moment of the clip to show, in seconds from its start.
     pub t: f64
+    /// When to show it, in seconds from the start of the shot. Left out, the clip plays at its own speed. Giving 20 seconds of clip 2 seconds here runs them ten times as fast, and changing speed is smooth. The same `t` again at a later `at` freezes the world while the view keeps moving. Slow motion only repeats frames.
+    pub at: Option<f64> = .None
     /// Degrees to the right of where the front lens faced in the first frame; negative is left. Between values within ±180 the camera takes the short way round; count past 180 to keep spinning (0 to 360 is one full turn).
     pub yaw: f64
     /// Degrees above the horizon; negative looks down.
@@ -15,7 +17,7 @@ pub struct Keyframe {
     pub roll: f64 = 0.0
     /// Horizontal field of view in degrees. 40-100 looks like a normal lens, 120-180 like an ultra-wide, and 200-320 with pitch -90 makes a little planet.
     pub fov: f64 = 80.0
-    /// How the move leaves this keyframe: `smooth`, the default, eases in and out; `linear` keeps a constant speed.
+    /// How the view and the clip's speed change on the way to the next keyframe: `smooth`, the default, eases in and out; `linear` keeps them constant.
     pub ease: Ease = Ease.Smooth
 }
 
@@ -51,8 +53,11 @@ pub struct Aim { pub yaw: f64, pub pitch: f64, pub roll: f64, pub fov: f64 }
 pub fn Aim.direction(aim: Aim) -> Vec3 { Quat.about_y(radians(aim.yaw)).after(Quat.about_x(radians(aim.pitch))).apply(FORWARD) }
 
 /// A move that passes exactly through its keyframes, never overshoots them, and starts, stops and changes speed smoothly.
+/// Its times are seconds from the start of the shot.
 pub struct CameraPath {
     priv times: Vec<f64>
+    /// The clip's own time.
+    priv moment: Vec<Knot>
     priv yaw: Vec<Knot>
     priv pitch: Vec<Knot>
     priv roll: Vec<Knot>
@@ -64,18 +69,19 @@ pub struct CameraPath {
 priv struct Knot { value: f64, arriving: f64, leaving: f64 }
 
 pub fn CameraPath.through(keyframes: [Keyframe]) -> CameraPath fails { Problem } {
-    if keyframes.len() == 0 { fail problem("keyframes is empty: give at least one, such as {\"t\": 0, \"yaw\": 0}") }
+    if keyframes.len() == 0 { fail problem("keyframes is empty: give at least two, such as {\"t\": 0, \"yaw\": 0} and {\"t\": 5, \"yaw\": 30}") }
     for i in 0..keyframes.len() {
         let k = keyframes[i]
-        if i > 0 && k.t <= keyframes[i - 1].t {
-            fail problem("keyframes must be in time order: t=${k.t} comes after t=${keyframes[i - 1].t}")
+        if i > 0 && k.t < keyframes[i - 1].t {
+            fail problem("keyframes must be in time order, because a clip cannot run backwards: t=${k.t} comes after t=${keyframes[i - 1].t}")
         }
         if k.fov < 5.0 || k.fov > 340.0 { fail problem("fov ${k.fov} at t=${k.t} is outside 5 to 340 degrees") }
         if k.pitch < -90.0 || k.pitch > 90.0 { fail problem("pitch ${k.pitch} at t=${k.t} is outside -90 to 90 degrees") }
     }
-    let times = [k.t for k in keyframes]
+    let times = times_in_shot(keyframes)?
     let easing = [k.ease for k in keyframes]
     CameraPath {
+        moment: speed_ramps(times, easing, [k.t for k in keyframes])
         yaw: knots(times, easing, shortest_turns([k.yaw for k in keyframes]))
         pitch: knots(times, easing, [k.pitch for k in keyframes])
         roll: knots(times, easing, shortest_turns([k.roll for k in keyframes]))
@@ -84,36 +90,69 @@ pub fn CameraPath.through(keyframes: [Keyframe]) -> CameraPath fails { Problem }
     }
 }
 
-pub fn CameraPath.starts_at(path: CameraPath) -> f64 { path.times[0] }
-
-pub fn CameraPath.ends_at(path: CameraPath) -> f64 { path.times[path.times.len() - 1] }
-
-/// The smallest field of view on the way.
-pub fn CameraPath.narrowest(path: CameraPath) -> f64 {
-    let least = path.fov[0].value
-    for knot in path.fov { least = least.min(knot.value) }
-    least
+/// When each keyframe comes, counted from the first. One without an `at` follows the one before it at the clip's own speed.
+priv fn times_in_shot(keyframes: [Keyframe]) -> Vec<f64> fails { Problem } {
+    let starts = keyframes[0].at ?? 0.0
+    let times: Vec<f64> = [0.0f64]
+    for i in 1..keyframes.len() {
+        let before = times[i - 1]
+        let k = keyframes[i]
+        let time = if k.at is .Some(at) { at - starts } else { before + k.t - keyframes[i - 1].t }
+        if time <= before {
+            fail problem("the keyframe at t=${k.t} would come ${hundredths(time)} s into the shot, but the one before it comes at ${hundredths(before)} s. Give it a later `at`, or a later `t`")
+        }
+        times.push(time)
+    }
+    times
 }
 
-/// Holds the first and last keyframes outside the move.
-pub fn CameraPath.at(path: CameraPath, time: f64) -> Aim {
+/// How long the shot lasts, from the first keyframe to the last.
+pub fn CameraPath.seconds(path: CameraPath) -> f64 { path.times[path.times.len() - 1] }
+
+/// Whether the clip plays at its own speed all the way.
+pub fn CameraPath.keeps_time(path: CameraPath) -> bool {
+    for i in 0..path.times.len() {
+        if (path.moment[i].value - path.moment[0].value - path.times[i]).abs() > 1.0e-6 { return false }
+    }
+    true
+}
+
+/// Where the virtual camera looks. It holds the first and last keyframes outside the shot.
+pub fn CameraPath.aim(path: CameraPath, time: f64) -> Aim {
+    let stretch = path.stretch(time)
+    Aim { yaw: stretch.along(path.yaw), pitch: stretch.along(path.pitch), roll: stretch.along(path.roll), fov: stretch.along(path.fov) }
+}
+
+/// The moment of the clip on show.
+pub fn CameraPath.moment(path: CameraPath, time: f64) -> f64 { path.stretch(time).along(path.moment) }
+
+/// When the shot first shows a moment of the clip.
+pub fn CameraPath.time_of_moment(path: CameraPath, moment: f64) -> f64 {
+    let earliest: f64 = 0.0
+    let latest = path.seconds()
+    for _ in 0..40 {
+        let middle = (earliest + latest) * 0.5
+        if path.moment(middle) < moment { earliest = middle } else { latest = middle }
+    }
+    latest
+}
+
+/// The two keyframes a time falls between, and how far it is from one to the other. Outside the shot they are the same.
+@derive(Copy)
+priv struct Stretch { from_knot: u64, to_knot: u64, seconds: f64, share: f64 }
+
+priv fn CameraPath.stretch(path: CameraPath, time: f64) -> Stretch {
     let after = path.times.view_of().partition_point { t => t <= time }
-    if after == 0 { return path.keyframe_aim(0) }
-    if after == path.times.len() { return path.keyframe_aim(after - 1) }
+    if after == 0 || after == path.times.len() {
+        let nearest = if after == 0 { 0 } else { after - 1 }
+        return Stretch { from_knot: nearest, to_knot: nearest, seconds: 0.0, share: 0.0 }
+    }
     let start = path.times[after - 1]
     let seconds = path.times[after] - start
-    let share = (time - start) / seconds
-    Aim {
-        yaw: glide(path.yaw[after - 1], path.yaw[after], seconds, share)
-        pitch: glide(path.pitch[after - 1], path.pitch[after], seconds, share)
-        roll: glide(path.roll[after - 1], path.roll[after], seconds, share)
-        fov: glide(path.fov[after - 1], path.fov[after], seconds, share)
-    }
+    Stretch { from_knot: after - 1, to_knot: after, seconds, share: (time - start) / seconds }
 }
 
-priv fn CameraPath.keyframe_aim(path: CameraPath, i: u64) -> Aim {
-    Aim { yaw: path.yaw[i].value, pitch: path.pitch[i].value, roll: path.roll[i].value, fov: path.fov[i].value }
-}
+priv fn Stretch.along(stretch: Stretch, knots: [Knot]) -> f64 { glide(knots[stretch.from_knot], knots[stretch.to_knot], stretch.seconds, stretch.share) }
 
 /// Unrolls angles so that crossing ±180 is a small step. An angle written beyond ±180 is taken as written.
 priv fn shortest_turns(angles: Vec<f64>) -> Vec<f64> {
@@ -154,6 +193,25 @@ priv fn knots(times: [f64], easing: [Ease], values: Vec<f64>) -> Vec<Knot> {
         })
     }
     knots
+}
+
+/// The clip's time through the shot. Where two speeds meet the slower one holds, so that a stretch at normal speed stays
+/// exactly that and the change happens within the faster one.
+priv fn speed_ramps(times: [f64], easing: [Ease], moments: Vec<f64>) -> Vec<Knot> {
+    let last = moments.len() - 1
+    let speeds = [(moments[i + 1] - moments[i]) / (times[i + 1] - times[i]) for i in 0..last]
+    let ramps: Vec<Knot> = Vec.with_capacity(moments.len())
+    for i in 0..=last {
+        let before = if i > 0 { speeds[i - 1] } else if last > 0 { speeds[0] } else { 0.0 }
+        let after = if i < last { speeds[i] } else { before }
+        let meeting = before.min(after)
+        ramps.push(Knot {
+            value: moments[i]
+            arriving: if i > 0 && easing[i - 1] is .Linear { before } else { meeting }
+            leaving: if easing[i] is .Linear { after } else { meeting }
+        })
+    }
+    ramps
 }
 
 /// Beyond twice a segment's mean speed at both ends, the fifth-degree curve would have to run backwards in between.

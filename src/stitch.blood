@@ -35,21 +35,43 @@ pub fn Stitcher.new(lenses: [FisheyeLens; 2]) -> Stitcher { Stitcher { seam: Sea
 /// Brings the lenses into agreement for the next frame to be drawn. See `Seam.compare`.
 pub fn Stitcher.match_lenses(mut stitcher: Stitcher, pictures: LensPictures, settle_frames: f64) { stitcher.seam.compare(pictures, settle_frames) }
 
-/// Draws what the views show, averaged, as 16-bit red, green, blue, `width` across, into `out`. More than one view is
-/// what a moving camera sees while its shutter is open. `fineness` pixels are drawn for each pixel of the view in both
+/// Adds what one recorded frame shows through each view to the light on a picture. More than one view, or more than one
+/// frame, is what a camera sees while its shutter is open. `fineness` pixels are drawn for each pixel of the view in both
 /// directions.
-pub fn Stitcher.draw(stitcher: Stitcher, pictures: LensPictures, views: [View], pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, mut out: [u8]) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut out, width * CELL * 6) { strip, mut rows =>
-        let light: Vec<simd<f32, 4>> = [std.simd.f32x4.splat(0.0) for _ in 0..rows.len() / 6]
-        for view in views { stitcher.add_strip(pictures, view, pose, grade, width, fineness, strip * CELL, mut light) }
-        let share = std.simd.f32x4.splat(1.0 / views.len().to_f32())
-        for i in 0..light.len() { store_rgb48((light[i] * share).sqrt(), mut rows, i * 6) }
+pub fn Stitcher.expose(stitcher: Stitcher, pictures: LensPictures, views: [View], pose: FramePose, grade: view Option<Grade>, fineness: u64, mut light: Light) needs { std.tasks.Tasks } {
+    let width = light.width
+    std.tasks.par_for_chunks_mut(mut light.levels, width * CELL) { strip, mut rows =>
+        for view in views { stitcher.add_strip(pictures, view, pose, grade, width, fineness, strip * CELL, mut rows) }
     }
+    light.views += views.len()
 }
 
-/// Adds one view's light to a strip of the picture, a cell high. Squared levels stand for light: near enough to what a
-/// screen gives off for highlights to streak as they do in a real camera.
-priv fn Stitcher.add_strip(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, top: u64, mut light: Vec<simd<f32, 4>>) {
+/// The light that has fallen on a picture so far. Squared levels stand for light: near enough to what a screen gives off
+/// for highlights to streak as they do in a real camera.
+pub struct Light { priv width: u64, priv levels: Vec<simd<f32, 4>>, priv views: u64 }
+
+/// The bytes of a picture of 16-bit red, green, blue.
+pub fn blank_picture(width: u64, height: u64) -> std.bytes.Bytes { std.bytes.Bytes.zeroed(width * height * 6) }
+
+pub fn Light.dark(width: u64, height: u64) -> Light { Light { width, levels: [std.simd.f32x4.splat(0.0) for _ in 0..width * height], views: 0 } }
+
+/// Writes the picture as 16-bit red, green, blue over `picture`, and starts the next one dark.
+pub fn Light.develop(mut light: Light, mut picture: [u8]) needs { std.tasks.Tasks } {
+    let share = std.simd.f32x4.splat(1.0 / light.views.to_f32())
+    let levels = light.levels.view_of()
+    let line = light.width
+    std.tasks.par_for_chunks_mut(mut picture, line * CELL * 6) { strip, mut rows =>
+        let first = strip * line * CELL
+        for i in 0..rows.len() / 6 { store_rgb48((levels[first + i] * share).sqrt(), mut rows, i * 6) }
+    }
+    std.tasks.par_for_chunks_mut(mut light.levels, line * CELL) { _, mut rows =>
+        for i in 0..rows.len() { rows[i] = std.simd.f32x4.splat(0.0) }
+    }
+    light.views = 0
+}
+
+/// Adds one view's light to a strip of the picture, a cell high.
+priv fn Stitcher.add_strip(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, top: u64, mut light: [simd<f32, 4>]) {
     let height = light.len() / width
     let cells = (width + CELL - 1) / CELL
     let upper: Vec<Corner> = Vec.with_capacity(cells + 1)

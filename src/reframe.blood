@@ -1,20 +1,11 @@
 /// The tool that renders a shot.
 namespace reframe360
 
-/// The frames of a clip that a shot covers.
-@derive(Copy)
-pub struct ShotRange { pub first: u64, pub count: u64 }
-
-/// From the first keyframe to the last, unless told otherwise.
-pub fn shot_range(clip: Clip, path: CameraPath, start: Option<f64>, end: Option<f64>) -> ShotRange fails { Problem } {
-    let from_time = start ?? path.starts_at()
-    let to_time = end ?? path.ends_at()
-    let first = clip.frame_at(from_time)?
-    let after = if to_time >= clip.duration() { clip.frame_at(to_time)? + 1 } else { clip.frame_at(to_time)? }
-    if after <= first {
-        fail problem("the shot runs from ${hundredths(from_time)} to ${hundredths(to_time)} s, which leaves nothing to show. Give a later keyframe, or a later `end`")
-    }
-    ShotRange { first, count: after - first }
+/// Checks that a move lasts, and that the clip has every moment it shows.
+pub fn check_move(shot: Shot, path: CameraPath) fails { Problem } {
+    if shot.length(path) == 0 { fail problem("the shot lasts no time: it runs from the first keyframe to the last, so give at least two, some way apart") }
+    let _ = shot.clip.frame_at(path.moment(0.0))?
+    let _ = shot.clip.frame_at(path.moment(path.seconds()))?
 }
 
 pub fn check_shutter(shutter_angle: f64) fails { Problem } {
@@ -30,14 +21,15 @@ pub fn check_size(width: u64, height: u64) fails { Problem } {
 @derive(std.Json)
 pub struct FastestPan { pub degrees_per_second: f64, pub at: f64 }
 
-/// Where the virtual camera moves fastest, which stills cannot show.
-pub fn fastest_pan(shot: Shot, path: CameraPath, range: ShotRange) -> FastestPan {
+/// Where the virtual camera moves fastest, in seconds of the shot, which stills cannot show.
+pub fn fastest_pan(shot: Shot, path: CameraPath) -> FastestPan {
     let clip = shot.clip
-    let fastest = FastestPan { degrees_per_second: 0.0, at: clip.time_of(range.first) }
-    for frame in range.first..range.first + range.count - 1 {
-        let turned = angle_between(shot.aim_at(path, frame, 0.0).direction(), shot.aim_at(path, frame, clip.time_of(1)).direction())
+    let fastest = FastestPan { degrees_per_second: 0.0, at: 0.0 }
+    for picture in 1..shot.length(path) {
+        let frame = clip.nearest_frame(path.moment(clip.time_of(picture)))
+        let turned = angle_between(shot.aim(path, clip.time_of(picture - 1), frame).direction(), shot.aim(path, clip.time_of(picture), frame).direction())
         let speed = turned * clip.frame_rate.per_second()
-        if speed > fastest.degrees_per_second { fastest = FastestPan { degrees_per_second: speed, at: clip.time_of(frame) } }
+        if speed > fastest.degrees_per_second { fastest = FastestPan { degrees_per_second: speed, at: clip.time_of(picture) } }
     }
     FastestPan { degrees_per_second: fastest.degrees_per_second.round(), at: hundredths(fastest.at) }
 }
@@ -61,18 +53,18 @@ pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> ()) -> Reply needs
     check_shutter(asked.shutter_angle)?
     let rendered_from = original_beside(asked.input_path)
     let shot = Shot.open(rendered_from, asked.mode, asked.follow_seconds, asked.grade, asked.lut_path)?
-    let clip = shot.clip
-    let range = shot_range(clip, path, asked.start, asked.end)?
-    shot.render(path, asked.shutter_angle, range.first, range.count, asked.width, asked.height, asked.output_path, { done => report(done, range.count) })?
+    check_move(shot, path)?
+    let count = shot.length(path)
+    shot.render(path, asked.shutter_angle, asked.width, asked.height, asked.output_path, { done => report(done, count) })?
     let facts = RenderFacts {
         output_path: asked.output_path.clone()
         note: if rendered_from.ends_with(".lrv") { .Some("Only the small proxy was there. Put the .insv original beside it for full quality.") } else { .None }
         rendered_from
-        seconds: hundredths(clip.time_of(range.count))
+        seconds: hundredths(shot.clip.time_of(count))
         width: asked.width
         height: asked.height
-        frames_per_second: hundredths(clip.frame_rate.per_second())
-        fastest_pan: fastest_pan(shot, path, range)
+        frames_per_second: hundredths(shot.clip.frame_rate.per_second())
+        fastest_pan: fastest_pan(shot, path)
     }
     Reply { facts: std.json.encode(facts), picture: .None }
 }
