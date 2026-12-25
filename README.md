@@ -185,3 +185,7 @@ After running `blood pkg update`, update `outputHash` in `nix/reframe360.nix` wi
 [Gyroflow's telemetry-parser](https://github.com/AdrianEddy/telemetry-parser) and the format notes in [orbis-reframe](https://github.com/Schabo/orbis-reframe) made the camera files readable (no code from either project is used). The I-Log curve comes from Insta360's white paper.
 
 MIT licensed.
+
+---
+
+[For AI agents](https://jjpcodes.com/agents/reframe360/)
