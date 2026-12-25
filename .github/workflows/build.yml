@@ -12,26 +12,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15, name: macos-arm64 }
-          - { runner: ubuntu-24.04, name: linux-x86_64 }
-          - { runner: ubuntu-24.04-arm, name: linux-arm64 }
+          - { runner: macos-15, name: macos-arm64, build: --lto thin }
+          # Built on Apple Silicon and tried in Rosetta. Only full LTO links: https://github.com/anomalyco/blood/issues/179
+          - { runner: macos-15, name: macos-x86_64, build: --target macos-x64 --lto full }
+          - { runner: ubuntu-24.04, name: linux-x86_64, build: --lto thin }
+          - { runner: ubuntu-24.04-arm, name: linux-arm64, build: --lto thin }
     runs-on: ${{ matrix.runner }}
     env:
       # The newest Clang on the runner; Apple's own on a Mac.
       BLOOD_CC: ${{ startsWith(matrix.name, 'linux') && 'clang-18' || 'clang' }}
       # Runs on processors older than the runner's.
       BLOOD_CPU: ${{ startsWith(matrix.name, 'linux') && 'generic' || '' }}
+      # The oldest macOS that Blood can build for.
+      MACOSX_DEPLOYMENT_TARGET: "14.4"
     steps:
       - uses: actions/checkout@v7
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
-      - run: blood build --lto thin -o reframe360
+      - run: blood build ${{ matrix.build }} -o reframe360
       - name: Pack
         run: |
           ./reframe360 --version
@@ -41,9 +45,20 @@ jobs:
           name: reframe360-${{ matrix.name }}
           path: reframe360-${{ matrix.name }}.tar.gz
 
+  nix:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix run . -- --version
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, nix]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
