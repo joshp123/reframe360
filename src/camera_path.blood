@@ -15,7 +15,7 @@ pub struct Keyframe {
     pub pitch: f64 = 0.0
     /// Degrees of tilt, clockwise.
     pub roll: f64 = 0.0
-    /// Horizontal field of view in degrees. 40-100 looks like a normal lens, 120-180 like an ultra-wide, and 200-320 with pitch -90 makes a little planet.
+    /// Horizontal field of view in degrees. A 16:9 picture shows much less from top to bottom: 50 at `fov` 80, 68 at 100. So at 80, a head more than 25 above `pitch` is cut off. 40-100 looks like a normal lens, 120-180 like an ultra-wide, and 200-320 with pitch -90 makes a little planet.
     pub fov: f64 = 80.0
     /// How the view and the clip's speed change on the way to the next keyframe: `smooth`, the default, eases in and out; `linear` keeps them constant.
     pub ease: Ease = Ease.Smooth

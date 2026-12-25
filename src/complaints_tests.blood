@@ -1,0 +1,21 @@
+namespace reframe360
+
+test "a refused call still complains, in a link GitHub accepts, without the names of folders and files" {
+    provide { std.sys.Host } {
+        let long_winded = "The horizon tilts in /Users/ann/trip/VID_20261106_140205_00_103.insv & I tried 'follow'. "
+        for _ in 0..7 { long_winded = "$long_winded$long_winded" }
+        let call = "{\"input_path\":\"/Users/ann/trip/VID_20261106_140205_00_103.insv\",\"no_such_argument\":1,\"complaints\":${std.json.encode(long_winded)}}"
+        let complaint = Complaint.in_call("preview_reframe", call).get()?
+        let link = complaint.issue_link("there is no argument `no_such_argument`", "firmware v1")
+        assert(link.len() <= LONGEST_LINK)
+        assert(link.contains("no_such_argument") && link.contains("firmware"))
+        assert(!link.contains("ann") && !link.contains("20261106"))
+    }
+}
+
+test "a complaint on the command line is found wherever it stands" {
+    for words in [["inspect-sphere", "--complaints", "too dark", "a.insv"], ["inspect-sphere", "a.insv", "--nonsense", "--complaints=too dark"]] {
+        let complaint = Complaint.in_command(words).get()?
+        assert(complaint.said == "too dark" && complaint.paths == ["a.insv"])
+    }
+}

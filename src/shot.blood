@@ -77,11 +77,11 @@ priv const SEAM_SETTLE_SECONDS: f64 = 0.25
 
 /// Draws a whole move and encodes it, with the clip's sound if it plays at its own speed. Calls `report` with the number
 /// of pictures done after each one.
-pub fn Shot.render(shot: Shot, path: CameraPath, shutter_angle: f64, width: u64, height: u64, output: str, report: u64 -> ()) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+pub fn Shot.render(shot: Shot, path: CameraPath, shutter_angle: f64, sound: Sound, width: u64, height: u64, output: str, report: u64 -> ()) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let count = shot.length(path)
     let pictures = [shot.exposures(path, i, shutter_angle, width, height) for i in 0..count]
     let is_rec709 = shot.grade is .Some(_) || !shot.clip.records_i_log()
-    let writer = VideoWriter.create(output, width, height, is_rec709, shot.clip, path, count)?
+    let writer = VideoWriter.create(output, width, height, is_rec709, shot.clip, path, sound is .Clip && path.keeps_time(), count)?
     match try shot.read_and_draw(pictures, shot.clip.decode_size(finest(pictures)), width, height, mut writer, report) {
         .Err(e) => {
             VideoWriter.discard(move writer)

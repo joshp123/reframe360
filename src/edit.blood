@@ -1,8 +1,23 @@
 /// The tools for an edit made from several shots.
 namespace reframe360
 
+/// What each shot's sound is brought to, in LUFS: about what phones and social sites play videos at. With music, the
+/// louder of the two is.
+priv const LOUDNESS: f64 = -16.0
+/// A quieter shot is raised by no more than this, in decibels, so that silence does not turn into hiss.
+priv const MOST_GAIN: f64 = 15.0
+/// Sound starts and stops this gently at a cut, in seconds, so that it does not click.
+priv const CUT_FADE: f64 = 0.01
+priv const MUSIC_FADE: f64 = 1.5
+
 @derive(std.Json)
-priv struct JoinFacts { output_path: str, seconds: f64, cuts: Vec<f64> }
+priv struct JoinFacts {
+    output_path: str
+    seconds: f64
+    cuts: Vec<f64>
+    /// How much louder each shot was made, in decibels.
+    shots_made_louder_by: Vec<f64>
+}
 
 /// What has to be the same for shots to follow each other in one video as they are: their picture, then their sound.
 @derive(Eq, std.Json)
@@ -14,55 +29,97 @@ priv struct StreamFormat {
     r_frame_rate: str = ""
     sample_rate: str = ""
     channels: u64 = 0
+    duration: str = ""
 }
 
 @derive(std.Json)
-priv struct ShotReport { streams: Vec<StreamFormat> = [], format: EditFormat = EditFormat {} }
+priv struct ShotReport { streams: Vec<StreamFormat> = [] }
 
 pub fn join_shots(asked: JoinShots) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     if asked.input_paths.len() < 2 { fail problem("give two shots or more to join") }
-    let container = if asked.output_path.ends_with(".mp4") {
-        "mp4"
+    let sound_codec: Vec<str> = if asked.output_path.ends_with(".mp4") {
+        ["-c:a", "aac", "-b:a", "192k", "-f", "mp4"]
     } else if asked.output_path.ends_with(".mov") {
-        "mov"
+        ["-c:a", "pcm_s16le", "-f", "mov"]
     } else {
         fail problem("output ${asked.output_path} must end in .mp4 or .mov, like the shots")
     }
-    let first = probe_shot(asked.input_paths[0])?
-    let list = ""
+    let ending = asked.output_path[asked.output_path.len() - 4..]
+    let music_volume = if asked.music_path is .Some(_) { asked.music_volume } else { 0.0 }
+    let (first, _) = probe_shot(asked.input_paths[0])?
+    let picture_list = ""
+    let sound_inputs: Vec<str> = []
+    let filters = ""
+    let parts = ""
     let seconds: f64 = 0.0
     let shot_ends: Vec<f64> = []
+    let gains: Vec<f64> = []
     for path in asked.input_paths {
-        let shot = probe_shot(path)?
+        if !path.ends_with(ending) { fail problem("$path cannot go into ${asked.output_path}: shots and output all have to be .mp4, or all .mov") }
+        let (shot, shot_seconds) = probe_shot(path)?
         if shot.streams != first.streams {
             fail problem("$path (${described(shot)}) does not match the first shot (${described(first)}). Render all shots alike")
         }
         let whole_path = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail problem("cannot find $path: $kind") }
-        list.push("file 'file:${whole_path.replace("'", "'\\''")}'\n")
-        seconds += std.num.parse_f64(shot.format.duration) ?? 0.0
+        picture_list.push("file 'file:${whole_path.replace("'", "'\\''")}'\nduration $shot_seconds\n")
+        let number = gains.len() + 1
+        let gain = if shot.streams.len() > 1 { gain_to(LOUDNESS - music_volume.max(0.0), path)? } else { 0.0 }
+        let sound = if shot.streams.len() > 1 { "[$number:a:0]" } else { "anullsrc=r=48000:cl=stereo," }
+        // Exactly as long as the picture, so that the shots after it stay in step.
+        filters.push("${sound}volume=${gain}dB,atrim=duration=$shot_seconds,apad=whole_dur=$shot_seconds,")
+        filters.push("afade=d=$CUT_FADE,afade=t=out:st=${shot_seconds - CUT_FADE}:d=$CUT_FADE[shot$number];")
+        parts.push("[shot$number]")
+        sound_inputs.append_move(["-i", path.clone()])
+        gains.push(hundredths(gain))
+        seconds += shot_seconds
         shot_ends.push(hundredths(seconds))
     }
+    filters.push("${parts}concat=n=${gains.len()}:v=0:a=1[shots];")
+    if asked.music_path is .Some(music) {
+        let gain = gain_to(LOUDNESS + music_volume.min(0.0), music)?
+        sound_inputs.append_move(["-i", music.clone()])
+        filters.push("[${gains.len() + 1}:a:0]volume=${gain}dB,atrim=duration=$seconds,afade=t=out:st=${seconds - MUSIC_FADE}:d=$MUSIC_FADE[music];")
+        filters.push("[shots][music]amix=duration=first:normalize=0[mixed];")
+    } else {
+        filters.push("[shots]anull[mixed];")
+    }
+    filters.push("[mixed]alimiter=limit=0.8:level=false[sound]")
     make_folder_for(asked.output_path)?
     let unfinished = "${asked.output_path}.part"
-    let joined = try feed_tool(ffmpeg_path(), [
-        "-v", "error", "-y", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe,fd", "-i", "pipe:0",
-        "-c", "copy", "-movflags", "+faststart", "-f", container, unfinished.clone(),
-    ], list)
+    let args: Vec<str> = ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe,fd", "-i", "pipe:0"]
+    args.append_move(move sound_inputs)
+    args.append_move(["-filter_complex", filters, "-map", "0:v:0", "-map", "[sound]", "-c:v", "copy", "-movflags", "+faststart"])
+    args.append_move(move sound_codec)
+    args.push(unfinished.clone())
+    let joined = try feed_tool(ffmpeg_path(), move args, picture_list)
     if joined is .Err(_) { let _ = try std.sys.Fs.remove(unfinished) }
     joined?
     put_in_place(unfinished, asked.output_path)?
-    let facts = JoinFacts { output_path: asked.output_path.clone(), seconds: hundredths(seconds), cuts: shot_ends.slice(0, shot_ends.len() - 1) }
+    let facts = JoinFacts { output_path: asked.output_path.clone(), seconds: hundredths(seconds), cuts: shot_ends.slice(0, shot_ends.len() - 1), shots_made_louder_by: gains }
     Reply { facts: std.json.encode(facts), picture: .None }
 }
 
-priv fn probe_shot(path: str) -> ShotReport needs { std.sys.Process, std.sys.Env } fails { Problem } {
+/// The formats of a shot's streams, and how long its picture lasts.
+priv fn probe_shot(path: str) -> (ShotReport, f64) needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let printed = run_tool(ffprobe_path(), [
         "-v", "error", "-of", "json", "-show_entries",
-        "stream=codec_name,width,height,pix_fmt,r_frame_rate,sample_rate,channels:format=duration", path.clone(),
+        "stream=codec_name,width,height,pix_fmt,r_frame_rate,sample_rate,channels,duration", path.clone(),
     ])?
     let report: ShotReport = std.json.decode(printed.results) catch { _ => fail problem("ffprobe gave no readable answer about $path") }
     if report.streams.is_empty() || report.streams[0].width == 0 { fail problem("$path has no picture") }
-    report
+    let seconds = std.num.parse_f64(report.streams[0].duration) ?? fail problem("ffprobe cannot tell how long $path lasts")
+    for stream in mut report.streams { stream.duration = "" }
+    (report, seconds)
+}
+
+/// How many decibels louder a file's sound has to be made for a loudness.
+priv fn gain_to(loudness: f64, path: str) -> f64 needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let measured = run_tool(ffmpeg_path(), ["-nostdin", "-v", "info", "-nostats", "-i", path.clone(), "-map", "0:a:0", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]) catch {
+        Problem { .. } => fail problem("no sound could be read from $path"),
+    }
+    let found = numbers_after(measured.remarks, "I:")
+    if found.is_empty() { return 0.0 }
+    (loudness - found[found.len() - 1]).min(MOST_GAIN)
 }
 
 priv fn described(shot: ShotReport) -> str {

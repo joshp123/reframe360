@@ -9,7 +9,8 @@ pub trait ArgumentType {
     fn schema_members() -> str
 }
 
-/// The tools themselves: an enum with one variant for each, holding the struct of its arguments.
+/// The tools themselves: an enum with one variant for each, holding the struct of its arguments. A variant that holds
+/// nothing is only for the command line.
 @deriver(reframe360.derive_tool_list, uses: [reframe360.followed_by, reframe360.ArgumentType])
 pub trait ToolList {
     /// The `tools` array of an MCP `tools/list` answer.
@@ -18,6 +19,7 @@ pub trait ToolList {
 
 impl ArgumentType for str { fn schema_members() -> str { "\"type\":\"string\"" } }
 impl ArgumentType for f64 { fn schema_members() -> str { "\"type\":\"number\"" } }
+impl ArgumentType for bool { fn schema_members() -> str { "\"type\":\"boolean\"" } }
 impl ArgumentType for u64 { fn schema_members() -> str { "\"type\":\"integer\",\"minimum\":0" } }
 impl<T: ArgumentType> ArgumentType for std.Option<T> { fn schema_members() -> str { ArgumentType.schema_members<T>() } }
 impl<T: ArgumentType> ArgumentType for std.Vec<T> { fn schema_members() -> str { "\"type\":\"array\",\"items\":{${ArgumentType.schema_members<T>()}}" } }
@@ -70,8 +72,9 @@ pub fn derive_tool_list(schema: std.meta.Schema) -> std.meta.DerivePlan {
     let b = std.meta.builder(schema)
     let start = "["
     let written = quote { $start }
-    for i in 0..variants.len() {
-        let variant = variants[i].clone()
+    let tools = variants.filter({ variant => !variant.fields.is_empty() })
+    for i in 0..tools.len() {
+        let variant = tools[i].clone()
         let opening = "${if i == 0 { "" } else { "," }}{\"name\":${std.json.encode(snake_case(variant.name))},\"description\":${std.json.encode(variant.doc)},\"inputSchema\":{"
         let closing = "}}"
         written = quote { $(schema.uses[0])($(schema.uses[0])($written, $opening), $(schema.uses[0])($(schema.uses[1]).schema_members::<$(variant.fields[0].ty)>(), $closing)) }

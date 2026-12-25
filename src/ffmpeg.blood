@@ -138,14 +138,18 @@ pub fn FrameReader.close(move reader: FrameReader) needs { std.sys.Process } {
     std.sys.ReadPipeChild.abort(move ffmpeg)
 }
 
-/// Encodes a picture and the clip's own sound, which is silenced if the clip does not play at its own speed. The file
+/// Encodes a picture and the clip's own sound, or silence. The file
 /// appears under its name only once it is complete.
 pub linear struct VideoWriter { priv ffmpeg: std.sys.PipeChild, priv unfinished: str, priv finished: str }
 
+/// Without this, water and leaves take three times as much. The loss only shows in stills, side by side.
+priv const MOST_BITS_PER_PIXEL: f64 = 0.35
+
 /// `.mp4` is H.264 for sharing; `.mov` is 10-bit ProRes 422 HQ for editing and grading.
-pub fn VideoWriter.create(path: str, width: u64, height: u64, is_rec709: bool, clip: Clip, move_through: CameraPath, count: u64) -> VideoWriter needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+pub fn VideoWriter.create(path: str, width: u64, height: u64, is_rec709: bool, clip: Clip, move_through: CameraPath, with_sound: bool, count: u64) -> VideoWriter needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let most_bits = (width * height).to_f64() * clip.frame_rate.per_second() * MOST_BITS_PER_PIXEL
     let codec: Vec<str> = if path.ends_with(".mp4") {
-        ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4"]
+        ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-maxrate", "${most_bits.to_u64()}", "-bufsize", "${(2.0 * most_bits).to_u64()}", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4"]
     } else if path.ends_with(".mov") {
         ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le", "-movflags", "+write_colr", "-f", "mov"]
     } else {
@@ -159,7 +163,7 @@ pub fn VideoWriter.create(path: str, width: u64, height: u64, is_rec709: bool, c
     let args: Vec<str> = [
         "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", "${width}x$height", "-r", rate, "-i", "pipe:0",
         "-ss", "${clip.time_of(clip.nearest_frame(move_through.moment(0.0)))}", "-t", "${clip.time_of(count)}", "-i", clip.path.clone(),
-        "-map", "0:v:0", "-map", "1:a:0?", "-af", if move_through.keeps_time() { "anull" } else { "volume=0" },
+        "-map", "0:v:0", "-map", "1:a:0?", "-af", if with_sound { "anull" } else { "volume=0" },
         "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,setparams=colorspace=bt709:range=tv$colour_names",
     ]
     args.append_move(move codec)

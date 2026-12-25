@@ -3,7 +3,6 @@ namespace reframe360
 
 priv const MOST_MOMENTS: u64 = 18
 priv const MOST_FRAMES: u64 = 24
-priv const TURNING_STEPS: f64 = 40.0
 
 @derive(std.Json)
 priv struct SphereFacts {
@@ -12,13 +11,41 @@ priv struct SphereFacts {
     seconds: f64
     frames_per_second: f64
     shown_at: Vec<f64>
-    camera_turning: CameraTurning
+    swings: Vec<Swing>
 }
 
-/// How fast the camera itself was turned, for each stretch of the whole clip: swings and throws stand out, still
-/// stretches are near 0.
+/// A stretch of the clip in which the camera itself was turned fast.
 @derive(std.Json)
-priv struct CameraTurning { seconds_per_value: f64, most_degrees_per_second: Vec<u64> }
+priv struct Swing { r#from: f64, to: f64, most_degrees_per_second: f64 }
+
+/// Slower than this, in degrees per second, is ordinary walking and handling.
+priv const SWING: f64 = 90.0
+priv const MOST_SWINGS: u64 = 12
+
+/// The fastest swings between two moments of a clip, in the order they happen. Fast stretches less than half a second
+/// apart are one swing.
+priv fn swings(clip: Clip, start: f64, end: f64) -> Vec<Swing> {
+    let swings: Vec<Swing> = []
+    for tenth in (start * 10.0).to_u64()..(end * 10.0).to_u64() {
+        let time = tenth.to_f64() / 10.0
+        let recorded_at = clip.exposed_at(0, 0) + time
+        let speed = clip.recording.fastest_turn(recorded_at, recorded_at + 0.1).round()
+        if speed < SWING { continue }
+        let last = swings.len()
+        if last > 0 && time - swings[last - 1].to < 0.5 {
+            swings[last - 1].to = hundredths(time + 0.1)
+            swings[last - 1].most_degrees_per_second = swings[last - 1].most_degrees_per_second.max(speed)
+        } else {
+            swings.push(Swing { r#from: time, to: hundredths(time + 0.1), most_degrees_per_second: speed })
+        }
+    }
+    while swings.len() > MOST_SWINGS {
+        let slowest: u64 = 0
+        for i in 1..swings.len() { if swings[i].most_degrees_per_second < swings[slowest].most_degrees_per_second { slowest = i } }
+        let _ = try swings.remove(slowest)
+    }
+    swings
+}
 
 pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let path: Option<CameraPath> = if asked.keyframes.list.is_empty() { .None } else { .Some(CameraPath.through(asked.keyframes.list)?) }
@@ -27,7 +54,7 @@ pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, st
     let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, .Auto, .None)?
     let clip = shot.clip
     let start = asked.start ?? match path { .Some(planned) => planned.moment(0.0), .None => 0.0 }
-    let end = asked.end ?? match path { .Some(planned) => planned.moment(planned.seconds()), .None => clip.duration() }
+    let end = std.num.min(asked.end ?? match path { .Some(planned) => planned.moment(planned.seconds()), .None => clip.duration() }, clip.duration())
     let frames = if asked.times.is_empty() {
         if start > end { fail problem("`start` (${hundredths(start)} s) comes after `end` (${hundredths(end)} s)") }
         spread(clip.frame_at(start)?, clip.frame_at(end)?, asked.count)
@@ -48,21 +75,13 @@ pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, st
         draw_lens_seam(mut sheet, i, shot.track.at(exposed_at))
         if path is .Some(planned) { draw_framing(mut sheet, i, planned.aim(planned.time_of_moment(clip.time_of(frames[i]))), asked.width, asked.height) }
     }
-    let step = (clip.duration() / TURNING_STEPS).max(0.5)
-    let starts = clip.exposed_at(0, 0)
     let facts = SphereFacts {
         looked_at
         camera: clip.recording.camera.clone()
         seconds: hundredths(clip.duration())
         frames_per_second: hundredths(clip.frame_rate.per_second())
         shown_at: [hundredths(clip.time_of(frame)) for frame in frames]
-        camera_turning: CameraTurning {
-            seconds_per_value: hundredths(step)
-            most_degrees_per_second: [
-                clip.recording.fastest_turn(starts + i.to_f64() * step, starts + (i + 1).to_f64() * step).round().to_u64()
-                for i in 0..(clip.duration() / step).ceil().to_u64()
-            ]
-        }
+        swings: swings(clip, start, end)
     }
     Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
 }
@@ -83,7 +102,7 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
     if asked.count == 0 || asked.count > MOST_FRAMES { fail problem("ask for 1 to $MOST_FRAMES frames at a time") }
     check_size(asked.width, asked.height)?
     check_shutter(asked.shutter_angle)?
-    let pictures = spread(0, shot.length(path) - 1, asked.count)
+    let pictures = if asked.times.is_empty() { spread(0, shot.length(path) - 1, asked.count) } else { pictures_at(shot, path, asked.times)? }
     let sheet = Sheet.new(pictures.len(), 1, asked.width, asked.height)
     let shown: Vec<Exposure> = []
     for picture in pictures {
@@ -102,6 +121,14 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
         fastest_pan: fastest_pan(shot, path)
     }
     Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
+}
+
+priv fn pictures_at(shot: Shot, path: CameraPath, times: [f64]) -> Vec<u64> fails { Problem } {
+    if times.len() > MOST_FRAMES { fail problem("ask for 1 to $MOST_FRAMES frames at a time") }
+    for time in times {
+        if !(time >= 0.0 && time <= path.seconds()) { fail problem("`times` count from the start of the shot, which lasts ${hundredths(path.seconds())} s: it has nothing at $time s") }
+    }
+    [std.num.min((time * shot.clip.frame_rate.per_second()).round().to_u64(), shot.length(path) - 1) for time in times]
 }
 
 /// Evenly spread from the first frame to the last, both included; each frame once.

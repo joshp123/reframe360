@@ -47,22 +47,32 @@ priv struct RenderFacts {
     note: Option<str>
 }
 
+priv const DRAFT_SIDE: u64 = 640
+
+/// The same shape, no longer than `DRAFT_SIDE`.
+priv fn draft_size(width: u64, height: u64) -> (u64, u64) {
+    let longest = std.num.max(width, height)
+    if longest <= DRAFT_SIDE { return (width, height) }
+    (std.num.max(width * DRAFT_SIDE / longest / 2 * 2, 16), std.num.max(height * DRAFT_SIDE / longest / 2 * 2, 16))
+}
+
 pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> ()) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let path = CameraPath.through(asked.keyframes.list)?
     check_size(asked.width, asked.height)?
     check_shutter(asked.shutter_angle)?
-    let rendered_from = original_beside(asked.input_path)
+    let rendered_from = if asked.draft { proxy_beside(asked.input_path) } else { original_beside(asked.input_path) }
+    let (width, height) = if asked.draft { draft_size(asked.width, asked.height) } else { (asked.width, asked.height) }
     let shot = Shot.open(rendered_from, asked.mode, asked.follow_seconds, asked.grade, asked.lut_path)?
     check_move(shot, path)?
     let count = shot.length(path)
-    shot.render(path, asked.shutter_angle, asked.width, asked.height, asked.output_path, { done => report(done, count) })?
+    shot.render(path, asked.shutter_angle, asked.sound, width, height, asked.output_path, { done => report(done, count) })?
     let facts = RenderFacts {
         output_path: asked.output_path.clone()
-        note: if rendered_from.ends_with(".lrv") { .Some("Only the small proxy was there. Put the .insv original beside it for full quality.") } else { .None }
+        note: if rendered_from.ends_with(".lrv") && !asked.draft { .Some("Only the small proxy was there. Put the .insv original beside it for full quality.") } else { .None }
         rendered_from
         seconds: hundredths(shot.clip.time_of(count))
-        width: asked.width
-        height: asked.height
+        width
+        height
         frames_per_second: hundredths(shot.clip.frame_rate.per_second())
         fastest_pan: fastest_pan(shot, path)
     }
