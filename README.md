@@ -39,8 +39,7 @@ Without Nix, you need [ffmpeg](https://ffmpeg.org/download.html) 5.1 or newer on
 
 | Machine | Download |
 | --- | --- |
-| Mac with Apple Silicon, macOS 14.4 or newer | `macos-arm64` |
-| Mac with an Intel processor, macOS 14.4 or newer | `macos-x86_64` |
+| Mac with Apple Silicon, macOS 15 or newer | `macos-arm64` |
 | Linux | `linux-x86_64` or `linux-arm64` |
 
 ```sh
@@ -67,7 +66,7 @@ A long 4K shot can take minutes to render, and some clients give up on a tool so
 
 ### Coming from v0.2.0
 
-Version 0.2.0 was written in Python and installed with `pip`. It stops at X4 and X5 recordings with "Expected >=55 MEI tokens". Use one of the installs above instead, on Intel Macs too. Only Windows has none: there, `git+https://github.com/joshp123/reframe360@v0.2.0` still works for X6 recordings.
+Version 0.2.0 was written in Python and installed with `pip`. It stops at X4 and X5 recordings with "Expected >=55 MEI tokens". Use one of the installs above instead. Intel Macs and Windows have none yet: there, `git+https://github.com/joshp123/reframe360@v0.2.0` still works, but only for X6 recordings.
 
 The server is now started with `reframe360 mcp`. `yaw_smooth` is called `follow_seconds`, `no_stab` is `mode: camera`, `aspect` is `width` and `height`, and `ease` is `smooth` or `linear`.
 
