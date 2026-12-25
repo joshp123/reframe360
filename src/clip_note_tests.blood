@@ -1,0 +1,37 @@
+namespace reframe360
+
+priv fn push_box(mut file: Vec<u8>, kind: str, content: [u8]) {
+    let size = content.len() + 8
+    for shift in [24u64, 16, 8, 0] { file.push((size >> shift & 255).to_u8()) }
+    for byte in std.bytes.of_str(kind) { file.push(byte) }
+    for byte in content { file.push(byte) }
+}
+
+test "a finished clip says which recording, move and colour it was made with" {
+    let note = ClipNote {
+        made_with: "reframe360 0.5.0", colour: "Rec.709, as recorded", recording: "VID_20261106_140205_00_103.insv", filmed_at: "2026-11-06 14:02:08"
+        codec: "prores", seconds: 5.0, width: 1920, height: 1080, mode: .World, follow_seconds: 1.2, shutter_angle: 180.0
+        keyframes: [Keyframe { t: 3.0, yaw: -20.0 }, Keyframe { t: 8.0, yaw: 95.5, fov: 110.0 }]
+    }
+    let described: Vec<u8> = [0, 0, 0, 0]
+    for byte in std.bytes.of_str(std.json.encode(note)) { described.push(byte) }
+    for byte in [0u8, 0, 0, 8, 'f', 'r', 'e', 'e'] { described.push(byte) }
+    let file: Vec<u8> = []
+    push_box(mut file, "ftyp", [1, 2, 3])
+    push_box(mut file, "mdat", [0 for _ in 0..500])
+    assert note_in(file) is .None
+    push_box(mut file, "moov", described)
+    let read = note_in(file).get()?
+    assert read.recording == note.recording && read.colour == note.colour
+    assert read.keyframes.len() == 2 && read.keyframes[1].yaw == 95.5 && read.keyframes[1].fov == 110.0
+}
+
+test "a clip that starts after midnight carries the next day" {
+    let recording = Recording {
+        camera: "test", recorded_at: "2026-12-31 23:59:58", colour_mode: "", calibration: [[], []], window_side: 1.0, cover_scale: 1.0, front_track: 0, readout_seconds: 0.0
+        motion: [], frame_times: [[], []]
+    }
+    let filmed = recording.filmed_at(3.52).get()?
+    assert std.time.format_civil(filmed, "%F %T") == "2027-01-01 00:00:01"
+    assert timecode(filmed, 25.0) == "00:00:01:13"
+}

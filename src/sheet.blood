@@ -32,9 +32,6 @@ pub fn Sheet.new(tiles: u64, groups_of: u64, width: u64, height: u64) -> Sheet {
     }
 }
 
-/// How many rows of `groups_of` pictures one sheet holds.
-pub fn Sheet.most_groups(groups_of: u64, width: u64, height: u64) -> u64 { SHEET_SIDE / (tile_size(groups_of, width, height).1 + CAPTION_HEIGHT) }
-
 /// The left and top edge of a tile's picture.
 pub fn Sheet.corner(sheet: Sheet, tile: u64) -> (u64, u64) {
     (tile % sheet.columns * sheet.tile_width, tile / sheet.columns * (sheet.tile_height + CAPTION_HEIGHT) + CAPTION_HEIGHT)

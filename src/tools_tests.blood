@@ -1,0 +1,18 @@
+namespace reframe360
+
+priv fn why_refused(tool: str, arguments: str) -> str {
+    match try Tool.called(tool, arguments) { .Ok(_) => "it was not refused", .Err(problem) => problem.explained() }
+}
+
+test "a clip is not rendered until somebody chose its colour, and the answer says what there is to choose" {
+    let said = why_refused("reframe_clip", "{\"input_path\":\"a.insv\",\"output_path\":\"a.mov\",\"keyframes\":[{\"t\":0,\"yaw\":0},{\"t\":1,\"yaw\":9}]}")
+    assert said.starts_with("`grade` is missing")
+    for choice in ["`none`", "`rec709`", ".cube"] { assert said.contains(choice) }
+}
+
+test "a wrong name is answered with the right ones, of the tool or of a keyframe" {
+    let of_tool = why_refused("inspect_sphere", "{\"path\":\"a.insv\"}")
+    assert of_tool.contains("`path`") && of_tool.contains("input_path") && !of_tool.contains("keyframe.")
+    let of_keyframe = why_refused("preview_reframe", "{\"input_path\":\"a.insv\",\"keyframes\":[{\"t\":0,\"pan\":0}]}")
+    assert of_keyframe.contains("`pan` in a keyframe") && of_keyframe.contains("yaw") && !of_keyframe.contains("input_path")
+}

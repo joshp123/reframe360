@@ -20,6 +20,8 @@ priv const SENSOR_LAG_SECONDS: f64 = 0.0005
 
 pub struct Recording {
     pub camera: str
+    /// See `Overview.recorded_at`.
+    pub recorded_at: str
     /// The camera's name for its colour mode, such as `I_Log`.
     pub colour_mode: str
     /// The calibration numbers of the front lens, then the back lens.
@@ -116,25 +118,43 @@ pub fn Recording.fastest_turn(recording: Recording, from_time: f64, to_time: f64
     degrees(fastest)
 }
 
-priv fn open_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Problem } {
+/// When a moment of the recording was filmed, by the camera's clock.
+pub fn Recording.filmed_at(recording: Recording, seconds: f64) -> Option<std.time.DateTime> {
+    let started = std.time.parse_rfc3339("${recording.recorded_at.replace(" ", "T")}Z") ?? return .None
+    .Some(std.time.utc(std.time.add(started, std.time.nanos((seconds.max(0.0) * 1.0e9).to_u64())) ?? return .None))
+}
+
+pub fn open_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Problem } {
     std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
-        std.sys.IoError { kind, .. } => fail problem("cannot open $path: $kind"),
+        std.sys.IoError { kind, .. } => fail problem("cannot open $path: $kind. list_clips shows what is in a folder"),
     }
 }
 
+pub fn is_recording(path: str) -> bool { path.ends_with(".insv") || path.ends_with(".lrv") }
+
 priv fn read_metadata(file: [u8], path: str) -> Metadata fails { Problem } {
-    let span = record(file, RECORD_METADATA) ?? fail problem("$path has no Insta360 trailer. Use the file as it came off the camera (.insv or .lrv); exporting or trimming in another app drops the lens and motion data")
+    let span = record(file, RECORD_METADATA) ?? fail problem(if is_recording(path) {
+        "$path does not end the way a recording does. Either it was not copied completely, or another app has changed it: copy it from the camera again"
+    } else {
+        "$path is not a recording from the camera. Only the camera's own .insv and .lrv files hold what the lenses and the motion sensor saw, and no exported video does"
+    })
     parse_metadata(file[span.from_byte..span.to_byte]) catch {
-        proto.Error { .. } => fail problem("$path has damaged camera metadata"),
+        proto.Error { .. } => fail fault("the camera's notes in $path cannot be read"),
     }
+}
+
+/// `20261106140205` as `2026-11-06 14:02:05`.
+priv fn written_out(recorded_at: u64) -> str {
+    let digits = "$recorded_at"
+    if digits.len() != 14 { return "" }
+    "${digits[0..4]}-${digits[4..6]}-${digits[6..8]} ${digits[8..10]}:${digits[10..12]}:${digits[12..14]}"
 }
 
 priv fn parse_overview(file: [u8], path: str) -> Overview fails { Problem } {
     let metadata = read_metadata(file, path)?
-    let digits = "${metadata.recorded_at}"
     Overview {
         camera: metadata.camera
-        recorded_at: if digits.len() == 14 { "${digits[0..4]}-${digits[4..6]}-${digits[6..8]} ${digits[8..10]}:${digits[10..12]}:${digits[12..14]}" } else { "" }
+        recorded_at: written_out(metadata.recorded_at)
         seconds: metadata.seconds
         colour_mode: metadata.colour_mode
         thumbnail: thumbnail(file)
@@ -155,16 +175,17 @@ priv fn thumbnail(file: [u8]) -> Option<Thumbnail> {
 
 priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
     let metadata = read_metadata(file, path)?
-    let calibration = lens_calibrations(metadata) ?? fail problem("$path (${metadata.camera}) has no factory lens calibration reframe360 can read")
-    let motion_span = record(file, RECORD_MOTION) ?? fail problem("$path has no motion data, so its horizon cannot be levelled")
-    if !metadata.motion_is_raw { fail problem("$path (${metadata.camera}) records its motion in an older form. reframe360 reads the X4, X5 and X6") }
+    let calibration = lens_calibrations(metadata) ?? fail fault("$path (${metadata.camera}) has no factory lens calibration that reframe360 can read")
+    let motion_span = record(file, RECORD_MOTION) ?? fail fault("$path (${metadata.camera}) has no motion data, so its horizon cannot be levelled")
+    if !metadata.motion_is_raw { fail fault("$path (${metadata.camera}) records its motion in a form that reframe360 cannot read yet. It reads the X4, X5 and X6") }
     let motion_bytes = file[motion_span.from_byte..motion_span.to_byte]
-    if motion_bytes.len() < 2 * MOTION_SAMPLE_BYTES { fail problem("$path has no motion samples") }
+    if motion_bytes.len() < 2 * MOTION_SAMPLE_BYTES { fail fault("$path has no motion samples") }
     let clock_start = motion_bytes.load_u64_le(0)
-    let front = record(file, RECORD_EXPOSURE_FRONT) ?? fail problem("$path has no exposure times, so its frames cannot be matched to the camera's motion")
+    let front = record(file, RECORD_EXPOSURE_FRONT) ?? fail fault("$path has no exposure times, so its frames cannot be matched to the camera's motion")
     let back = record(file, RECORD_EXPOSURE_BACK) ?? front
     Recording {
         camera: metadata.camera.clone()
+        recorded_at: written_out(metadata.recorded_at)
         colour_mode: metadata.colour_mode.clone()
         window_side: if metadata.window_side > 0.0 { metadata.window_side } else { calibration[0][25] }
         calibration

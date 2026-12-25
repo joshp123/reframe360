@@ -9,6 +9,7 @@ test "a refused call still complains, in a link GitHub accepts, without the name
         let link = complaint.issue_link("there is no argument `no_such_argument`", "firmware v1")
         assert(link.len() <= LONGEST_LINK)
         assert(link.contains("no_such_argument") && link.contains("firmware"))
+        assert(link.ends_with(in_link("\n```\n</details>")))
         assert(!link.contains("ann") && !link.contains("20261106"))
     }
 }

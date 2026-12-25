@@ -6,18 +6,19 @@ namespace reframe360
 priv const PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
 /// What the agent is told before it sees any tool.
-priv const INSTRUCTIONS: str = "Edit 360 footage from Insta360 cameras. The camera recorded in every direction at once, so you decide afterwards where to look, by aiming a virtual camera with keyframes.
+priv const INSTRUCTIONS: str = "Turns 360 recordings from Insta360 cameras into normal video clips, ready for any editor. The camera recorded in every direction at once, so you decide afterwards where to look, by aiming a virtual camera with keyframes.
 
 1. list_clips shows what is in a folder.
-2. inspect_sphere shows everything around the camera at several moments of a clip. Find the subject and read its yaw and pitch off the grid.
-3. preview_reframe shows frames of the move your keyframes make. Look at every one: is the subject where you want it, is the horizon in a good place, is anything in shot that should not be? Adjust the keyframes and preview again until all of them are right.
+2. inspect_sphere shows everything around the camera at several moments of a recording. Find the subject and read its yaw and pitch off the grid.
+3. preview_reframe shows stills of the move your keyframes make. Look at every one: is the subject where you want it, is the horizon in a good place, is anything in the picture that should not be? Adjust the keyframes and preview again until all of them are right.
 4. reframe_clip with `draft` makes a small video of the move within seconds. Watch it and listen to it.
-5. join_shots makes one video of several shots, evens out their sound and can lay music under them. Join the drafts and watch the whole edit first: it is small enough to play anywhere. inspect_cuts checks how each cut looks.
-6. reframe_clip renders each move at full quality, and join_shots makes the finished video of them.
+5. reframe_clip without `draft` makes the finished clip. It needs to know the colour: ask the person you work for whether they want it ungraded, in normal colour or with a look of their own.
 
 A subject that moves needs a keyframe about every second, each read off the sphere at that moment.
 
-When something here gets in your way, say so in `complaints` on your next call to any tool."
+Make one clip for each shot. Putting clips together, with cuts, music and titles, happens elsewhere, in any editor. When somebody then wants another angle, list_clips on the folder of finished clips says which recording and keyframes each came from: change them and render again. It says the colour of each as well, so nobody has to guess it from the picture.
+
+When something here gets in your way, or cannot do what you or the person you work for want, say so in `complaints` on your next call to any tool. You get a link to report it with."
 
 @derive(std.Json)
 priv struct Initialize { @std.Json(rename: "protocolVersion") protocol_version: str = "" }
@@ -91,7 +92,7 @@ priv fn answer_request(id: jsonrpc.Id, method: str, params: str, mut received: s
         "tools/list" => "{\"tools\":${ToolList.tools_json<Tool>()}}",
         "tools/call" => {
             let call: ToolCall = std.json.decode(params) catch {
-                bad => fail jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message: what_does_not_fit(bad), data: .None },
+                bad => fail jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message: what_does_not_fit(bad, params, "{}"), data: .None },
             }
             call_tool(id, call, mut received)
         },
@@ -105,7 +106,7 @@ priv fn call_tool(id: jsonrpc.Id, call: ToolCall, mut received: std.bytes.Bytes)
         report_progress(call.meta.progress_token, done, total)
         is_awaited(id, mut received)
     })? }
-    let said = match answered { .Ok(reply) => reply.facts.clone(), .Err(Problem { message }) => message.clone() }
+    let said = match answered { .Ok(reply) => reply.facts.clone(), .Err(problem) => problem.explained() }
     let content = std.json.encode(TextContent { text: said.clone() })
     if answered is .Ok(reply) && reply.picture is .Some(jpeg) {
         content.push(",")

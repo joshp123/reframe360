@@ -8,6 +8,7 @@ priv const MOST_FRAMES: u64 = 24
 priv struct SphereFacts {
     looked_at: str
     camera: str
+    recorded_colour: str
     seconds: f64
     frames_per_second: f64
     shown_at: Vec<f64>
@@ -18,7 +19,7 @@ pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, st
     let path: Option<CameraPath> = if asked.keyframes.list.is_empty() { .None } else { .Some(CameraPath.through(asked.keyframes.list)?) }
     check_size(asked.width, asked.height)?
     let looked_at = proxy_beside(asked.input_path)
-    let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, .Auto, .None)?
+    let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, .Rec709)?
     let clip = shot.clip
     let start = asked.start ?? match path { .Some(planned) => planned.moment(0.0), .None => 0.0 }
     let end = std.num.min(asked.end ?? match path { .Some(planned) => planned.moment(planned.seconds()), .None => clip.duration() }, clip.duration())
@@ -45,6 +46,7 @@ pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, st
     let facts = SphereFacts {
         looked_at
         camera: clip.recording.camera.clone()
+        recorded_colour: clip.colour.name()
         seconds: hundredths(clip.duration())
         frames_per_second: hundredths(clip.frame_rate.per_second())
         shown_at: [hundredths(clip.time_of(frame)) for frame in frames]
@@ -64,7 +66,7 @@ priv struct PreviewFacts {
 pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let path = CameraPath.through(asked.keyframes.list)?
     let looked_at = proxy_beside(asked.input_path)
-    let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, asked.grade, asked.lut_path)?
+    let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, .Rec709)?
     let clip = shot.clip
     check_move(shot, path)?
     if asked.count == 0 || asked.count > MOST_FRAMES { fail problem("ask for 1 to $MOST_FRAMES frames at a time") }

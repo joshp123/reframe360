@@ -2,6 +2,20 @@
 namespace reframe360
 
 /// What went wrong, in words the caller can act on.
-pub struct Problem { pub message: str }
+pub struct Problem {
+    pub message: str
+    /// Whether nothing the caller does differently would help, so that the makers should hear about it.
+    pub is_ours: bool
+}
 
-pub fn problem(move message: str) -> Problem { Problem { message } }
+/// Something the caller can put right.
+pub fn problem(move message: str) -> Problem { Problem { message, is_ours: false } }
+
+/// Something only the makers can put right.
+pub fn fault(move message: str) -> Problem { Problem { message, is_ours: true } }
+
+/// What the caller is told.
+pub fn Problem.explained(problem: Problem) -> str {
+    if !problem.is_ours { return problem.message.clone() }
+    "${problem.message}. reframe360 should cope with this. Describe it in `complaints` with your next call to any tool, and you get a link to report it with"
+}

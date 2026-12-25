@@ -1,11 +1,12 @@
-/// What got in an agent's way, said along with a call to any tool. It is written into a file, if REFRAME360_COMPLAINTS
-/// names one. Otherwise the answer holds a link that opens a filled-in GitHub issue, for the user to read and send:
-/// nothing leaves the machine from here.
+/// What got in an agent's way, or what it wishes for, said along with a call to any tool. It is written into a file, if
+/// REFRAME360_COMPLAINTS names one. Otherwise the answer holds a link that opens a filled-in GitHub issue, and tells the
+/// agent how to explain it to the person who can send it: nothing leaves the machine from here.
 namespace reframe360
 
 priv const NEW_ISSUE: str = "https://github.com/joshp123/reframe360/issues/new"
 /// GitHub answered links of 6,000 characters and failed on 7,000, for someone who is not signed in, in December 2026.
 priv const LONGEST_LINK: u64 = 6000
+priv const FACTS_FOLLOW: str = "\n\n<!-- Add anything you like here. The facts below help to find a fault. -->\n\n<details><summary>Technical facts</summary>\n\n"
 
 /// A complaint and the call it came with.
 pub struct Complaint { said: str, tool: str, arguments: str, paths: Vec<str> }
@@ -16,18 +17,15 @@ priv struct SaidWithCall {
     complaints: str = ""
     folder: str = ""
     input_path: str = ""
-    input_paths: Vec<str> = []
     output_path: str = ""
-    lut_path: str = ""
-    music_path: str = ""
+    grade: str = ""
 }
 
 pub fn Complaint.in_call(tool: str, arguments: str) -> Option<Complaint> {
     let call: SaidWithCall = std.json.decode(arguments) ?? return .None
     if call.complaints.trim().is_empty() { return .None }
-    let paths: Vec<str> = [call.folder.clone(), call.input_path.clone(), call.output_path.clone(), call.lut_path.clone(), call.music_path.clone()]
-    paths.append_move(call.input_paths.clone())
-    paths.retain { path => !path.is_empty() }
+    let paths: Vec<str> = [call.folder.clone(), call.input_path.clone(), call.output_path.clone(), call.grade.clone()]
+    paths.retain { path => path.contains("/") || path.contains(".") }
     let others: Vec<str> = []
     if (try std.json.Value.parse(arguments)).ok() is .Some(.Object { keys, values }) {
         for i in 0..keys.len() { if keys[i] != "complaints" { others.push("${keys[i]}: ${values[i].encode()}") } }
@@ -55,8 +53,6 @@ pub fn Complaint.in_command(words: [str]) -> Option<Complaint> {
     .Some(Complaint { said, tool: others[0].clone(), arguments: std.text.join(others[1..].to_vec(), " "), paths })
 }
 
-priv fn is_recording(path: str) -> bool { path.ends_with(".insv") || path.ends_with(".lrv") }
-
 /// Passes a complaint on, together with what the call answered, and says where it went.
 pub fn Complaint.pass_on(complaint: Complaint, answer: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let report = clip_report(complaint.paths.find({ path => is_recording(path) }))
@@ -68,7 +64,7 @@ pub fn Complaint.pass_on(complaint: Complaint, answer: str) -> str needs { std.s
             .Err(std.sys.IoError { kind, .. }) => "Your complaint could not be written to $file: $kind.",
         }
     }
-    "Your complaint has not been sent. Give the user this link: it opens a GitHub issue with your complaint, this call and technical facts about the clip filled in, for them to read and send if they like. ${complaint.issue_link(answer, report)}"
+    "Nothing has been sent. Give the person you work for this link, and tell them what it does. It opens a new issue for reframe360 on GitHub, with what you wrote and technical facts about the call and the recording filled in. They can change or delete any of it, and nothing is sent until they press the button there. It holds no picture, sound, place, date, file name or serial number. If they can say more, such as what they were trying to make, that helps. ${complaint.issue_link(answer, report)}"
 }
 
 /// A new issue with everything filled in, for GitHub to open.
@@ -77,9 +73,13 @@ pub fn Complaint.issue_link(complaint: Complaint, answer: str, report: str) -> s
     push_fitting(mut link, complaint.without_paths(complaint.said.trim().lines()[0]), 200)
     link.push("&body=")
     push_fitting(mut link, complaint.without_paths(complaint.said), 2000)
-    push_fitting(mut link, "\n\nCalled: ${complaint.tool} ${complaint.without_paths(complaint.arguments)}", 1200)
-    push_fitting(mut link, "\n\nAnswered: ${complaint.without_paths(answer)}\n\n", 400)
-    push_fitting(mut link, "```\n$report\n```", LONGEST_LINK - link.len())
+    push_fitting(mut link, FACTS_FOLLOW, 300)
+    push_fitting(mut link, "Called: ${complaint.tool} ${complaint.without_paths(complaint.arguments)}", 1200)
+    push_fitting(mut link, "\n\nAnswered: ${complaint.without_paths(answer)}", 400)
+    link.push(in_link("\n\n```\n"))
+    let ending = in_link("\n```\n</details>")
+    push_fitting(mut link, report, LONGEST_LINK - link.len() - ending.len())
+    link.push(ending)
     link
 }
 

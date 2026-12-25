@@ -13,6 +13,7 @@ pub struct Clip {
     /// Whether the picture is stored as limited-range BT.709, the form the stitcher reads.
     pub is_limited_bt709: bool
     pub is_10_bit: bool
+    pub colour: RecordedColour
 }
 
 /// Frames per second as a fraction, so that 30000/1001 stays exact.
@@ -33,6 +34,7 @@ priv struct ProbeStream {
     pix_fmt: str = ""
     color_range: str = ""
     color_space: str = ""
+    color_transfer: str = ""
 }
 
 pub fn Clip.open(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
@@ -44,11 +46,12 @@ pub fn Clip.open(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys
     if !track_per_lens && first.width != 2 * first.height {
         fail problem("$path is not a 360 recording: its picture is ${first.width}x${first.height}, not two lenses")
     }
-    let frame_rate = parse_frame_rate(first.r_frame_rate) ?? fail problem("$path has no usable frame rate")
+    let frame_rate = parse_frame_rate(first.r_frame_rate) ?? fail fault("$path has no usable frame rate")
     let frame_count = std.num.parse_u64(first.nb_frames) ?? recording.frame_times[0].len()
     if frame_count == 0 { fail problem("$path has no frames") }
     Clip {
         path: path.clone()
+        colour: if recording.colour_mode == "I_Log" { .ILog } else if first.color_transfer == "arib-std-b67" { .Hlg } else { .Rec709 }
         recording
         frame_rate
         frame_count
@@ -68,7 +71,7 @@ pub fn Clip.time_of(clip: Clip, frame: u64) -> f64 { frame.to_f64() / clip.frame
 pub fn Clip.frame_at(clip: Clip, seconds: f64) -> u64 fails { Problem } {
     let slack = 0.1
     if !(seconds >= -slack && seconds <= clip.duration() + slack) {
-        fail problem("the clip runs from 0 to ${hundredths(clip.duration())} s, so it shows nothing at ${hundredths(seconds)} s")
+        fail problem("the recording runs from 0 to ${hundredths(clip.duration())} s, so it shows nothing at ${hundredths(seconds)} s")
     }
     clip.nearest_frame(seconds)
 }
@@ -85,8 +88,6 @@ pub fn Clip.exposed_at(clip: Clip, side: u64, frame: u64) -> f64 {
     let known = std.num.min(frame, times.len() - 1)
     times[known] + clip.time_of(frame - known)
 }
-
-pub fn Clip.records_i_log(clip: Clip) -> bool { clip.recording.colour_mode == "I_Log" }
 
 /// The smallest halving of the lens pictures that still has the detail a view needs. Decoding more than that costs time and
 /// makes fine texture shimmer.
@@ -152,10 +153,10 @@ priv fn sibling(path: str, own: NameParts, other: NameParts) -> str needs { std.
 priv fn video_streams(path: str) -> Vec<ProbeStream> needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let report = run_tool(ffprobe_path(), [
         "-v", "error", "-select_streams", "v", "-of", "json",
-        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,pix_fmt,color_range,color_space", path.clone(),
+        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,pix_fmt,color_range,color_space,color_transfer", path.clone(),
     ])?
     let probed: ProbeReport = std.json.decode(report.results) catch {
-        std.json.Bad { .. } => fail problem("ffprobe gave no readable answer about $path"),
+        std.json.Bad { .. } => fail fault("ffprobe gave no readable answer about $path"),
     }
     probed.streams
 }

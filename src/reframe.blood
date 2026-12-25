@@ -3,7 +3,7 @@ namespace reframe360
 
 /// Checks that a move lasts, and that the clip has every moment it shows.
 pub fn check_move(shot: Shot, path: CameraPath) fails { Problem } {
-    if shot.length(path) == 0 { fail problem("the shot lasts no time: it runs from the first keyframe to the last, so give at least two, some way apart") }
+    if shot.length(path) == 0 { fail problem("the clip would last no time: it runs from the first keyframe to the last, so give at least two, some way apart") }
     let _ = shot.clip.frame_at(path.moment(0.0))?
     let _ = shot.clip.frame_at(path.moment(path.seconds()))?
 }
@@ -14,7 +14,7 @@ pub fn check_shutter(shutter_angle: f64) fails { Problem } {
 
 pub fn check_size(width: u64, height: u64) fails { Problem } {
     for side in [width, height] {
-        if side < 16 || side > 7680 || side % 2 != 0 { fail problem("a video of ${width}x$height cannot be made: width and height should be even, from 16 to 7680") }
+        if side < 16 || side > 7680 || side % 2 != 0 { fail problem("a clip of ${width}x$height cannot be made: `width` and `height` should be even, from 16 to 7680") }
     }
 }
 
@@ -37,7 +37,10 @@ pub fn fastest_pan(shot: Shot, path: CameraPath) -> FastestPan {
 @derive(std.Json)
 priv struct RenderFacts {
     output_path: str
+    colour: str
     rendered_from: str
+    @std.Json(omit_empty: true)
+    filmed_at: str
     seconds: f64
     width: u64
     height: u64
@@ -57,18 +60,53 @@ priv fn draft_size(width: u64, height: u64) -> (u64, u64) {
     (std.num.max(width * DRAFT_SIDE / longest / 2 * 2, 16), std.num.max(height * DRAFT_SIDE / longest / 2 * 2, 16))
 }
 
+/// A time of day as editors write it, with the frame within the second at the end.
+priv fn timecode(filmed_at: std.time.DateTime, frames_per_second: f64) -> str {
+    let frame = (filmed_at.time.nano.to_f64() / 1.0e9 * frames_per_second.round()).to_u64()
+    "${std.time.format_civil(filmed_at, "%H:%M:%S")}:${if frame < 10 { "0" } else { "" }}$frame"
+}
+
 pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let path = CameraPath.through(asked.keyframes.list)?
+    let grading = Grading.named(asked.grade)?
     check_size(asked.width, asked.height)?
     check_shutter(asked.shutter_angle)?
     let rendered_from = if asked.draft { proxy_beside(asked.input_path) } else { original_beside(asked.input_path) }
     let (width, height) = if asked.draft { draft_size(asked.width, asked.height) } else { (asked.width, asked.height) }
-    let shot = Shot.open(rendered_from, asked.mode, asked.follow_seconds, asked.grade, asked.lut_path)?
+    let shot = Shot.open(rendered_from, asked.mode, asked.follow_seconds, grading)?
     check_move(shot, path)?
+    if grading is .Rec709 && shot.clip.colour is .Hlg {
+        fail fault("$rendered_from was recorded in Dolby Vision, whose HLG colour reframe360 cannot turn into Rec.709 yet. Use `grade` `none` and convert it in an editor, or give a .cube file made for HLG")
+    }
     let count = shot.length(path)
-    shot.render(path, asked.shutter_angle, asked.sound, width, height, asked.output_path, { done => report(done, count) })?
+    let colour = FinishedColour.of(shot.clip.colour, grading)
+    let filmed = shot.clip.recording.filmed_at(shot.clip.time_of(shot.clip.nearest_frame(path.moment(0.0))))
+    let filmed_at = if filmed is .Some(moment) { std.time.format_civil(moment, "%F %T") } else { "" }
+    let note = ClipNote {
+        made_with: "reframe360 $VERSION"
+        colour: colour.said.clone()
+        recording: std.path.file_name(rendered_from) ?? rendered_from.clone()
+        filmed_at: filmed_at.clone()
+        codec: if asked.output_path.ends_with(".mov") { "prores" } else { "h264" }
+        seconds: hundredths(shot.clip.time_of(count))
+        width
+        height
+        mode: asked.mode
+        follow_seconds: asked.follow_seconds
+        shutter_angle: asked.shutter_angle
+        keyframes: asked.keyframes.list.clone()
+    }
+    let labels = Labels {
+        colour_names: colour.stream_names
+        timecode: if filmed is .Some(moment) { .Some(timecode(moment, shot.clip.frame_rate.per_second())) } else { .None }
+        // A draft is thrown away.
+        comment: if asked.draft { .None } else { .Some(std.json.encode(note)) }
+    }
+    shot.render(path, asked.shutter_angle, asked.sound, width, height, asked.output_path, labels, { done => report(done, count) })?
     let facts = RenderFacts {
         output_path: asked.output_path.clone()
+        colour: colour.said
+        filmed_at
         note: if rendered_from.ends_with(".lrv") && !asked.draft { .Some("Only the small proxy was there. Put the .insv original beside it for full quality.") } else { .None }
         rendered_from
         seconds: hundredths(shot.clip.time_of(count))

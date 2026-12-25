@@ -1,0 +1,67 @@
+/// What a finished clip says about itself, in its comment field: its colour, the recording it came from, and the camera move
+/// that makes it again. Any program that reads video metadata shows it, and `list_clips` reads it back.
+namespace reframe360
+
+@derive(std.Json)
+pub struct ClipNote {
+    pub made_with: str
+    pub colour: str
+    /// The file name of the recording, without its folder: clips get shared.
+    pub recording: str
+    /// When the first frame was filmed, by the camera's clock.
+    pub filmed_at: str
+    /// `prores` or `h264`.
+    pub codec: str
+    pub seconds: f64
+    pub width: u64
+    pub height: u64
+    pub mode: Hold
+    pub follow_seconds: f64
+    pub shutter_angle: f64
+    pub keyframes: Vec<Keyframe>
+}
+
+priv const NOTE_STARTS: str = "{\"made_with\":\"reframe360 "
+
+@derive(std.Json)
+priv struct VideoReport { streams: Vec<VideoStream> = [] }
+
+@derive(std.Json)
+priv struct VideoStream { codec_name: str = "", width: u64 = 0, height: u64 = 0, duration: str = "" }
+
+/// The note in a finished clip. Other programs copy it along when they turn the clip into another video, whose colour and
+/// framing it no longer describes, so it only counts while the video is still as it was made.
+pub fn ClipNote.in_file(path: str) -> Option<ClipNote> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let map = open_map(path) ?? return .None
+    let found = note_in(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    let note = found ?? return .None
+    let printed = run_tool(ffprobe_path(), [
+        "-v", "error", "-select_streams", "v:0", "-of", "json", "-show_entries", "stream=codec_name,width,height,duration", path.clone(),
+    ]) ?? return .None
+    let report: VideoReport = std.json.decode(printed.results) ?? return .None
+    if report.streams.is_empty() { return .None }
+    let video = report.streams[0]
+    let seconds = std.num.parse_f64(video.duration) ?? 0.0
+    let is_as_made = video.codec_name == note.codec
+        && video.width == note.width && video.height == note.height && (seconds - note.seconds).abs() < 0.02
+    if is_as_made { .Some(note) } else { .None }
+}
+
+/// Looks through the boxes of an MP4 or MOV file for the one that describes it, and in that for a note.
+priv fn note_in(file: [u8]) -> Option<ClipNote> {
+    let at: u64 = 0
+    while at + 16 <= file.len() {
+        let size = file.load_u32_be(at).to_u64()
+        if size == 1 { size = file.load_u64_be(at + 8) }
+        if size < 8 || size > file.len() - at { return .None }
+        if file[at + 4..at + 8].eq("moov") {
+            let starts = std.bytes.find(file, at, at + size, std.bytes.of_str(NOTE_STARTS))
+            let ends = std.bytes.find_byte(file, starts, at + size, 0)
+            let note: ClipNote = std.json.decode_bytes(file[starts..ends]) ?? return .None
+            return .Some(note)
+        }
+        at += size
+    }
+    .None
+}

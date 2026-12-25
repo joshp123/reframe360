@@ -1,42 +1,54 @@
-/// The tool that shows which clips there are.
+/// The tool that shows what is in a folder.
 namespace reframe360
 
 /// As many as one sheet holds with their names readable.
-priv const MOST_CLIPS: u64 = 28
+priv const MOST_RECORDINGS: u64 = 28
 
 @derive(std.Json)
-priv struct ClipList {
-    clips_found: u64
+priv struct FolderFacts {
+    recordings_found: u64
     /// Each one once: the .insv original where there is one, otherwise the .lrv proxy.
-    clips: Vec<ListedClip>
+    recordings: Vec<ListedRecording>
     @std.Json(omit_empty: true)
     unreadable: Vec<str>
+    @std.Json(omit_empty: true)
+    finished_clips: Vec<FinishedClip>
     @std.Json(omit_empty: true)
     note: Option<str>
 }
 
 @derive(std.Json)
-priv struct ListedClip {
+priv struct ListedRecording {
     path: str
     camera: str
     recorded_at: str
+    recorded_colour: str
     seconds: u64
-    /// The full-quality original is not here, so that a render would be soft.
+    /// The full-quality original is not here, so that a clip would be soft.
     only_proxy: bool
 }
 
-pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs } fails { Problem } {
-    let paths = clips_in(asked.folder)?
-    if asked.skip >= paths.len() { fail problem("${asked.folder} has ${paths.len()} Insta360 clips (.insv or .lrv), so there are none after the first ${asked.skip}") }
-    let after = std.num.min(asked.skip + MOST_CLIPS, paths.len())
-    let sheet = Sheet.new(after - asked.skip, 1, 2, 1)
+@derive(std.Json)
+priv struct FinishedClip { path: str, about: ClipNote }
+
+pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if is_recording(asked.folder) { fail problem("${asked.folder} is one recording, not a folder. Look at it with inspect_sphere, or give the folder it is in") }
+    let videos: Vec<str> = []
+    let paths = recordings_in(asked.folder, mut videos)?
+    let finished_clips: Vec<FinishedClip> = []
+    for path in videos { if ClipNote.in_file(path) is .Some(about) { finished_clips.push(FinishedClip { path: path.clone(), about }) } }
+    if paths.is_empty() && finished_clips.is_empty() { fail problem(nothing_found(asked.folder, videos.len())) }
+    if asked.skip > 0 && asked.skip >= paths.len() { fail problem("${asked.folder} has ${paths.len()} recordings, so there are none after the first ${asked.skip}") }
+    let after = std.num.min(asked.skip + MOST_RECORDINGS, paths.len())
+    let shown = paths[asked.skip..after]
+    let sheet = Sheet.new(std.num.max(shown.len(), 1), 1, 2, 1)
     let i_log = Grade.i_log()
-    let clips: Vec<ListedClip> = []
+    let recordings: Vec<ListedRecording> = []
     let unreadable: Vec<str> = []
-    for path in paths[asked.skip..after] {
+    for path in shown {
         let overview = Overview.read(path) catch {
-            Problem { message } => {
-                unreadable.push(message)
+            problem => {
+                unreadable.push(problem.explained())
                 continue
             },
         }
@@ -46,18 +58,31 @@ pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs } fails { Proble
         }
         let name = std.path.file_name(path) ?? path.clone()
         let ending = if name.ends_with(".insv") { 5u64 } else { 4 }
-        sheet.put(clips.len(), still, "${name[..name.len() - ending]} ${overview.seconds}s")
-        clips.push(ListedClip { path: path.clone(), camera: overview.camera, recorded_at: overview.recorded_at, seconds: overview.seconds, only_proxy: path.ends_with(".lrv") })
+        sheet.put(recordings.len(), still, "${name[..name.len() - ending]} ${overview.seconds}s")
+        recordings.push(ListedRecording {
+            path: path.clone()
+            camera: overview.camera
+            recorded_at: overview.recorded_at
+            recorded_colour: match overview.colour_mode { "I_Log" => "I-Log", "standard" => "Rec.709", _ => overview.colour_mode.clone() }
+            seconds: overview.seconds
+            only_proxy: path.ends_with(".lrv")
+        })
     }
     let note: Option<str> = if after < paths.len() { .Some("There are more. Call again with `skip` $after.") } else { .None }
     Reply {
-        facts: std.json.encode(ClipList { clips_found: paths.len(), clips, unreadable, note })
-        picture: .Some(Canvas.jpeg(sheet.canvas)?)
+        facts: std.json.encode(FolderFacts { recordings_found: paths.len(), recordings, unreadable, finished_clips, note })
+        picture: if shown.is_empty() { .None } else { .Some(Canvas.jpeg(sheet.canvas)?) }
     }
 }
 
-/// Every recording under a folder once, in the order of their names.
-priv fn clips_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+priv fn nothing_found(folder: str, other_videos: u64) -> str {
+    let said = "there are no Insta360 recordings (.insv or .lrv) in $folder or the folders inside it, and no clips made from one"
+    if other_videos == 0 { return said }
+    "$said. It holds ordinary videos ($other_videos .mov or .mp4), which cannot be reframed: only the files the camera wrote hold what its lenses and motion sensor saw"
+}
+
+/// Every recording under a folder once, in the order of their names. Ordinary videos go into `videos`.
+priv fn recordings_in(folder: str, mut videos: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let entries = std.sys.Fs.list(folder) catch {
         std.sys.IoError { kind, .. } => fail problem("cannot look in $folder: $kind"),
     }
@@ -67,9 +92,11 @@ priv fn clips_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Problem }
         if entry.name.starts_with(".") { continue }
         let path = std.path.join(folder, entry.name)
         if entry.kind is .Dir {
-            found.append_move(clips_in(path)?)
+            found.append_move(recordings_in(path, mut videos)?)
         } else if entry.name.ends_with(".insv") || entry.name.ends_with(".lrv") && original_beside(path) == path {
             found.push(path)
+        } else if entry.name.ends_with(".mov") || entry.name.ends_with(".mp4") {
+            videos.push(path)
         }
     }
     found

@@ -5,9 +5,10 @@ namespace reframe360
 @derive(Copy, std.Json, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct Keyframe {
-    /// The moment of the clip to show, in seconds from its start.
+    /// The moment of the recording to show, in seconds from its start.
     pub t: f64
-    /// When to show it, in seconds from the start of the shot. Left out, the clip plays at its own speed. Giving 20 seconds of clip 2 seconds here runs them ten times as fast, and changing speed is smooth. The same `t` again at a later `at` freezes the world while the view keeps moving. Slow motion only repeats frames.
+    /// When to show it, in seconds from the start of the clip. Left out, the recording plays at its own speed. Giving 20 seconds of it 2 seconds here runs them ten times as fast, and changing speed is smooth. The same `t` again at a later `at` freezes the world while the view keeps moving. Slow motion only repeats frames.
+    @std.Json(omit_empty: true)
     pub at: Option<f64> = .None
     /// Degrees to the right of where the front lens faced in the first frame; negative is left. Between values within ±180 the camera takes the short way round; count past 180 to keep spinning (0 to 360 is one full turn).
     pub yaw: f64
@@ -17,7 +18,7 @@ pub struct Keyframe {
     pub roll: f64 = 0.0
     /// Horizontal field of view in degrees. A 16:9 picture shows much less from top to bottom: 50 at `fov` 80, 68 at 100. So at 80, a head more than 25 above `pitch` is cut off. 40-100 looks like a normal lens, 120-180 like an ultra-wide, and 200-320 with pitch -90 makes a little planet.
     pub fov: f64 = 80.0
-    /// How the view and the clip's speed change on the way to the next keyframe: `smooth`, the default, eases in and out; `linear` keeps them constant.
+    /// How the view and the recording's speed change on the way to the next keyframe: `smooth`, the default, eases in and out; `linear` keeps them constant.
     pub ease: Ease = Ease.Smooth
 }
 
@@ -40,7 +41,7 @@ impl cli.Value for Keyframes {
             bad => fail cli.ValueError {
                 text: texts[0].clone()
                 expected: "a list such as [{\"t\":0,\"yaw\":-40},{\"t\":5,\"yaw\":20}]"
-                detail: what_does_not_fit(bad)
+                detail: what_does_not_fit(bad, texts[0], "{\"properties\":{\"keyframes\":{${ArgumentType.schema_members<Keyframes>()}}}}")
             },
         }
     }
@@ -73,7 +74,7 @@ pub fn CameraPath.through(keyframes: [Keyframe]) -> CameraPath fails { Problem }
     for i in 0..keyframes.len() {
         let k = keyframes[i]
         if i > 0 && k.t < keyframes[i - 1].t {
-            fail problem("keyframes must be in time order, because a clip cannot run backwards: t=${k.t} comes after t=${keyframes[i - 1].t}")
+            fail problem("keyframes must be in time order, because a recording cannot run backwards: t=${k.t} comes after t=${keyframes[i - 1].t}")
         }
         if k.fov < 5.0 || k.fov > 340.0 { fail problem("fov ${k.fov} at t=${k.t} is outside 5 to 340 degrees") }
         if k.pitch < -90.0 || k.pitch > 90.0 { fail problem("pitch ${k.pitch} at t=${k.t} is outside -90 to 90 degrees") }
@@ -99,7 +100,7 @@ priv fn times_in_shot(keyframes: [Keyframe]) -> Vec<f64> fails { Problem } {
         let k = keyframes[i]
         let time = if k.at is .Some(at) { at - starts } else { before + k.t - keyframes[i - 1].t }
         if time <= before {
-            fail problem("the keyframe at t=${k.t} would come ${hundredths(time)} s into the shot, but the one before it comes at ${hundredths(before)} s. Give it a later `at`, or a later `t`")
+            fail problem("the keyframe at t=${k.t} would come ${hundredths(time)} s into the clip, but the one before it comes at ${hundredths(before)} s. Give it a later `at`, or a later `t`")
         }
         times.push(time)
     }
