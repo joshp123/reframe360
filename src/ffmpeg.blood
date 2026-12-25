@@ -139,7 +139,9 @@ pub fn FrameReader.close(move reader: FrameReader) needs { std.sys.Process } {
 pub struct Labels {
     /// See `FinishedColour.stream_names`.
     pub colour_names: str
-    /// When its first frame was filmed, as `14:02:05:00`. Editors put clips in order by it.
+    /// When its first frame was filmed: in UTC, and by the camera's own clock as `14:02:05:00`. Editors put the clips of
+    /// several cameras in order by these.
+    pub filmed: Option<std.time.Timestamp>
     pub timecode: Option<str>
     /// A `ClipNote`.
     pub comment: Option<str>
@@ -163,6 +165,7 @@ pub fn VideoWriter.create(path: str, width: u64, height: u64, labels: Labels, cl
         fail problem("`output_path` should end in .mov (10-bit ProRes, for editing) or .mp4 (H.264, for sharing), and $path does not")
     }
     if labels.timecode is .Some(timecode) && path.ends_with(".mov") { codec.append_move(["-timecode", timecode.clone()]) }
+    if labels.filmed is .Some(moment) { codec.append_move(["-metadata", "creation_time=${std.time.format_rfc3339(moment)}"]) }
     if labels.comment is .Some(comment) { codec.append_move(["-metadata", "comment=$comment"]) }
     make_folder_for(path)?
     let rate = "${clip.frame_rate.frames}/${clip.frame_rate.seconds}"

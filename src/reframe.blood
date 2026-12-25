@@ -80,7 +80,8 @@ pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> bool) -> Reply nee
     }
     let count = shot.length(path)
     let colour = FinishedColour.of(shot.clip.colour, grading)
-    let filmed = shot.clip.recording.filmed_at(shot.clip.time_of(shot.clip.nearest_frame(path.moment(0.0))))
+    let starts_at = shot.clip.time_of(shot.clip.nearest_frame(path.moment(0.0)))
+    let filmed = shot.clip.recording.filmed_at(starts_at)
     let filmed_at = if filmed is .Some(moment) { std.time.format_civil(moment, "%F %T") } else { "" }
     let note = ClipNote {
         made_with: "reframe360 $VERSION"
@@ -98,6 +99,7 @@ pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> bool) -> Reply nee
     }
     let labels = Labels {
         colour_names: colour.stream_names
+        filmed: if shot.clip.began is .Some(began) { (try std.time.add(began, std.time.nanos((starts_at * 1.0e9).to_u64()))).ok() } else { .None }
         timecode: if filmed is .Some(moment) { .Some(timecode(moment, shot.clip.frame_rate.per_second())) } else { .None }
         // A draft is thrown away.
         comment: if asked.draft { .None } else { .Some(std.json.encode(note)) }

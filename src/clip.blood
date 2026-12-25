@@ -14,6 +14,8 @@ pub struct Clip {
     pub is_limited_bt709: bool
     pub is_10_bit: bool
     pub colour: RecordedColour
+    /// When the recording began, in UTC, if the file says so.
+    pub began: Option<std.time.Timestamp>
 }
 
 /// Frames per second as a fraction, so that 30000/1001 stays exact.
@@ -23,7 +25,13 @@ pub struct FrameRate { pub frames: u64, pub seconds: u64 }
 pub fn FrameRate.per_second(rate: FrameRate) -> f64 { rate.frames.to_f64() / rate.seconds.to_f64() }
 
 @derive(std.Json)
-priv struct ProbeReport { streams: Vec<ProbeStream> = [] }
+priv struct ProbeReport { streams: Vec<ProbeStream> = [], format: ProbeFormat = ProbeFormat {} }
+
+@derive(std.Json)
+priv struct ProbeFormat { tags: ProbeTags = ProbeTags {} }
+
+@derive(std.Json)
+priv struct ProbeTags { creation_time: str = "" }
 
 @derive(std.Json)
 priv struct ProbeStream {
@@ -39,7 +47,8 @@ priv struct ProbeStream {
 
 pub fn Clip.open(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     let recording = Recording.open(path)?
-    let streams = video_streams(path)?
+    let probed = probe(path)?
+    let streams = probed.streams
     if streams.len() == 0 { fail problem("$path has no video") }
     let first = streams[0]
     let track_per_lens = streams.len() > 1 && first.width == first.height
@@ -59,6 +68,7 @@ pub fn Clip.open(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys
         track_per_lens
         is_limited_bt709: first.color_range == "tv" && first.color_space == "bt709"
         is_10_bit: first.pix_fmt.contains("10")
+        began: (try std.time.parse_rfc3339(probed.format.tags.creation_time)).ok()
     }
 }
 
@@ -150,15 +160,14 @@ priv fn sibling(path: str, own: NameParts, other: NameParts) -> str needs { std.
     if std.sys.Fs.exists(other) ?? false { other } else { path.clone() }
 }
 
-priv fn video_streams(path: str) -> Vec<ProbeStream> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn probe(path: str) -> ProbeReport needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let report = run_tool(ffprobe_path(), [
         "-v", "error", "-select_streams", "v", "-of", "json",
-        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,pix_fmt,color_range,color_space,color_transfer", path.clone(),
+        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,pix_fmt,color_range,color_space,color_transfer:format_tags=creation_time", path.clone(),
     ])?
-    let probed: ProbeReport = std.json.decode(report.results) catch {
+    std.json.decode(report.results) catch {
         std.json.Bad { .. } => fail fault("ffprobe gave no readable answer about $path"),
     }
-    probed.streams
 }
 
 priv fn parse_frame_rate(text: str) -> Option<FrameRate> {

@@ -63,7 +63,7 @@ priv fn describe(file: [u8], path: str) -> str needs { std.sys.Process, std.sys.
     let opened = try Clip.open(path)
     let lines: Vec<str> = [match opened { .Ok(_) => "The recording opens", .Err(problem) => problem.message.replace(path, "the recording") }]
     lines.push("${file.len()} bytes, ${if has_trailer(file) { "ending as the camera ends it" } else { "without the ending a camera writes" }}")
-    for stream in video_streams(path) ?? [] {
+    for stream in (probe(path) ?? ProbeReport {}).streams {
         lines.push("video ${stream.width}x${stream.height} ${stream.r_frame_rate} ${stream.nb_frames} frames ${stream.pix_fmt} ${stream.color_range} ${stream.color_space}")
     }
     if record(file, RECORD_METADATA) is .Some(span) {

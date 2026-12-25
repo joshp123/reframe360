@@ -22,7 +22,7 @@ Give an agent your raw `.insv` and `.lrv` recordings. It looks around the full s
 
 Every finished render requires an explicit `grade` (`none` for camera-native ungraded footage, `rec709` for normal colour, or the path to a `.cube` LUT), so an agent never silently bakes in a grade you did not ask for.
 
-Every finished clip also stores a JSON note in its metadata recording its colour, source file, filming time, dimensions, codec, camera settings, and keyframes (and `.mov` files include a timecode track from the camera's clock). Calling `list_clips` on your output folder reads those notes back, so editors and agents avoid colour-space mistakes and can return to the original recording for another angle.
+Every finished clip also stores a JSON note in its metadata recording its colour, source file, filming time, dimensions, codec, camera settings, and keyframes (the filming time is in the standard `creation_time` field as well, and in `.mov` files in a timecode track, so that editors can sort by it). Calling `list_clips` on your output folder reads those notes back, so editors and agents avoid colour-space mistakes and can return to the original recording for another angle.
 
 Automatic subject tracking (following a person through the sphere) is planned for the next release.
 
