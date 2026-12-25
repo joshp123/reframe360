@@ -60,7 +60,7 @@ pub fn Clip.open(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys
     if frame_count == 0 { fail problem("$path has no frames") }
     Clip {
         path: path.clone()
-        colour: if recording.colour_mode == "I_Log" { .ILog } else if first.color_transfer == "arib-std-b67" { .Hlg } else { .Rec709 }
+        colour: RecordedColour.of(recording.colour_mode, first.color_transfer)
         recording
         frame_rate
         frame_count
@@ -158,6 +158,12 @@ priv fn sibling(path: str, own: NameParts, other: NameParts) -> str needs { std.
     let number: view str = parts[4][..parts[4].len() - own.extension.len()]
     let other = std.path.join(std.path.parent(path) ?? "", "${other.kind}_${parts[1]}_${parts[2]}_${other.digits}_${number}${other.extension}")
     if std.sys.Fs.exists(other) ?? false { other } else { path.clone() }
+}
+
+/// How a recording holds its colour, without reading its motion.
+pub fn colour_of(path: str, mode: str) -> RecordedColour needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let streams = probe(path)?.streams
+    RecordedColour.of(mode, if streams.is_empty() { "" } else { streams[0].color_transfer })
 }
 
 priv fn probe(path: str) -> ProbeReport needs { std.sys.Process, std.sys.Env } fails { Problem } {

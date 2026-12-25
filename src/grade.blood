@@ -29,6 +29,11 @@ pub fn Grading.named(name: str) -> Grading fails { Problem } {
 @derive(Copy, Eq)
 pub enum RecordedColour { ILog, Hlg, Rec709 }
 
+/// `mode` is the camera's name for it, `curve` the video stream's.
+pub fn RecordedColour.of(mode: str, curve: str) -> RecordedColour {
+    if mode == "I_Log" { .ILog } else if curve == "arib-std-b67" { .Hlg } else { .Rec709 }
+}
+
 pub fn RecordedColour.name(colour: RecordedColour) -> str {
     match colour { .ILog => "I-Log", .Hlg => "HLG", .Rec709 => "Rec.709" }
 }
@@ -90,8 +95,11 @@ pub fn Grade.from_cube(path: str) -> Grade needs { std.sys.Fs } fails { Problem 
         std.sys.IoError { kind, .. } => fail problem("cannot read the LUT $path: $kind"),
         std.Malformed { .. } => fail problem("$path is not a text .cube LUT"),
     }
-    let (side, _, _, colours) = color.CubeLut.parse_3d(text, 129) catch {
+    let (side, darkest, brightest, colours) = color.CubeLut.parse_3d(text, 129) catch {
         color.CubeError { line, .. } => fail problem("$path is not a 3D .cube LUT this can read (line $line)"),
+    }
+    if darkest.r != 0.0 || darkest.g != 0.0 || darkest.b != 0.0 || brightest.r != 1.0 || brightest.g != 1.0 || brightest.b != 1.0 {
+        fail fault("$path is made for another range of colour values than 0 to 1, which reframe360 cannot apply yet")
     }
     let table: Vec<f32> = Vec.with_capacity(colours.len() * 4)
     for colour in colours {

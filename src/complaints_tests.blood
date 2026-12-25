@@ -1,22 +1,46 @@
 namespace reframe360
 
+priv fn issue_for(complaint: Complaint, failure: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let link = complaint.issue_link(failure, "firmware v1")
+    assert link.len() <= LONGEST_LINK && link.ends_with(in_link("\n```\n</details>"))
+    link
+}
+
 test "a refused call still complains, in a link GitHub accepts, without the names of folders and files" {
     provide { std.sys.Host } {
         let long_winded = "The horizon tilts in /Users/ann/trip/VID_20261106_140205_00_103.insv, not in /Users/ann/b.insv & I tried 'follow'. "
         for _ in 0..7 { long_winded = "$long_winded$long_winded" }
         let call = "{\"input_path\":\"/Users/ann/trip/VID_20261106_140205_00_103.insv\",\"no_such_argument\":1,\"complaints\":${std.json.encode(long_winded)}}"
-        let complaint = Complaint.in_call("preview_reframe", call).get()?
-        let link = complaint.issue_link("there is no argument `no_such_argument`", "firmware v1")
-        assert(link.len() <= LONGEST_LINK)
-        assert(link.contains("no_such_argument") && link.contains("firmware"))
-        assert(link.ends_with(in_link("\n```\n</details>")))
-        assert(!link.contains("ann") && !link.contains("20261106"))
+        let link = issue_for(Complaint.in_call("preview_reframe", call).get()?, .Some("there is no argument `no_such_argument`"))
+        assert link.contains("no_such_argument") && link.contains("firmware")
+        assert !link.contains("ann") && !link.contains("20261106")
+        let by_name = "{\"input_path\":\"/Users/ann/a.insv\",\"output_path\":\"/Users/ann/bens first steps.mp4\",\"complaints\":\"No sound in bens first steps.mp4.\"}"
+        assert !issue_for(Complaint.in_call("reframe_clip", by_name).get()?, .None).contains("bens")
     }
 }
 
-test "a complaint on the command line is found wherever it stands" {
+test "a failure deep inside a folder does not tell its name" {
+    provide { std.sys.Host } {
+        let complaint = Complaint.in_call("list_clips", "{\"folder\":\"/Volumes/Ann/films\",\"complaints\":\"It stopped.\"}").get()?
+        let link = issue_for(complaint, .Some("cannot look in /Volumes/Ann/films/Hospital visit/day 2: permission denied"))
+        assert link.contains("permission+denied")
+        for name in ["Ann", "films", "Hospital", "visit", "day"] { assert !link.contains(name) }
+    }
+}
+
+test "a folder called . leaves the other full stops alone" {
+    provide { std.sys.Host } {
+        let link = issue_for(Complaint.in_call("list_clips", "{\"folder\":\".\",\"complaints\":\"Version 0.5.0 broke. Twice.\"}").get()?, .None)
+        assert link.contains("Version+0.5.0+broke.+Twice.")
+    }
+}
+
+test "a complaint on the command line is found wherever it stands, and shows no path" {
     for words in [["inspect-sphere", "--complaints", "too dark", "a.insv"], ["inspect-sphere", "a.insv", "--nonsense", "--complaints=too dark"]] {
         let complaint = Complaint.in_command(words).get()?
-        assert(complaint.said == "too dark" && complaint.paths == ["a.insv"])
+        assert complaint.said == "too dark" && complaint.paths == ["a.insv"]
+        assert !complaint.arguments_in_public.contains("a.insv")
     }
+    let complaint = Complaint.in_command(["reframe-clip", "a.insv", "--grade", "wedding.cube", "--width", "1080", "--complaints", "too dark"]).get()?
+    assert complaint.arguments_in_public == "[path] --grade [path] --width 1080"
 }

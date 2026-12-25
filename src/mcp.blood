@@ -114,7 +114,7 @@ priv fn call_tool(id: jsonrpc.Id, call: ToolCall, mut received: std.bytes.Bytes)
     }
     if Complaint.in_call(call.name, call.arguments) is .Some(complaint) {
         content.push(",")
-        content.push(std.json.encode(TextContent { text: complaint.pass_on(said) }))
+        content.push(std.json.encode(TextContent { text: complaint.pass_on(said, answered is .Err(_)) }))
     }
     "{\"content\":[$content]${if answered is .Err(_) { ",\"isError\":true" } else { "" }}}"
 }

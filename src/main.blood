@@ -20,7 +20,7 @@ priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, s
     let complaint = Complaint.in_command(args)
     let tool = cli.parse_versioned<Tool>("reframe360", VERSION, args) catch {
         usage => {
-            if complaint is .Some(said) { std.sys.Stdio.eprintln(said.pass_on(cli.show(usage.clone()))) }
+            if complaint is .Some(said) { std.sys.Stdio.eprintln(said.pass_on(cli.show(usage.clone()), true)) }
             return cli.report(usage)
         },
     }
@@ -30,7 +30,7 @@ priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, s
     }
     let shows_progress = std.sys.Stdio.is_tty(2)
     let answered = try {
-        if tool.output_path() is .None { fail problem("add `--output-path sheet.jpg`, to say where the picture goes") }
+        if tool.output_path() is .None && !(tool is .ListClips(_)) { fail problem("add `--output-path sheet.jpg`, to say where the picture goes") }
         tool.run({ done, total =>
             if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r$done of $total frames") }
             true
@@ -39,6 +39,6 @@ priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, s
     if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[K") }
     let said = match answered { .Ok(reply) => reply.facts.clone(), .Err(problem) => "reframe360: ${problem.explained()}" }
     if answered is .Ok(_) { std.sys.Stdio.write_out("$said\n")? } else { std.sys.Stdio.eprintln(said) }
-    if complaint is .Some(said_with_it) { std.sys.Stdio.eprintln(said_with_it.pass_on(said)) }
+    if complaint is .Some(said_with_it) { std.sys.Stdio.eprintln(said_with_it.pass_on(said, answered is .Err(_))) }
     if answered is .Ok(_) { 0 } else { 1 }
 }

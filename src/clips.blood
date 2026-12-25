@@ -52,14 +52,18 @@ pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs, std.sys.Process
     let recordings: Vec<ListedRecording> = []
     let unreadable: Vec<str> = []
     for path in shown {
-        let overview = Overview.read(path) catch {
+        let (overview, colour) = try {
+            let overview = Overview.read(path)?
+            let colour = colour_of(path, overview.colour_mode)?
+            (overview, colour)
+        } catch {
             problem => {
                 unreadable.push(problem.explained())
                 continue
             },
         }
         let still = match overview.thumbnail {
-            .Some(thumbnail) => thumbnail.drawn(i_log, overview.colour_mode == "I_Log", sheet.tile_width, sheet.tile_height),
+            .Some(thumbnail) => thumbnail.drawn(i_log, colour is .ILog, sheet.tile_width, sheet.tile_height),
             .None => [],
         }
         let name = std.path.file_name(path) ?? path.clone()
@@ -69,7 +73,7 @@ pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs, std.sys.Process
             path: path.clone()
             camera: overview.camera
             recorded_at: overview.recorded_at
-            recorded_colour: match overview.colour_mode { "I_Log" => "I-Log", "standard" => "Rec.709", _ => overview.colour_mode.clone() }
+            recorded_colour: colour.name()
             seconds: overview.seconds
             only_proxy: path.ends_with(".lrv")
         })

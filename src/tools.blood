@@ -29,7 +29,7 @@ pub struct ListClips {
     /// Also save the sheet here, as a JPEG.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
-    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round.
+    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round. Leave out names, places and dates, because it may end up in public.
     pub complaints: Option<str> = .None
 }
 
@@ -61,7 +61,7 @@ pub struct InspectSphere {
     /// Also save the sheet here, as a JPEG.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
-    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round.
+    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round. Leave out names, places and dates, because it may end up in public.
     pub complaints: Option<str> = .None
 }
 
@@ -91,7 +91,7 @@ pub struct PreviewReframe {
     /// Also save the stills here, as a JPEG.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
-    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round.
+    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round. Leave out names, places and dates, because it may end up in public.
     pub complaints: Option<str> = .None
 }
 
@@ -122,7 +122,7 @@ pub struct ReframeClip {
     pub shutter_angle: f64 = 180.0
     /// `clip`, the default, keeps the recording's sound, unless the clip changes its speed. `none` leaves the clip silent.
     pub sound: Sound = Sound.Clip
-    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round.
+    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round. Leave out names, places and dates, because it may end up in public.
     pub complaints: Option<str> = .None
 }
 

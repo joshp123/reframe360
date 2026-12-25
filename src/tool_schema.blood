@@ -59,6 +59,7 @@ priv fn default_member(declared: std.meta.Default) -> str {
     match value {
         .Str { value } => ",\"default\":${std.json.encode(value)}",
         .U64 { value } => ",\"default\":$value",
+        .Bool { value } => ",\"default\":$value",
         .Int { low, .. } => ",\"default\":$low",
         .F64 { bits } | .Float { bits } => ",\"default\":${std.json.encode(std.f64.from_bits(bits))}",
         _ => "",

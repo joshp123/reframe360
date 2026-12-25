@@ -1,6 +1,9 @@
 /// What got in an agent's way, or what it wishes for, said along with a call to any tool. It is written into a file, if
 /// REFRAME360_COMPLAINTS names one. Otherwise the answer holds a link that opens a filled-in GitHub issue, and tells the
 /// agent how to explain it to the person who can send it: nothing leaves the machine from here.
+///
+/// Issues are public. So one shows the call without its paths, and an answer only where the call failed: the others are
+/// full of file names and dates.
 namespace reframe360
 
 priv const NEW_ISSUE: str = "https://github.com/joshp123/reframe360/issues/new"
@@ -9,28 +12,43 @@ priv const LONGEST_LINK: u64 = 6000
 priv const FACTS_FOLLOW: str = "\n\n<!-- Add anything you like here. The facts below help to find a fault. -->\n\n<details><summary>Technical facts</summary>\n\n"
 
 /// A complaint and the call it came with.
-pub struct Complaint { said: str, tool: str, arguments: str, paths: Vec<str> }
+pub struct Complaint {
+    said: str
+    tool: str
+    arguments: str
+    /// The same without its paths.
+    arguments_in_public: str
+    paths: Vec<str>
+}
 
-/// The arguments that matter here. Any others are passed over, so that a call which is refused can still complain.
-@derive(std.Json)
-priv struct SaidWithCall {
-    complaints: str = ""
-    folder: str = ""
-    input_path: str = ""
-    output_path: str = ""
-    grade: str = ""
+priv fn names_a_file(text: str) -> bool {
+    [".insv", ".lrv", ".mov", ".mp4", ".cube", ".jpg"].any({ ending => text.contains(ending) })
 }
 
 pub fn Complaint.in_call(tool: str, arguments: str) -> Option<Complaint> {
-    let call: SaidWithCall = std.json.decode(arguments) ?? return .None
-    if call.complaints.trim().is_empty() { return .None }
-    let paths: Vec<str> = [call.folder.clone(), call.input_path.clone(), call.output_path.clone(), call.grade.clone()]
-    paths.retain { path => path.contains("/") || path.contains(".") }
-    let others: Vec<str> = []
-    if (try std.json.Value.parse(arguments)).ok() is .Some(.Object { keys, values }) {
-        for i in 0..keys.len() { if keys[i] != "complaints" { others.push("${keys[i]}: ${values[i].encode()}") } }
+    let call = (try std.json.Value.parse(arguments)).ok() ?? return .None
+    let .Object { keys, values } = call else { return .None }
+    let said = ""
+    let as_made: Vec<str> = []
+    let in_public: Vec<str> = []
+    let paths: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let text = if values[i] is .Str { value } { value.clone() } else { "" }
+        if key == "complaints" {
+            said = text
+            continue
+        }
+        as_made.push("$key: ${values[i].encode()}")
+        if ["folder", "input_path", "output_path"].any({ known => known == key }) || text.contains("/") || names_a_file(text) {
+            in_public.push("$key: [path]")
+            paths.push(text)
+        } else {
+            in_public.push("$key: ${values[i].encode()}")
+        }
     }
-    .Some(Complaint { said: call.complaints, tool: tool.clone(), arguments: std.text.join(others, ", "), paths })
+    if said.trim().is_empty() { return .None }
+    .Some(Complaint { said, tool: tool.clone(), arguments: std.text.join(as_made, ", "), arguments_in_public: std.text.join(in_public, ", "), paths })
 }
 
 pub fn Complaint.in_command(words: [str]) -> Option<Complaint> {
@@ -49,33 +67,45 @@ pub fn Complaint.in_command(words: [str]) -> Option<Complaint> {
         i += 1
     }
     if said.trim().is_empty() || others.is_empty() { return .None }
-    let paths = [word.clone() for word in others[1..] if word.contains("/") || is_recording(word) || word.ends_with(".mp4") || word.ends_with(".mov")]
-    .Some(Complaint { said, tool: others[0].clone(), arguments: std.text.join(others[1..].to_vec(), " "), paths })
+    let in_public: Vec<str> = []
+    let paths: Vec<str> = []
+    for i in 1..others.len() {
+        let word = others[i].clone()
+        let is_an_options_value = i > 1 && others[i - 1].starts_with("-")
+        if !word.starts_with("-") && !is_an_options_value || word.contains("/") || names_a_file(word) {
+            in_public.push("[path]")
+            paths.push(word)
+        } else {
+            in_public.push(word)
+        }
+    }
+    .Some(Complaint { said, tool: others[0].clone(), arguments: std.text.join(others[1..].to_vec(), " "), arguments_in_public: std.text.join(in_public, " "), paths })
 }
 
 /// Passes a complaint on, together with what the call answered, and says where it went.
-pub fn Complaint.pass_on(complaint: Complaint, answer: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn Complaint.pass_on(complaint: Complaint, answer: str, has_failed: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let report = clip_report(complaint.paths.find({ path => is_recording(path) }))
     if std.sys.Env.var("REFRAME360_COMPLAINTS") is .Some(file) {
         let when = std.time.format_rfc3339(std.sys.Clock.wall())
         let entry = "## $when ${complaint.tool}\n\n${complaint.said}\n\nCalled with: ${complaint.arguments}\n\nAnswered: $answer\n\n$report\n\n"
         return match try append(file, entry) {
             .Ok(_) => "Your complaint is in $file.",
-            .Err(std.sys.IoError { kind, .. }) => "Your complaint could not be written to $file: $kind.",
+            .Err(Problem { message, .. }) => "Your complaint could not be written to $file: $message.",
         }
     }
-    "Nothing has been sent. Give the person you work for this link, and tell them what it does. It opens a new issue for reframe360 on GitHub, with what you wrote and technical facts about the call and the recording filled in. They can change or delete any of it, and nothing is sent until they press the button there. It holds no picture, sound, place, date, file name or serial number. If they can say more, such as what they were trying to make, that helps. ${complaint.issue_link(answer, report)}"
+    let failure: Option<str> = if has_failed { .Some(answer.clone()) } else { .None }
+    "Nothing has been sent. Give the person you work for this link, and tell them what it does. It opens a new issue for reframe360 on GitHub, with what you wrote and technical facts about the call and the recording filled in. The facts hold no picture, sound, place, date, file name or serial number. They can change or delete anything there, and nothing is sent until they press the button. If they can say more, such as what they were trying to make, that helps. ${complaint.issue_link(failure, report)}"
 }
 
 /// A new issue with everything filled in, for GitHub to open.
-pub fn Complaint.issue_link(complaint: Complaint, answer: str, report: str) -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn Complaint.issue_link(complaint: Complaint, failure: Option<str>, report: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let link = "$NEW_ISSUE?title="
     push_fitting(mut link, complaint.without_paths(complaint.said.trim().lines()[0]), 200)
     link.push("&body=")
     push_fitting(mut link, complaint.without_paths(complaint.said), 2000)
     push_fitting(mut link, FACTS_FOLLOW, 300)
-    push_fitting(mut link, "Called: ${complaint.tool} ${complaint.without_paths(complaint.arguments)}", 1200)
-    push_fitting(mut link, "\n\nAnswered: ${complaint.without_paths(answer)}", 400)
+    push_fitting(mut link, "Called: ${complaint.tool} ${complaint.arguments_in_public}", 1200)
+    push_fitting(mut link, "\n\n${if failure is .Some(reason) { "It failed: ${complaint.without_paths(reason)}" } else { "It worked." }}", 600)
     link.push(in_link("\n\n```\n"))
     let ending = in_link("\n```\n</details>")
     push_fitting(mut link, report, LONGEST_LINK - link.len() - ending.len())
@@ -83,30 +113,43 @@ pub fn Complaint.issue_link(complaint: Complaint, answer: str, report: str) -> s
     link
 }
 
-/// Takes out what the paths in the call give away: names, dates and folders.
+/// Takes out what a text gives away about files: their names and folders.
 priv fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let told = text.clone()
     let folders = [std.sys.Env.var(own) ?? "" for own in ["PWD", "HOME"]]
     for path in complaint.paths {
+        // A folder like `.` or `clips` stands for nobody, and is part of other words.
+        if !path.contains("/") && !names_a_file(path) { continue }
         for found in [path.clone(), proxy_beside(path), original_beside(path)] {
-            told = told.replace(found, "[path]").replace(std.path.file_name(found) ?? found.clone(), "[name]")
+            told = told.replace(found, "[path]")
+            if names_a_file(found) { told = told.replace(std.path.file_name(found) ?? found.clone(), "[file]") }
         }
         let folder = std.path.parent(path) ?? ""
-        while folder.len() > 1 {
+        while folder.len() > 3 {
             folders.push(folder.clone())
             folder = std.path.parent(folder) ?? ""
         }
     }
     folders.sort_by { a, b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal } }
-    for folder in folders { if folder.len() > 1 { told = told.replace(folder, "[folder]") } }
-    told
+    for folder in folders { if folder.len() > 3 { told = told.replace(folder, "[path]") } }
+    let pieces = told.split("[path]/")
+    let shown = "${pieces[0]}"
+    for piece in pieces[1..] { shown.push("[path]${piece[end_of_path(piece)..]}") }
+    std.text.join([if names_a_file(word) { "[file]" } else { word.clone() } for word in shown.split(" ")], " ")
+}
+
+/// How far a path runs on in a text that starts in the middle of one.
+priv fn end_of_path(text: str) -> u64 {
+    let end = text.len()
+    for stop in [": ", ". ", ", ", "\"", "\n"] { end = std.num.min(end, std.text.find(text, stop) ?? end) }
+    end
 }
 
 /// Adds text as a link holds it, cut short where it would take more than `room` characters.
 priv fn push_fitting(mut link: str, text: str, room: u64) {
     let end = text.len()
     let written = in_link(text)
-    while written.len() > room {
+    while written.len() > room && end > 0 {
         end = std.text.floor_char_boundary(text, end * 9 / 10)
         written = in_link("${text[..end]} [cut]")
     }
@@ -120,9 +163,14 @@ priv fn in_link(text: str) -> str {
 }
 
 /// Writes in one go, so that agents complaining at the same time do not mix.
-priv fn append(file: str, entry: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let opened = std.sys.Fs.open(file, .Append)?
-    let written = try std.sys.Fs.write_all(opened, entry)
-    std.sys.Fs.close(move opened)?
-    written?
+priv fn append(file: str, entry: str) needs { std.sys.Fs } fails { Problem } {
+    make_folder_for(file)?
+    try {
+        let opened = std.sys.Fs.open(file, .Append)?
+        let written = try std.sys.Fs.write_all(opened, entry)
+        std.sys.Fs.close(move opened)?
+        written?
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("$kind"),
+    }
 }
