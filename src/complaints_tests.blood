@@ -2,7 +2,7 @@ namespace reframe360
 
 test "a refused call still complains, in a link GitHub accepts, without the names of folders and files" {
     provide { std.sys.Host } {
-        let long_winded = "The horizon tilts in /Users/ann/trip/VID_20261106_140205_00_103.insv & I tried 'follow'. "
+        let long_winded = "The horizon tilts in /Users/ann/trip/VID_20261106_140205_00_103.insv, not in /Users/ann/b.insv & I tried 'follow'. "
         for _ in 0..7 { long_winded = "$long_winded$long_winded" }
         let call = "{\"input_path\":\"/Users/ann/trip/VID_20261106_140205_00_103.insv\",\"no_such_argument\":1,\"complaints\":${std.json.encode(long_winded)}}"
         let complaint = Complaint.in_call("preview_reframe", call).get()?

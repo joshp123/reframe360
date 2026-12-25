@@ -86,14 +86,19 @@ pub fn Complaint.issue_link(complaint: Complaint, answer: str, report: str) -> s
 /// Takes out what the paths in the call give away: names, dates and folders.
 priv fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let told = text.clone()
+    let folders = [std.sys.Env.var(own) ?? "" for own in ["PWD", "HOME"]]
     for path in complaint.paths {
         for found in [path.clone(), proxy_beside(path), original_beside(path)] {
             told = told.replace(found, "[path]").replace(std.path.file_name(found) ?? found.clone(), "[name]")
-            let folder = std.path.parent(found) ?? ""
-            if folder.len() > 1 { told = told.replace(folder, "[folder]") }
+        }
+        let folder = std.path.parent(path) ?? ""
+        while folder.len() > 1 {
+            folders.push(folder.clone())
+            folder = std.path.parent(folder) ?? ""
         }
     }
-    for own in ["PWD", "HOME"] { if std.sys.Env.var(own) is .Some(folder) && folder.len() > 1 { told = told.replace(folder, "[folder]") } }
+    folders.sort_by { a, b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal } }
+    for folder in folders { if folder.len() > 1 { told = told.replace(folder, "[folder]") } }
     told
 }
 

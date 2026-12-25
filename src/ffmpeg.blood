@@ -71,7 +71,8 @@ priv fn raw_command(args: [str]) -> std.sys.RawCommand { std.sys.RawCommand.new(
 /// Decodes single frames, a few at a time. An 8K original takes ffmpeg gigabytes, a proxy very little.
 pub fn read_single_frames(clip: Clip, frames: [u64], lens_px: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let commands = [decode_command(clip, frame, 1, lens_px) for frame in frames]
-    read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, lens_pictures_bytes(lens_px), clip.path)?
+    let times = [clip.time_of(frame) for frame in frames]
+    read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, lens_pictures_bytes(lens_px), clip.path, times)?
 }
 
 /// Stills of any video at some moments, as 16-bit red, green, blue.
@@ -83,17 +84,17 @@ pub fn read_stills(path: str, times: [f64], width: u64, height: u64) -> Vec<Vec<
         ])
         for time in times
     ]
-    read_pictures(commands, 4, width * height * 6, path)?
+    read_pictures(commands, 4, width * height * 6, path, times)?
 }
 
-priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_bytes: u64, path: str) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_bytes: u64, path: str, times: [f64]) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let done = std.sys.run_bytes_batch(commands, at_once) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
     }
     let pictures: Vec<Vec<u8>> = []
     for output in move done {
         if output.stdout.len() != picture_bytes {
-            fail problem("a frame of $path could not be decoded: ${last_line(std.text.from_utf8_lossy(output.stderr))}")
+            fail problem("the frame at ${hundredths(times[pictures.len()])} s of $path could not be read: ${last_line(std.text.from_utf8_lossy(output.stderr))}")
         }
         pictures.push(output.stdout)
     }
@@ -101,14 +102,14 @@ priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_b
 }
 
 /// Decodes a stretch of a clip, each frame as the bytes of a `LensPictures`.
-pub linear struct FrameReader { priv ffmpeg: std.sys.ReadPipeChild, priv frame_bytes: u64, priv read_ahead: std.bytes.Bytes, priv upcoming: u64 }
+pub linear struct FrameReader { priv ffmpeg: std.sys.ReadPipeChild, priv frame_bytes: u64, priv read_ahead: std.bytes.Bytes, priv upcoming: u64, priv frame_seconds: f64 }
 
 pub fn FrameReader.open(clip: Clip, first: u64, last: u64, lens_px: u64) -> FrameReader needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
     let ffmpeg = std.sys.spawn_stdout_raw(decode_command(clip, first, last - first + 1, lens_px), options) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
     }
-    FrameReader { ffmpeg, frame_bytes: lens_pictures_bytes(lens_px), read_ahead: std.bytes.Bytes.new(), upcoming: first }
+    FrameReader { ffmpeg, frame_bytes: lens_pictures_bytes(lens_px), read_ahead: std.bytes.Bytes.new(), upcoming: first, frame_seconds: clip.time_of(1) }
 }
 
 /// Fills `frame` with the frame of that number. Frames can only be read in order; those in between are passed over.
@@ -126,7 +127,7 @@ priv fn FrameReader.next(mut reader: FrameReader, mut frame: std.bytes.Bytes) ne
         let got = std.sys.ReadPipeChild.read_some(mut reader.ffmpeg, mut frame) catch {
             std.sys.IoError { kind, .. } => fail problem("reading frames from ffmpeg failed: $kind"),
         }
-        if got == 0 { fail problem("the clip breaks off: its frame ${reader.upcoming} could not be read") }
+        if got == 0 { fail problem("the clip breaks off: nothing could be read at ${hundredths(reader.upcoming.to_f64() * reader.frame_seconds)} s") }
     }
     reader.read_ahead.clear()
     reader.read_ahead.push_bytes(frame.view_range(reader.frame_bytes, frame.len()))
@@ -134,7 +135,7 @@ priv fn FrameReader.next(mut reader: FrameReader, mut frame: std.bytes.Bytes) ne
 }
 
 pub fn FrameReader.close(move reader: FrameReader) needs { std.sys.Process } {
-    let FrameReader { ffmpeg, frame_bytes: _, read_ahead: _, upcoming: _ } = move reader
+    let FrameReader { ffmpeg, frame_bytes: _, read_ahead: _, upcoming: _, frame_seconds: _ } = move reader
     std.sys.ReadPipeChild.abort(move ffmpeg)
 }
 
