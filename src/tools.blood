@@ -104,7 +104,7 @@ pub struct ReframeClip {
     /// The clip to write. `.mov` is 10-bit ProRes 422 HQ, for editing. `.mp4` is H.264, for sharing.
     @cli.Command(short: "o")
     pub output_path: str
-    /// The colour of the clip. Ask the person you work for, unless they have said. `none` keeps what the camera recorded, for somebody who will grade it: a clip from an I-Log recording then looks grey. `rec709` is normal colour, ready to watch. Or the path of a .cube file, for a look of their own.
+    /// The colour of the clip. Ask the person you work for, unless they have said. `none` keeps what the camera recorded, for somebody who will grade it: a clip from an I-Log recording then looks grey. `rec709` is normal colour, ready to watch. Or the path of a .cube file, for a look of their own. A draft is easiest to judge in `rec709`, whatever the clip will have.
     pub grade: str
     /// Where the virtual camera looks at each moment. It moves smoothly from one to the next. The clip runs from the first to the last.
     pub keyframes: Keyframes
