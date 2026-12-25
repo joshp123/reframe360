@@ -33,6 +33,9 @@ priv const DISTANCE_COST: f32 = 0.004
 /// Below about this much variation, in recorded levels, there is nothing to match.
 priv const FAINT_TEXTURE: f32 = 250.0
 
+/// Strips that differ by less than this show the same thing.
+priv const SAME_THING: f32 = 0.2
+
 pub struct Seam {
     /// Where the front lens (u, v) and the back lens (u, v) see each spot of the strip.
     priv spots: Vec<[f32; 4]>
@@ -88,6 +91,40 @@ pub fn Seam.compare(mut seam: Seam, pictures: LensPictures, settle_frames: f64) 
             }
         }
     }
+}
+
+/// Out of 100 directions around the seam with something to compare, in how many both lenses show the same thing in the
+/// same place, over several frames.
+pub fn agreement(lenses: [FisheyeLens; 2], pictures: [Vec<u8>], lens_px: u64) -> f64 {
+    let seam = Seam.between(lenses)
+    let compared: f64 = 0.0
+    let agreed: f64 = 0.0
+    for bytes in pictures {
+        let picture = LensPictures { bytes: bytes.view_of(), lens_px }
+        let front = [picture.nearest(0, spot[0], spot[1]) for spot in seam.spots]
+        let back = [picture.nearest(1, spot[2], spot[3]) for spot in seam.spots]
+        for step in 0..STEPS {
+            if is_faint(front, step) || is_faint(back, step) { continue }
+            compared += 1.0
+            let least: f32 = 1.0
+            for choice in 0..=2 * (-FEWEST).to_u64() { least = least.min(mismatch(front, back, step, choice)) }
+            if least < SAME_THING { agreed += 1.0 }
+        }
+    }
+    100.0 * agreed / compared.max(1.0)
+}
+
+priv fn is_faint(strip: [simd<f32, 4>], step: u64) -> bool {
+    let least: f32 = 65535.0
+    let most: f32 = 0.0
+    for column in step * COLUMNS..(step + 1) * COLUMNS {
+        for row in ROWS / 2 - REACH..=ROWS / 2 + REACH {
+            let level = strip[column * ROWS + row].lane(0)
+            least = least.min(level)
+            most = most.max(level)
+        }
+    }
+    most - least < 8.0 * FAINT_TEXTURE
 }
 
 /// The disagreement at an angle around the seam, in radians from -PI to PI.

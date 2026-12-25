@@ -15,9 +15,9 @@ pub fn lens_pictures_bytes(lens_px: u64) -> u64 { lens_px * lens_px * 6 }
 
 /// How the camera was turned while each lens read this frame, at evenly spaced rows from the top to the bottom.
 @derive(Copy)
-pub struct FramePose { pub camera_from_world: [[Mat3; 9]; 2] }
+pub struct FramePose { pub camera_from_world: [[Mat3; 17]; 2] }
 
-pub const POSE_ROWS: u64 = 9
+pub const POSE_ROWS: u64 = 17
 priv const CELL: u64 = 8
 /// Half the width of the band around the camera, 90° from both lenses, where one lens fades into the other.
 priv const BLEND_HALF_WIDTH: f64 = 0.0349
@@ -35,21 +35,43 @@ pub fn Stitcher.new(lenses: [FisheyeLens; 2]) -> Stitcher { Stitcher { seam: Sea
 /// Brings the lenses into agreement for the next frame to be drawn. See `Seam.compare`.
 pub fn Stitcher.match_lenses(mut stitcher: Stitcher, pictures: LensPictures, settle_frames: f64) { stitcher.seam.compare(pictures, settle_frames) }
 
-/// Draws what the views show, averaged, as 16-bit red, green, blue, `width` across, into `out`. More than one view is
-/// what a moving camera sees while its shutter is open. `fineness` pixels are drawn for each pixel of the view in both
+/// Adds what one recorded frame shows through each view to the light on a picture. More than one view, or more than one
+/// frame, is what a camera sees while its shutter is open. `fineness` pixels are drawn for each pixel of the view in both
 /// directions.
-pub fn Stitcher.draw(stitcher: Stitcher, pictures: LensPictures, views: [View], pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, mut out: [u8]) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut out, width * CELL * 6) { strip, mut rows =>
-        let light: Vec<simd<f32, 4>> = [std.simd.f32x4.splat(0.0) for _ in 0..rows.len() / 6]
-        for view in views { stitcher.add_strip(pictures, view, pose, grade, width, fineness, strip * CELL, mut light) }
-        let share = std.simd.f32x4.splat(1.0 / views.len().to_f32())
-        for i in 0..light.len() { store_rgb48((light[i] * share).sqrt(), mut rows, i * 6) }
+pub fn Stitcher.expose(stitcher: Stitcher, pictures: LensPictures, views: [View], pose: FramePose, grade: view Option<Grade>, fineness: u64, mut light: Light) needs { std.tasks.Tasks } {
+    let width = light.width
+    std.tasks.par_for_chunks_mut(mut light.levels, width * CELL) { strip, mut rows =>
+        for view in views { stitcher.add_strip(pictures, view, pose, grade, width, fineness, strip * CELL, mut rows) }
     }
+    light.views += views.len()
 }
 
-/// Adds one view's light to a strip of the picture, a cell high. Squared levels stand for light: near enough to what a
-/// screen gives off for highlights to streak as they do in a real camera.
-priv fn Stitcher.add_strip(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, top: u64, mut light: Vec<simd<f32, 4>>) {
+/// The light that has fallen on a picture so far. Squared levels stand for light: near enough to what a screen gives off
+/// for highlights to streak as they do in a real camera.
+pub struct Light { priv width: u64, priv levels: Vec<simd<f32, 4>>, priv views: u64 }
+
+/// The bytes of a picture of 16-bit red, green, blue.
+pub fn blank_picture(width: u64, height: u64) -> std.bytes.Bytes { std.bytes.Bytes.zeroed(width * height * 6) }
+
+pub fn Light.dark(width: u64, height: u64) -> Light { Light { width, levels: [std.simd.f32x4.splat(0.0) for _ in 0..width * height], views: 0 } }
+
+/// Writes the picture as 16-bit red, green, blue over `picture`, and starts the next one dark.
+pub fn Light.develop(mut light: Light, mut picture: [u8]) needs { std.tasks.Tasks } {
+    let share = std.simd.f32x4.splat(1.0 / light.views.to_f32())
+    let levels = light.levels.view_of()
+    let line = light.width
+    std.tasks.par_for_chunks_mut(mut picture, line * CELL * 6) { strip, mut rows =>
+        let first = strip * line * CELL
+        for i in 0..rows.len() / 6 { store_rgb48((levels[first + i] * share).sqrt(), mut rows, i * 6) }
+    }
+    std.tasks.par_for_chunks_mut(mut light.levels, line * CELL) { _, mut rows =>
+        for i in 0..rows.len() { rows[i] = std.simd.f32x4.splat(0.0) }
+    }
+    light.views = 0
+}
+
+/// Adds one view's light to a strip of the picture, a cell high.
+priv fn Stitcher.add_strip(stitcher: Stitcher, pictures: LensPictures, view: View, pose: FramePose, grade: view Option<Grade>, width: u64, fineness: u64, top: u64, mut light: [simd<f32, 4>]) {
     let height = light.len() / width
     let cells = (width + CELL - 1) / CELL
     let upper: Vec<Corner> = Vec.with_capacity(cells + 1)
@@ -110,14 +132,13 @@ priv fn Stitcher.corner(stitcher: Stitcher, direction: Vec3, pose: FramePose, le
 /// readout and correct twice. `forwards` moves the direction towards the front of the camera, to where this lens saw it.
 priv fn Stitcher.lens_corner(stitcher: Stitcher, side: u64, direction: Vec3, forwards: f64, pose: FramePose, lens_px: u64, weight: f64, beside_band: bool, shift: simd<f32, 4>) -> simd<f32, 8> {
     let lens = stitcher.lenses[side]
-    let turns = pose.camera_from_world[side]
     let moved = Vec3 { x: 0.0, y: 0.0, z: forwards }
-    let (u, v) = lens.project(turns[POSE_ROWS / 2].apply(direction).plus(moved))
+    let (u, v) = lens.project(pose.camera_from_world[side][POSE_ROWS / 2].apply(direction).plus(moved))
     if weight > 0.0 || beside_band {
         for _ in 0..2 {
             let row = (v / lens_px.to_f64()).clamp(0.0, 1.0) * (POSE_ROWS - 1).to_f64()
             let above = std.num.min(row.to_u64(), POSE_ROWS - 2)
-            let turn = turns[above].mix(turns[above + 1], row - above.to_f64())
+            let turn = pose.camera_from_world[side][above].mix(pose.camera_from_world[side][above + 1], row - above.to_f64())
             let found = lens.project(turn.apply(direction).plus(moved))
             u = found.0
             v = found.1

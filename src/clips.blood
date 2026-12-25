@@ -16,7 +16,14 @@ priv struct ClipList {
 }
 
 @derive(std.Json)
-priv struct ListedClip { path: str, camera: str, recorded_at: str, seconds: u64 }
+priv struct ListedClip {
+    path: str
+    camera: str
+    recorded_at: str
+    seconds: u64
+    /// The full-quality original is not here, so that a render would be soft.
+    only_proxy: bool
+}
 
 pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs } fails { Problem } {
     let paths = clips_in(asked.folder)?
@@ -40,7 +47,7 @@ pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs } fails { Proble
         let name = std.path.file_name(path) ?? path.clone()
         let ending = if name.ends_with(".insv") { 5u64 } else { 4 }
         sheet.put(clips.len(), still, "${name[..name.len() - ending]} ${overview.seconds}s")
-        clips.push(ListedClip { path: path.clone(), camera: overview.camera, recorded_at: overview.recorded_at, seconds: overview.seconds })
+        clips.push(ListedClip { path: path.clone(), camera: overview.camera, recorded_at: overview.recorded_at, seconds: overview.seconds, only_proxy: path.ends_with(".lrv") })
     }
     let note: Option<str> = if after < paths.len() { .Some("There are more. Call again with `skip` $after.") } else { .None }
     Reply {

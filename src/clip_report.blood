@@ -1,0 +1,178 @@
+/// What someone can send when a clip goes wrong, instead of the clip: enough to find the cause, nothing about them.
+///
+/// Values are copied only from the fields named here, which describe the camera, its lenses, its clock and its settings.
+/// Every other field, known or new, is only listed with its size. So the serial number, position, dates and file names
+/// stay behind, and so does whatever a later camera adds.
+namespace reframe360
+
+priv enum FieldKind { Text, Number, Decimal, Numbers }
+
+/// The fields that may be copied.
+priv fn copied_field(number: u32) -> Option<(str, FieldKind)> {
+    match number {
+        2 => .Some(("camera", .Text)),
+        3 => .Some(("firmware", .Text)),
+        19 => .Some(("lens picture size", .Numbers)),
+        20 => .Some(("frame rate", .Number)),
+        22 => .Some(("colour mode", .Text)),
+        25 => .Some(("readout ms", .Decimal)),
+        27 => .Some(("sensor window", .Numbers)),
+        28 => .Some(("motion delay ms", .Decimal)),
+        51 => .Some(("motion chip", .Number)),
+        54 => .Some(("short calibration", .Text)),
+        62 => .Some(("motion is raw", .Number)),
+        65 => .Some(("motion ranges", .Numbers)),
+        68 => .Some(("cover setting", .Number)),
+        79 => .Some(("lens recording type", .Number)),
+        80 => .Some(("track order", .Number)),
+        104 => .Some(("cover detected", .Number)),
+        111 => .Some(("calibration", .Text)),
+        131 => .Some(("stream type", .Number)),
+        _ => .None,
+    }
+}
+
+/// Facts about a clip, a line for each kind, and about what is reading it.
+pub fn clip_report(path: Option<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let system = match std.os.target() { .MacOs => "macOS", .Linux => "Linux", _ => "another system" }
+    let report = "reframe360 $VERSION on $system with ffmpeg ${ffmpeg_version()}"
+    let clip = path ?? return report
+    let described = try {
+        let map = open_map(clip)?
+        let lines = describe(map.view_of(), clip)
+        let _ = try std.ReadMap.close(move map)
+        lines
+    } catch {
+        Problem { message } => message.replace(clip, "the clip"),
+    }
+    "$report\n$described"
+}
+
+priv fn ffmpeg_version() -> str needs { std.sys.Process, std.sys.Env } {
+    let printed = try run_tool(ffmpeg_path(), ["-version"])
+    match printed {
+        .Ok(Printed { results, .. }) => {
+            let words = results.split(" ")
+            if words.len() > 2 { words[2].clone() } else { "unknown" }
+        },
+        .Err(_) => "missing",
+    }
+}
+
+priv fn describe(file: [u8], path: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let opened = try Clip.open(path)
+    let lines: Vec<str> = [match opened { .Ok(_) => "The clip opens", .Err(Problem { message }) => message.replace(path, "the clip") }]
+    lines.push("${file.len()} bytes, ${if has_trailer(file) { "ending as the camera ends it" } else { "without the ending a camera writes" }}")
+    for stream in video_streams(path) ?? [] {
+        lines.push("video ${stream.width}x${stream.height} ${stream.r_frame_rate} ${stream.nb_frames} frames ${stream.pix_fmt} ${stream.color_range} ${stream.color_space}")
+    }
+    if record(file, RECORD_METADATA) is .Some(span) {
+        let left_out = "other fields and their bytes"
+        let _ = try read_fields(file[span.from_byte..span.to_byte], mut lines, mut left_out)
+        lines.push(left_out)
+    }
+    let sizes = "records and their bytes"
+    for (kind, span) in records(file) { sizes.push(" $kind-${span.to_byte - span.from_byte}") }
+    lines.push(sizes)
+    let first_frame_us = first_frame_stamp(file)
+    if motion_facts(file, first_frame_us) is .Some(facts) { lines.push(facts) }
+    for kind in [RECORD_EXPOSURE_FRONT, RECORD_EXPOSURE_BACK] {
+        if record(file, kind) is .Some(span) { lines.push(exposure_facts(kind, file[span.from_byte..span.to_byte], first_frame_us)) }
+    }
+    if opened is .Ok(clip) { lines.push(join_facts(clip) ?? "the lenses could not be compared") }
+    std.text.join(lines, "\n")
+}
+
+priv fn read_fields(message: [u8], mut copied: Vec<str>, mut left_out: str) fails { proto.Error } {
+    let reader = proto.Reader.new(message, proto.Options {})?
+    while reader.next(message)? is .Some(field) {
+        let number = field.number()
+        if copied_field(number) is .Some((name, kind)) {
+            let value = match kind {
+                .Text => reader.string(message, field)?,
+                .Number => "${reader.uint64(message, field)?}",
+                .Decimal => "${reader.double(message, field)?}",
+                .Numbers => child_numbers(message, reader, field)?,
+            }
+            copied.push("$name $value")
+        } else {
+            left_out.push(" $number-${field.payload(message).len()}")
+        }
+    }
+}
+
+priv fn child_numbers(message: [u8], parent: proto.Reader, field: proto.Field) -> str fails { proto.Error } {
+    let reader = parent.child(message, field)?
+    let numbers: Vec<str> = []
+    while reader.next(message)? is .Some(inner) {
+        if inner.wire() is .Varint { numbers.push("${reader.uint64(message, inner)?}") }
+    }
+    std.text.join(numbers, " ")
+}
+
+/// How much the camera felt and turned: the usual value, and the one 95% of the samples stay under. The
+/// force averaged over tenths of a second leaves out vibration.
+priv fn motion_facts(file: [u8], first_frame_us: u64) -> Option<str> {
+    let span = record(file, RECORD_MOTION) ?? return .None
+    let metadata = read_metadata(file, "") ?? return .None
+    let bytes = file[span.from_byte..span.to_byte]
+    if !metadata.motion_is_raw || bytes.len() < 2 * MOTION_SAMPLE_BYTES { return .None }
+    let clock_start = bytes.load_u64_le(0)
+    let motion = motion_samples(bytes, clock_start, metadata)
+    let longest_gap: f64 = 0.0
+    for i in 1..motion.len() { longest_gap = longest_gap.max(motion[i].time - motion[i - 1].time) }
+    let steady: Vec<f64> = []
+    for tenth in 0..motion.len() / 100 {
+        let total = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        for sample in motion[tenth * 100..tenth * 100 + 100] { total = total.plus(sample.force) }
+        steady.push(total.length() / 100.0)
+    }
+    let per_second = (motion.len() - 1).to_f64() / motion[motion.len() - 1].time.max(1.0e-6)
+    let starts_ms = (clock_start.to_i64() - first_frame_us.to_i64()).to_f64() / 1000.0
+    let force = usual_and_high([sample.force.length() for sample in motion])
+    let turning = usual_and_high([degrees(sample.turn_rate.length()) for sample in motion])
+    .Some("motion ${motion.len()} samples, ${hundredths(per_second)} a second, longest gap ${hundredths(longest_gap * 1000.0)} ms, from ${hundredths(starts_ms)} ms after the first frame
+force $force g, averaged over 0.1 s ${usual_and_high(steady)} g, turning $turning degrees a second")
+}
+
+priv fn usual_and_high(move values: Vec<f64>) -> str {
+    if values.is_empty() { return "unknown" }
+    values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    "${hundredths(values[values.len() / 2])} (95% under ${hundredths(values[values.len() * 19 / 20])})"
+}
+
+priv fn exposure_facts(kind: u8, bytes: [u8], first_frame_us: u64) -> str {
+    let count = bytes.len() / EXPOSURE_SAMPLE_BYTES
+    let before = [i for i in 0..count if bytes.load_u64_le(i * EXPOSURE_SAMPLE_BYTES) + 1000 < first_frame_us].len()
+    let shutters = [std.f64.from_bits(bytes.load_u64_le(i * EXPOSURE_SAMPLE_BYTES + 8)) * 1000.0 for i in 0..count]
+    "exposures in record $kind $count, $before before the first frame, shutter ${usual_and_high(shutters)} ms"
+}
+
+/// How well the lenses agree where they meet: out of 100 directions with something to compare, in how many both show the
+/// same thing in the same place. Near things never are, so 30 is good. The calibration was misread, or a guard or filter
+/// not noticed, when both agree far better with their pictures made larger or smaller.
+priv fn join_facts(clip: Clip) -> str needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let lens_px = clip.lens_px
+    while lens_px > 1000 { lens_px /= 2 }
+    let moments: u64 = 6
+    let frames = [clip.frame_count * (2 * i + 1) / (2 * moments) for i in 0..moments]
+    let pictures = read_single_frames(clip, frames, lens_px)?
+    let lenses = clip.lenses(lens_px)
+    let as_read = agreement(lenses, pictures, lens_px)
+    let best = as_read
+    let best_when_enlarged_by = 1.0
+    for step in 0..61 {
+        let enlargement = (9500 + 25 * step).to_f64() / 10000.0
+        let enlarged = lenses
+        for i in 0..2 {
+            enlarged[i].focal_x *= enlargement
+            enlarged[i].focal_y *= enlargement
+        }
+        let agreed = agreement(enlarged, pictures, lens_px)
+        if agreed > best {
+            best = agreed
+            best_when_enlarged_by = enlargement
+        }
+    }
+    "lenses agree in ${as_read.round()} of 100 places as read, in ${best.round()} when enlarged $best_when_enlarged_by times"
+}

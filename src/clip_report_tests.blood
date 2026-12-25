@@ -1,0 +1,22 @@
+namespace reframe360
+
+/// One field of text, as the camera's metadata holds it.
+priv fn text_field(mut message: Vec<u8>, number: u64, text: str) {
+    let key = number * 8 + 2
+    message.push((key % 128 + 128).to_u8())
+    message.push((key / 128).to_u8())
+    message.push(text.len().to_u8())
+    for byte in std.bytes.of_str(text) { message.push(byte) }
+}
+
+test "a report copies the lens calibration and leaves out what it does not know" {
+    let message: Vec<u8> = []
+    text_field(mut message, 54, "2_1.948170")
+    text_field(mut message, 26, "/DCIM/Camera01/VID_20261224_180000_00_001.insv")
+    text_field(mut message, 1000, "something a later camera writes")
+    let copied: Vec<str> = []
+    let left_out = ""
+    read_fields(message, mut copied, mut left_out)?
+    assert(copied.len() == 1 && copied[0] == "short calibration 2_1.948170")
+    assert(left_out == " 26-46 1000-31")
+}

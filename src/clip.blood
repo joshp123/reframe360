@@ -70,6 +70,11 @@ pub fn Clip.frame_at(clip: Clip, seconds: f64) -> u64 fails { Problem } {
     if !(seconds >= -slack && seconds <= clip.duration() + slack) {
         fail problem("the clip runs from 0 to ${hundredths(clip.duration())} s, so it shows nothing at ${hundredths(seconds)} s")
     }
+    clip.nearest_frame(seconds)
+}
+
+/// The same, holding the first and last frames outside the clip.
+pub fn Clip.nearest_frame(clip: Clip, seconds: f64) -> u64 {
     std.num.min((seconds.max(0.0) * clip.frame_rate.per_second()).round().to_u64(), clip.frame_count - 1)
 }
 
@@ -111,7 +116,7 @@ pub fn Clip.lenses(clip: Clip, lens_px: u64) -> [FisheyeLens; 2] {
 /// How the camera was turned while each lens read a frame.
 pub fn Clip.pose(clip: Clip, track: OrientationTrack, frame: u64) -> FramePose {
     let still = NO_ROTATION.matrix()
-    let camera_from_world: [[Mat3; 9]; 2] = [[still; 9]; 2]
+    let camera_from_world: [[Mat3; 17]; 2] = [[still; 17]; 2]
     for side in 0..2 {
         let middle = clip.exposed_at(side, frame)
         for row in 0..POSE_ROWS {

@@ -4,20 +4,21 @@ namespace reframe360
 
 /// Turns 360 footage from Insta360 cameras into normal video: look around the whole sphere, aim a virtual camera, render.
 @derive(cli.Command, ToolList)
-@cli.Command(after_help: "To offer the same tools to an AI agent over MCP, run `reframe360 mcp`.")
 pub enum Tool {
     /// Finds the 360 clips in a folder and shows the first moment of each, with its length. Use it to choose a clip.
     ListClips(ListClips)
-    /// Shows everything around the camera at several moments of a clip: the whole sphere laid flat, horizon level, with a yaw and pitch grid. Use it to find out what happens in a clip, and to read the yaw and pitch of a subject off the grid.
+    /// Shows everything around the camera at several moments of a clip: the whole sphere laid flat, horizon level, with a yaw and pitch grid. Use it to find out what happens in a clip, and to read the yaw and pitch of a subject off the grid. Red dots mark where the pictures of the two lenses meet: things near the camera can look broken there. `swings` in the answer says when the camera itself was swung round, from and to which second.
     InspectSphere(InspectSphere)
-    /// Shows frames of a planned camera move just as reframe_clip would render them, within seconds. Use it to check that the subject stays in frame, and adjust the keyframes, before you render.
+    /// Shows frames of a planned camera move just as reframe_clip would render them, within seconds. Use it to check that the subject stays in frame, and adjust the keyframes, before you render. To watch and hear the move, use reframe_clip with `draft`. `swings` in the answer says between which `t` the camera itself was swung round: the recording is blurred there, more than these small frames show.
     PreviewReframe(PreviewReframe)
-    /// Renders a camera move through a 360 clip as a normal video, stabilised and with the clip's sound.
+    /// Renders a camera move through a 360 clip as a normal video, stabilised and with the clip's sound. With `draft` it takes seconds: watch and listen to that first.
     ReframeClip(ReframeClip)
-    /// Joins rendered shots into one video, in the order given, with nothing encoded again.
+    /// Joins rendered shots into one video, in the order given: the picture as it is, the sound of every shot brought to the same loudness, and music under it if you give some.
     JoinShots(JoinShots)
     /// Checks a finished edit: shows the frames just before and after each cut, a tenth of a second apart, and measures the loudness.
     InspectCuts(InspectCuts)
+    /// Serves these tools to an AI agent: a Model Context Protocol server on standard input and output.
+    Mcp
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
@@ -31,6 +32,8 @@ pub struct ListClips {
     /// Also save the sheet here, as a JPEG.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
+    /// What got in your way since your last call, if anything: what you tried, expected and got instead, or what you missed. It helps the makers of these tools, even if you found a way round.
+    pub complaints: Option<str> = .None
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
@@ -48,7 +51,7 @@ pub struct InspectSphere {
     pub start: Option<f64> = .None
     /// Look up to this second of the clip. Defaults to its end, or to the last keyframe.
     pub end: Option<f64> = .None
-    /// A planned camera move. Its framing is drawn on the sphere as a yellow outline.
+    /// A planned camera move. Its framing is drawn on the sphere as a yellow outline, which shows whether heads and tall things fit.
     pub keyframes: Keyframes = Keyframes { list: [] }
     /// Width of the planned video, for the shape of the outline.
     pub width: u64 = 1920
@@ -61,6 +64,8 @@ pub struct InspectSphere {
     /// Also save the sheet here, as a JPEG.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
+    /// What got in your way since your last call, if anything: what you tried, expected and got instead, or what you missed. It helps the makers of these tools, even if you found a way round.
+    pub complaints: Option<str> = .None
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
@@ -69,14 +74,13 @@ pub struct PreviewReframe {
     /// The 360 clip: an .insv original or its .lrv proxy.
     @cli.Command(positional: true)
     pub input_path: str
-    /// Where the virtual camera looks at each moment. It moves smoothly from one to the next.
+    /// Where the virtual camera looks at each moment. It moves smoothly from one to the next. The shot runs from the first to the last.
     pub keyframes: Keyframes
     /// How many frames of the shot to show, the first and last included. At most 24.
     pub count: u64 = 9
-    /// Start of the shot, in seconds of the clip. Defaults to the first keyframe.
-    pub start: Option<f64> = .None
-    /// End of the shot, in seconds of the clip. Defaults to the last keyframe.
-    pub end: Option<f64> = .None
+    /// Exact moments to show, in seconds from the start of the shot, instead of `count`. One or two show the most detail.
+    @cli.Command(short: "t", delimiter: ",")
+    pub times: Vec<f64> = []
     /// Width of the planned video in pixels.
     pub width: u64 = 1920
     /// Height of the planned video in pixels.
@@ -85,7 +89,7 @@ pub struct PreviewReframe {
     pub mode: Hold = Hold.World
     /// In `follow` mode, over how many seconds the view catches up with the camera.
     pub follow_seconds: f64 = 1.2
-    /// Blur for the virtual camera's own moves, as the shutter angle of a film camera: 180 looks natural, 0 keeps every frame sharp, 360 smears most.
+    /// Blur for the virtual camera's own moves, as the shutter angle of a film camera: 180 looks natural, 0 keeps every frame sharp, 360 smears most. It blurs everything in view, so where the view turns fast to follow someone, use 0 to 45 or they smear too.
     pub shutter_angle: f64 = 180.0
     /// `auto`, the default, turns I-Log recordings into normal Rec.709 colour and leaves others as they are. `none` keeps the recorded colour.
     pub grade: Grading = Grading.Auto
@@ -94,6 +98,8 @@ pub struct PreviewReframe {
     /// Also save the frames here, as a JPEG.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
+    /// What got in your way since your last call, if anything: what you tried, expected and got instead, or what you missed. It helps the makers of these tools, even if you found a way round.
+    pub complaints: Option<str> = .None
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
@@ -105,12 +111,10 @@ pub struct ReframeClip {
     /// The video to write. `.mp4` is H.264, for sharing. `.mov` is 10-bit ProRes 422 HQ, for editing in Resolve and the like.
     @cli.Command(short: "o")
     pub output_path: str
-    /// Where the virtual camera looks at each moment. It moves smoothly from one to the next.
+    /// Where the virtual camera looks at each moment. It moves smoothly from one to the next. The shot runs from the first to the last.
     pub keyframes: Keyframes
-    /// Start of the shot, in seconds of the clip. Defaults to the first keyframe.
-    pub start: Option<f64> = .None
-    /// End of the shot, in seconds of the clip. Defaults to the last keyframe.
-    pub end: Option<f64> = .None
+    /// A quick, small version of the same shot, made from the proxy, to watch and listen to before the full render. `width` and `height` only give its shape.
+    pub draft: bool = false
     /// Width in pixels. 1080 with height 1920 makes a vertical video.
     pub width: u64 = 1920
     /// Height in pixels.
@@ -119,12 +123,16 @@ pub struct ReframeClip {
     pub mode: Hold = Hold.World
     /// In `follow` mode, over how many seconds the view catches up with the camera.
     pub follow_seconds: f64 = 1.2
-    /// Blur for the virtual camera's own moves, as the shutter angle of a film camera: 180 looks natural, 0 keeps every frame sharp, 360 smears most.
+    /// Blur for the virtual camera's own moves, as the shutter angle of a film camera: 180 looks natural, 0 keeps every frame sharp, 360 smears most. It blurs everything in view, so where the view turns fast to follow someone, use 0 to 45 or they smear too.
     pub shutter_angle: f64 = 180.0
     /// `auto`, the default, turns I-Log recordings into normal Rec.709 colour and leaves others as they are. `none` keeps the recorded colour, for grading elsewhere.
     pub grade: Grading = Grading.Auto
     /// A .cube colour table to use instead of the built-in I-Log conversion.
     pub lut_path: Option<str> = .None
+    /// `clip`, the default, keeps the clip's own sound, unless the shot changes the clip's speed. `none` leaves the shot silent.
+    pub sound: Sound = Sound.Clip
+    /// What got in your way since your last call, if anything: what you tried, expected and got instead, or what you missed. It helps the makers of these tools, even if you found a way round.
+    pub complaints: Option<str> = .None
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
@@ -136,6 +144,12 @@ pub struct JoinShots {
     /// The video to write, with the same ending as the shots.
     @cli.Command(short: "o")
     pub output_path: str
+    /// A piece of music, or any other sound, to play under the shots from the start. It fades out over the last 1.5 seconds, and does not repeat if it is shorter.
+    pub music_path: Option<str> = .None
+    /// How much louder the music is than the shots, in decibels. -6 lets both be heard, -15 keeps speech clear, 10 puts the music in front. Under silent shots it changes nothing: the music plays at full loudness.
+    pub music_volume: f64 = -6.0
+    /// What got in your way since your last call, if anything: what you tried, expected and got instead, or what you missed. It helps the makers of these tools, even if you found a way round.
+    pub complaints: Option<str> = .None
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
@@ -150,11 +164,17 @@ pub struct InspectCuts {
     /// Also save the sheet here, as a JPEG.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
+    /// What got in your way since your last call, if anything: what you tried, expected and got instead, or what you missed. It helps the makers of these tools, even if you found a way round.
+    pub complaints: Option<str> = .None
 }
 
 @derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
 @std.Json(rename_all: "lowercase")
 pub enum Grading { Auto, None }
+
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
+@std.Json(rename_all: "lowercase")
+pub enum Sound { Clip, None }
 
 /// A tool's answer: facts as JSON, and what there is to look at as a JPEG.
 pub struct Reply { pub facts: str, pub picture: Option<Vec<u8>> }
@@ -184,10 +204,11 @@ pub fn what_does_not_fit(bad: std.json.Bad) -> str {
     match bad.expected {
         "a known field" => "there is no argument $argument",
         "f64" => "$argument should be a number",
+        "bool" => "$argument should be true or false",
         "u64" => "$argument should be a whole number, 0 or more",
         "str" => "$argument should be text",
         "a list" => "$argument should be a list in square brackets",
-        "Ease" | "Hold" | "Grading" => "$argument is not one of its possible values",
+        "Ease" | "Hold" | "Grading" | "Sound" => "$argument is not one of its possible values",
         _ => "the JSON breaks off at character ${bad.at}: expected ${bad.expected}",
     }
 }
@@ -201,11 +222,13 @@ pub fn Tool.output_path(tool: Tool) -> Option<str> {
         .ReframeClip(asked) => .Some(asked.output_path.clone()),
         .JoinShots(asked) => .Some(asked.output_path.clone()),
         .InspectCuts(asked) => asked.output_path.clone(),
+        .Mcp => .None,
     }
 }
 
-/// Does what was asked. A long render calls `report` with the frames done and the frames there are.
-pub fn Tool.run(tool: Tool, report: (u64, u64) -> ()) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+/// Does what was asked. A long render calls `report` with the frames done and the frames there are, and stops when it
+/// answers that nobody wants the video any more.
+pub fn Tool.run(tool: Tool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let reply = match tool {
         .ListClips(asked) => list_clips(asked)?,
         .InspectSphere(asked) => inspect_sphere(asked)?,
@@ -213,6 +236,7 @@ pub fn Tool.run(tool: Tool, report: (u64, u64) -> ()) -> Reply needs { std.tasks
         .ReframeClip(asked) => return reframe_clip(asked, report)?,
         .JoinShots(asked) => return join_shots(asked)?,
         .InspectCuts(asked) => inspect_cuts(asked)?,
+        .Mcp => fail problem("`mcp` serves the tools and is not one of them"),
     }
     if reply.picture is .Some(picture) && tool.output_path() is .Some(path) {
         make_folder_for(path)?

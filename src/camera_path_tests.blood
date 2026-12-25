@@ -6,13 +6,13 @@ priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-6 }
 
 test "a move passes exactly through every keyframe and holds its ends" {
     let path = CameraPath.through([
-        Keyframe { t: 1.0, yaw: 20.0, pitch: -5.0, fov: 90.0 },
-        Keyframe { t: 3.0, yaw: 80.0, pitch: 10.0, fov: 70.0 },
-        Keyframe { t: 4.0, yaw: 60.0, pitch: 0.0, fov: 60.0 },
+        Keyframe { t: 11.0, yaw: 20.0, pitch: -5.0, fov: 90.0 },
+        Keyframe { t: 13.0, yaw: 80.0, pitch: 10.0, fov: 70.0 },
+        Keyframe { t: 14.0, yaw: 60.0, pitch: 0.0, fov: 60.0 },
     ])?
-    assert near(path.at(1.0).yaw, 20.0) && near(path.at(3.0).yaw, 80.0) && near(path.at(4.0).yaw, 60.0)
-    assert near(path.at(3.0).pitch, 10.0) && near(path.at(3.0).fov, 70.0)
-    assert near(path.at(0.0).yaw, 20.0) && near(path.at(9.0).fov, 60.0)
+    assert near(path.aim(0.0).yaw, 20.0) && near(path.aim(2.0).yaw, 80.0) && near(path.aim(3.0).yaw, 60.0)
+    assert near(path.aim(2.0).pitch, 10.0) && near(path.aim(2.0).fov, 70.0)
+    assert near(path.aim(-1.0).yaw, 20.0) && near(path.aim(9.0).fov, 60.0)
 }
 
 test "a move never swings past the framing the caller asked for" {
@@ -23,7 +23,7 @@ test "a move never swings past the framing the caller asked for" {
         Keyframe { t: 6.0, yaw: 0.0 },
     ])?
     for i in 0..=600 {
-        let yaw = path.at(i.to_f64() / 100.0).yaw
+        let yaw = path.aim(i.to_f64() / 100.0).yaw
         assert at_least(yaw, 0.0) && at_least(91.0, yaw)
     }
 }
@@ -35,7 +35,7 @@ test "a slow stretch between two fast ones never runs backwards" {
         Keyframe { t: 5.0, yaw: 91.0 },
         Keyframe { t: 6.0, yaw: 180.0 },
     ])?
-    for i in 1..=600 { assert at_least(path.at(i.to_f64() / 100.0).yaw, path.at((i - 1).to_f64() / 100.0).yaw) }
+    for i in 1..=600 { assert at_least(path.aim(i.to_f64() / 100.0).yaw, path.aim((i - 1).to_f64() / 100.0).yaw) }
 }
 
 test "easing out of a fast linear move stops short of the next keyframe rather than overshooting it" {
@@ -44,24 +44,59 @@ test "easing out of a fast linear move stops short of the next keyframe rather t
         Keyframe { t: 1.0, yaw: 90.0 },
         Keyframe { t: 2.0, yaw: 92.0 },
     ])?
-    for i in 0..=200 { assert at_least(92.0, path.at(i.to_f64() / 100.0).yaw) }
+    for i in 0..=200 { assert at_least(92.0, path.aim(i.to_f64() / 100.0).yaw) }
 }
 
 test "crossing the back takes the short way, and counting past 180 spins" {
     let across = CameraPath.through([Keyframe { t: 0.0, yaw: 170.0 }, Keyframe { t: 1.0, yaw: -170.0 }])?
-    assert near(across.at(0.5).yaw, 180.0)
+    assert near(across.aim(0.5).yaw, 180.0)
     let spin = CameraPath.through([Keyframe { t: 0.0, yaw: 0.0 }, Keyframe { t: 1.0, yaw: 360.0 }])?
-    assert near(spin.at(0.5).yaw, 180.0) && near(spin.at(1.0).yaw, 360.0)
+    assert near(spin.aim(0.5).yaw, 180.0) && near(spin.aim(1.0).yaw, 360.0)
 }
 
 test "a linear keyframe leaves at full speed" {
     let path = CameraPath.through([Keyframe { t: 0.0, yaw: 0.0, ease: .Linear }, Keyframe { t: 2.0, yaw: 90.0 }])?
-    assert near(path.at(0.5).yaw, 22.5) && near(path.at(1.5).yaw, 67.5)
+    assert near(path.aim(0.5).yaw, 22.5) && near(path.aim(1.5).yaw, 67.5)
 }
 
 test "keyframes out of order are refused with the reason" {
     let refused = try CameraPath.through([Keyframe { t: 2.0, yaw: 0.0 }, Keyframe { t: 1.0, yaw: 0.0 }])
     assert refused is .Err(Problem { message }) && message.contains("time order")
+}
+
+test "a clip plays at its own speed unless told otherwise" {
+    let path = CameraPath.through([Keyframe { t: 5.0, yaw: 0.0 }, Keyframe { t: 6.0, yaw: 40.0 }, Keyframe { t: 9.0, yaw: 0.0 }])?
+    assert path.keeps_time() && near(path.seconds(), 4.0)
+    for i in 0..=40 { assert near(path.moment(i.to_f64() / 10.0), 5.0 + i.to_f64() / 10.0) }
+}
+
+test "speeding up leaves the stretches around it at normal speed" {
+    let path = CameraPath.through([
+        Keyframe { t: 10.0, yaw: 0.0 },
+        Keyframe { t: 12.0, yaw: 0.0 },
+        Keyframe { t: 32.0, at: .Some(4.0), yaw: 0.0 },
+        Keyframe { t: 34.0, yaw: 0.0 },
+    ])?
+    assert !path.keeps_time() && near(path.seconds(), 6.0)
+    assert near(path.moment(1.0), 11.0) && near(path.moment(5.0), 33.0)
+    for i in 1..=600 { assert at_least(path.moment(i.to_f64() / 100.0), path.moment((i - 1).to_f64() / 100.0)) }
+    assert near(path.time_of_moment(32.0), 4.0)
+}
+
+test "the world stops while the view moves on, and starts again" {
+    let path = CameraPath.through([
+        Keyframe { t: 3.0, yaw: 0.0, ease: .Linear },
+        Keyframe { t: 4.0, yaw: 0.0 },
+        Keyframe { t: 4.0, at: .Some(3.0), yaw: 120.0, ease: .Linear },
+        Keyframe { t: 5.0, yaw: 120.0 },
+    ])?
+    assert near(path.moment(1.5), 4.0) && near(path.moment(2.5), 4.0) && near(path.moment(3.5), 4.5)
+    assert near(path.aim(2.0).yaw, 60.0)
+}
+
+test "a keyframe that would come before the last one is refused with the reason" {
+    let refused = try CameraPath.through([Keyframe { t: 2.0, yaw: 0.0 }, Keyframe { t: 2.0, yaw: 90.0 }])
+    assert refused is .Err(Problem { message }) && message.contains("later `at`")
 }
 
 test "the schema a model sees comes from the struct" {

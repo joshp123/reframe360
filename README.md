@@ -18,7 +18,9 @@ The camera records in every direction at once. The agent looks around the record
 
 ![Six frames of a camera move](docs/preview.jpg)
 
-**3. It renders.** `reframe_clip` draws the move from the full 8K recording. The picture stays steady and level whatever the camera did. Here the stick is spun at 850° a second: on the left as recorded, on the right as rendered.
+**3. It watches a draft.** `reframe_clip` with `draft` makes a small video of the move, with its sound, in a second or two.
+
+**4. It renders.** `reframe_clip` draws the move from the full 8K recording. The picture stays steady and level whatever the camera did. Here the stick is spun at 850° a second: on the left as recorded, on the right as rendered.
 
 ![The same two seconds, spinning as recorded and still as rendered](docs/spin.gif)
 
@@ -43,11 +45,13 @@ Other clients take the same command in their settings:
 { "mcpServers": { "reframe360": { "command": "/path/to/reframe360", "args": ["mcp"] } } }
 ```
 
-A long 4K shot can take minutes to render, and some clients give up on a tool sooner. In Codex, raise `tool_timeout_sec` for this server.
+In a checkout of this repository, [devenv](https://devenv.sh) is all you need. `devenv shell` gives you a `reframe360` command that is always the code in the checkout, and Claude Code, Codex and Antigravity find the MCP server when you start them there, once you trust the folder. Run `devenv shell` once yourself first: the first time, it downloads and builds for a minute or two, longer than an agent waits.
+
+A long 4K shot can take minutes to render, and some clients give up on a tool sooner. Raise `tool_timeout_sec` for this server in Codex, or `timeoutSeconds` in Antigravity. A render stops when the client gives up on it or goes away.
 
 ### Coming from v0.2.0
 
-The Python version stays available as `git+https://github.com/joshp123/reframe360@v0.2.0`. It is also the one for Windows and Intel Macs, which have no download here. If your setup installs the repository without that `@v0.2.0`, add it or switch to the download above.
+Windows and Intel Macs have no download here, and [Blood cannot build for Intel Macs yet](https://github.com/anomalyco/blood/issues/179). The Python version still runs there, as `git+https://github.com/joshp123/reframe360@v0.2.0`, but only with X6 recordings: it stops at X4 and X5 ones with "Expected >=55 MEI tokens". If your setup installs the repository without that `@v0.2.0`, add it or switch to the download above.
 
 The server is now started with `reframe360 mcp`. `yaw_smooth` is called `follow_seconds`, `no_stab` is `mode: camera`, `aspect` is `width` and `height`, and `ease` is `smooth` or `linear`.
 
@@ -58,8 +62,8 @@ The server is now started with `reframe360 mcp`. `yaw_smooth` is called `follow_
 | `list_clips` | Finds the 360 clips in a folder and shows the first moment of each |
 | `inspect_sphere` | Shows everything around the camera at several moments, with a yaw and pitch grid |
 | `preview_reframe` | Shows frames of a planned camera move |
-| `reframe_clip` | Renders the move: `.mp4` for sharing, or 10-bit ProRes `.mov` for editing in Resolve and the like |
-| `join_shots` | Joins rendered shots into one video |
+| `reframe_clip` | Renders the move: `.mp4` for sharing, or 10-bit ProRes `.mov` for editing in Resolve and the like. `draft` makes a quick small one first |
+| `join_shots` | Joins rendered shots into one video, brings their sound to one loudness, and lays music under it if you give some |
 | `inspect_cuts` | Shows the frames around every cut in a finished video, and measures its loudness |
 
 The command line has the same tools with the same arguments, and `reframe360 <tool> --help` explains them:
@@ -71,7 +75,15 @@ reframe360 reframe-clip clip.insv -o shot.mp4 \
   --keyframes '[{"t":3.4,"yaw":3,"pitch":-6,"fov":72},{"t":8.6,"yaw":2,"pitch":24,"fov":150}]'
 ```
 
-A keyframe says where the virtual camera looks at a time `t`, in seconds: `yaw` to the right, `pitch` above the horizon and `fov` across, all in degrees. The camera passes through every keyframe exactly and moves smoothly between them. A `fov` of 200 or more with `pitch` -90 makes a little planet.
+A keyframe says where the virtual camera looks at a time `t`, in seconds: `yaw` to the right, `pitch` above the horizon and `fov` across, all in degrees. The camera passes through every keyframe exactly and moves smoothly between them. A `fov` of 200 or more with `pitch` -90 makes a little planet. A keyframe can also say `at` which second of the shot it comes, which runs the clip faster in between, or stops the world while the view moves on.
+
+## When something gets in the way
+
+Every tool takes `complaints`, on the command line too: an agent says there what confused it or went wrong, as part of its next call. The answer then holds a link that opens a GitHub issue with the complaint filled in, for you to read and send. Nothing is sent by itself.
+
+If the call was about a clip, technical facts about it go in as well: its lens calibration, clock, motion and settings, and how well the two lenses agree. They leave out the picture, the sound, the serial number, places, dates and file names. The calibration is unique to your camera, so two issues about the same camera can be told to belong together.
+
+Set `REFRAME360_COMPLAINTS` to a file to collect complaints there instead, with everything about the call. `devenv shell` sets it to `complaints.md` in the checkout, which git ignores.
 
 ## Compared with v0.2.0
 
@@ -107,8 +119,12 @@ In a 1080p picture, 1° is about 20 pixels. The rows about the join compare smal
 | Camera | State |
 | --- | --- |
 | Insta360 X6 | Tested with 8K originals and proxies, in I-Log and standard colour, with bare lenses and ND64 filters. Not tested with Dolby Vision or lens guards |
-| Insta360 X5, X4 and X4 Air | Written from what others have documented of their files, and not yet tried on a real recording. If a clip fails, please [open an issue](https://github.com/joshp123/reframe360/issues) |
+| Insta360 X5 | Works on an 8K original from a motorcycle with bare lenses: joined within 0.2°, and level until the last two seconds of a hard turn. In a dive housing the join is broken |
+| Insta360 X4 | Works on a 4K original with a lens guard. If the camera did not notice the guard, the join can be about 1.5° out |
+| Insta360 X4 Air | Works on an 8K original and its proxy, with bare lenses |
 | X3 and older | Not supported |
+
+The X4, X4 Air and X5 were tried on one to two clips each, made public by their owners. Hard riding is the least certain: after minutes of engine vibration and corners the horizon may lean by a few degrees. If a clip fails, say so in `complaints` or [open an issue](https://github.com/joshp123/reframe360/issues).
 
 Give it the files as they came off the camera (`.insv` or `.lrv`). Editing apps drop the lens and motion data when they export. Keep each `.lrv` beside its `.insv`: looking uses the small one, rendering the full one.
 
@@ -117,10 +133,10 @@ Give it the files as they came off the camera (`.insv` or `.lrv`). Editing apps 
 With [devenv](https://devenv.sh), or with Blood 0.0.22 and Clang 16 or newer:
 
 ```sh
-devenv shell      # brings Blood and ffmpeg
+devenv shell      # brings Blood and ffmpeg, and builds `reframe360` whenever you run it
 blood pkg fetch   # gets Blood's own packages, once
 blood test
-blood build -o reframe360
+blood build --lto thin -o reframe360
 ```
 
 ## Thanks

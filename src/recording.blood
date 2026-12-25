@@ -5,6 +5,7 @@
 namespace reframe360
 
 priv const TRAILER_MAGIC: str = "8db42d694ccc418790edff439fe026bf"
+priv const FOOTER_BYTES: u64 = 78
 priv const RECORD_METADATA: u8 = 1
 priv const RECORD_THUMBNAIL: u8 = 2
 priv const RECORD_MOTION: u8 = 3
@@ -179,26 +180,33 @@ priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
 }
 
 /// Finds a record through the directory at the end of the file.
-priv fn record(file: [u8], wanted: u8) -> Option<Span> {
-    let footer_bytes: u64 = 78
-    if file.len() < footer_bytes { return .None }
-    let footer = file.len() - footer_bytes
-    if !file[file.len() - 32..].eq(TRAILER_MAGIC) { return .None }
+pub fn record(file: [u8], wanted: u8) -> Option<Span> {
+    for (kind, span) in records(file) { if kind == wanted { return .Some(span) } }
+    .None
+}
+
+pub fn has_trailer(file: [u8]) -> bool { file.len() >= FOOTER_BYTES && file[file.len() - 32..].eq(TRAILER_MAGIC) }
+
+/// Every record that holds something, with its number.
+priv fn records(file: [u8]) -> Vec<(u8, Span)> {
+    let found: Vec<(u8, Span)> = []
+    if !has_trailer(file) { return found }
+    let footer = file.len() - FOOTER_BYTES
     let trailer_bytes = file.load_u32_le(footer + 38).to_u64()
     let directory_bytes = file.load_u32_le(footer + 2).to_u64()
-    if trailer_bytes > file.len() || directory_bytes > footer { return .None }
+    if trailer_bytes > file.len() || directory_bytes > footer { return found }
     let trailer = file.len() - trailer_bytes
     let entry = footer - directory_bytes
     while entry + 10 <= footer {
         let size = file.load_u32_le(entry + 2).to_u64()
         let start = trailer + file.load_u32_le(entry + 6).to_u64()
-        if file[entry] == wanted && size > 0 && start + size <= footer {
-            return .Some(Span { from_byte: start, to_byte: start + size })
-        }
+        if size > 0 && start + size <= footer { found.push((file[entry], Span { from_byte: start, to_byte: start + size })) }
         entry += 10
     }
-    .None
+    found
 }
+
+pub fn first_frame_stamp(file: [u8]) -> u64 { match try read_metadata(file, "") { .Ok(metadata) => metadata.first_frame_us, .Err(_) => 0 } }
 
 priv fn parse_metadata(message: [u8]) -> Metadata fails { proto.Error } {
     let found = Metadata {}

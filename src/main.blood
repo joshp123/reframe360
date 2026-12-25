@@ -1,29 +1,44 @@
 /// `reframe360 <tool> ...` runs one tool; `reframe360 mcp` serves them all to an agent.
 namespace reframe360
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
         try {
-            if args.len() == 1 && args[0] == "mcp" { serve_mcp()? } else { return run_command(args)? }
-            0
+            run_command(args)?
         } catch {
-            Problem { message } => { std.sys.Stdio.eprintln("reframe360: $message"); 1 },
             std.sys.IoError { .. } => 1,
         }
     }
 }
 
-/// Prints the facts and leaves the picture or video where the caller asked.
-priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let tool = cli.parse_versioned<Tool>("reframe360", VERSION, args) catch { usage => return cli.report(usage) }
-    if tool.output_path() is .None { fail problem("add `--output-path sheet.jpg` to say where the picture goes") }
+/// Runs one tool: prints the facts and leaves the picture or video where the caller asked.
+priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let complaint = Complaint.in_command(args)
+    let tool = cli.parse_versioned<Tool>("reframe360", VERSION, args) catch {
+        usage => {
+            if complaint is .Some(said) { std.sys.Stdio.eprintln(said.pass_on(cli.show(usage.clone()))) }
+            return cli.report(usage)
+        },
+    }
+    if tool is .Mcp {
+        serve_mcp()?
+        return 0
+    }
     let shows_progress = std.sys.Stdio.is_tty(2)
-    let reply = tool.run({ done, total => if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r$done of $total frames") } })?
+    let answered = try {
+        if tool.output_path() is .None { fail problem("add `--output-path sheet.jpg` to say where the picture goes") }
+        tool.run({ done, total =>
+            if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r$done of $total frames") }
+            true
+        })?
+    }
     if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[K") }
-    std.sys.Stdio.write_out("${reply.facts}\n")?
-    0
+    let said = match answered { .Ok(reply) => reply.facts.clone(), .Err(Problem { message }) => "reframe360: $message" }
+    if answered is .Ok(_) { std.sys.Stdio.write_out("$said\n")? } else { std.sys.Stdio.eprintln(said) }
+    if complaint is .Some(said_with_it) { std.sys.Stdio.eprintln(said_with_it.pass_on(said)) }
+    if answered is .Ok(_) { 0 } else { 1 }
 }
