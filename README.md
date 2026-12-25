@@ -26,7 +26,22 @@ The camera records in every direction at once. The agent looks around the record
 
 ## Install
 
-You need [ffmpeg](https://ffmpeg.org/download.html) 5.1 or newer on your `PATH`. Then download reframe360 for your machine: `macos-arm64`, `linux-x86_64` or `linux-arm64`.
+With [Nix](https://nixos.org/download/), on Apple Silicon or Linux. It brings its own ffmpeg:
+
+```sh
+nix run github:joshp123/reframe360 -- --help        # try it
+nix profile install github:joshp123/reframe360      # keep it
+```
+
+Nix builds it from source, which takes a minute or two the first time, longer than an agent waits: run it once yourself first. If Nix says that flakes are an experimental feature, add `--extra-experimental-features 'nix-command flakes'`.
+
+Without Nix, you need [ffmpeg](https://ffmpeg.org/download.html) 5.1 or newer on your `PATH`. Then download reframe360 for your machine:
+
+| Machine | Download |
+| --- | --- |
+| Mac with Apple Silicon, macOS 14.4 or newer | `macos-arm64` |
+| Mac with an Intel processor, macOS 14.4 or newer | `macos-x86_64` |
+| Linux | `linux-x86_64` or `linux-arm64` |
 
 ```sh
 curl -L https://github.com/joshp123/reframe360/releases/latest/download/reframe360-macos-arm64.tar.gz | tar -xz
@@ -36,7 +51,8 @@ curl -L https://github.com/joshp123/reframe360/releases/latest/download/reframe3
 Add it to your agent as an MCP server. In Claude Code:
 
 ```sh
-claude mcp add reframe360 -- /path/to/reframe360 mcp
+claude mcp add reframe360 -- nix run github:joshp123/reframe360 -- mcp   # with Nix
+claude mcp add reframe360 -- /path/to/reframe360 mcp                      # with the download
 ```
 
 Other clients take the same command in their settings:
@@ -45,13 +61,13 @@ Other clients take the same command in their settings:
 { "mcpServers": { "reframe360": { "command": "/path/to/reframe360", "args": ["mcp"] } } }
 ```
 
-In a checkout of this repository, [devenv](https://devenv.sh) is all you need. `devenv shell` gives you a `reframe360` command that is always the code in the checkout, and Claude Code, Codex and Antigravity find the MCP server when you start them there, once you trust the folder. Run `devenv shell` once yourself first: the first time, it downloads and builds for a minute or two, longer than an agent waits.
+To work on reframe360 itself, use [devenv](https://devenv.sh) in a checkout. `devenv shell` gives you a `reframe360` command that is always the code in the checkout, and Claude Code, Codex and Antigravity find the MCP server when you start them there, once you trust the folder. Run `devenv shell` once yourself first: the first time, it downloads and builds for a minute or two, longer than an agent waits.
 
 A long 4K shot can take minutes to render, and some clients give up on a tool sooner. Raise `tool_timeout_sec` for this server in Codex, or `timeoutSeconds` in Antigravity. A render stops when the client gives up on it or goes away.
 
 ### Coming from v0.2.0
 
-Windows and Intel Macs have no download here, and [Blood cannot build for Intel Macs yet](https://github.com/anomalyco/blood/issues/179). The Python version still runs there, as `git+https://github.com/joshp123/reframe360@v0.2.0`, but only with X6 recordings: it stops at X4 and X5 ones with "Expected >=55 MEI tokens". If your setup installs the repository without that `@v0.2.0`, add it or switch to the download above.
+Version 0.2.0 was written in Python and installed with `pip`. It stops at X4 and X5 recordings with "Expected >=55 MEI tokens". Use one of the installs above instead, on Intel Macs too. Only Windows has none: there, `git+https://github.com/joshp123/reframe360@v0.2.0` still works for X6 recordings.
 
 The server is now started with `reframe360 mcp`. `yaw_smooth` is called `follow_seconds`, `no_stab` is `mode: camera`, `aspect` is `width` and `height`, and `ease` is `smooth` or `linear`.
 
@@ -130,7 +146,7 @@ Give it the files as they came off the camera (`.insv` or `.lrv`). Editing apps 
 
 ## Building it
 
-With [devenv](https://devenv.sh), or with Blood 0.0.22 and Clang 16 or newer:
+`nix build` makes the package. To work on the code, use [devenv](https://devenv.sh), or Blood 0.0.23 and Clang 16 or newer:
 
 ```sh
 devenv shell      # brings Blood and ffmpeg, and builds `reframe360` whenever you run it
@@ -138,6 +154,8 @@ blood pkg fetch   # gets Blood's own packages, once
 blood test
 blood build --lto thin -o reframe360
 ```
+
+After `blood pkg update`, put the new hash of the packages into `nix/reframe360.nix`: `nix build` says what it is.
 
 ## Thanks
 
