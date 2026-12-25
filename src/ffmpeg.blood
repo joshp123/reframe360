@@ -123,7 +123,7 @@ priv fn FrameReader.next(mut reader: FrameReader, mut frame: std.bytes.Bytes) ne
         let got = std.sys.ReadPipeChild.read_some(mut reader.ffmpeg, mut frame) catch {
             std.sys.IoError { kind, .. } => fail problem("reading frames from ffmpeg failed: $kind"),
         }
-        if got == 0 { fail problem("the clip breaks off: nothing could be read at ${hundredths(reader.coming[reader.done].to_f64() * reader.frame_seconds)} s") }
+        if got == 0 { fail problem("the recording breaks off: nothing could be read at ${hundredths(reader.coming[reader.done].to_f64() * reader.frame_seconds)} s") }
     }
     reader.read_ahead.clear()
     reader.read_ahead.push_bytes(frame.view_range(reader.frame_bytes, frame.len()))

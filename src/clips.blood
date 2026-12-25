@@ -37,7 +37,6 @@ pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs, std.sys.Process
     let paths = recordings_in(asked.folder, mut videos)?
     let finished_clips: Vec<FinishedClip> = []
     for path in videos { if ClipNote.in_file(path) is .Some(about) { finished_clips.push(FinishedClip { path: path.clone(), about }) } }
-    if paths.is_empty() && finished_clips.is_empty() { fail problem(nothing_found(asked.folder, videos.len())) }
     if asked.skip > 0 && asked.skip >= paths.len() { fail problem("${asked.folder} has ${paths.len()} recordings, so there are none after the first ${asked.skip}") }
     let after = std.num.min(asked.skip + MOST_RECORDINGS, paths.len())
     let shown = paths[asked.skip..after]
@@ -68,17 +67,23 @@ pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs, std.sys.Process
             only_proxy: path.ends_with(".lrv")
         })
     }
-    let note: Option<str> = if after < paths.len() { .Some("There are more. Call again with `skip` $after.") } else { .None }
+    let note: Option<str> = if after < paths.len() {
+        .Some("There are more. Call again with `skip` $after.")
+    } else if paths.is_empty() && finished_clips.is_empty() {
+        .Some(nothing_found(videos.len()))
+    } else {
+        .None
+    }
     Reply {
         facts: std.json.encode(FolderFacts { recordings_found: paths.len(), recordings, unreadable, finished_clips, note })
         picture: if shown.is_empty() { .None } else { .Some(Canvas.jpeg(sheet.canvas)?) }
     }
 }
 
-priv fn nothing_found(folder: str, other_videos: u64) -> str {
-    let said = "there are no Insta360 recordings (.insv or .lrv) in $folder or the folders inside it, and no clips made from one"
+priv fn nothing_found(other_videos: u64) -> str {
+    let said = "There are no Insta360 recordings (.insv or .lrv) here or in the folders inside, and no clips made from one."
     if other_videos == 0 { return said }
-    "$said. It holds ordinary videos ($other_videos .mov or .mp4), which cannot be reframed: only the files the camera wrote hold what its lenses and motion sensor saw"
+    "$said There are ordinary videos ($other_videos .mov or .mp4), but those cannot be reframed: only the files the camera wrote hold what its lenses and motion sensor saw."
 }
 
 /// Every recording under a folder once, in the order of their names. Ordinary videos go into `videos`.

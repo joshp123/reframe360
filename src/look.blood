@@ -58,7 +58,7 @@ pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, st
 @derive(std.Json)
 priv struct PreviewFacts {
     looked_at: str
-    shot_seconds: f64
+    clip_seconds: f64
     fastest_pan: FastestPan
     swings: Vec<Swing>
 }
@@ -87,7 +87,7 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
     }
     let facts = PreviewFacts {
         looked_at
-        shot_seconds: hundredths(clip.time_of(shot.length(path)))
+        clip_seconds: hundredths(clip.time_of(shot.length(path)))
         fastest_pan: fastest_pan(shot, path)
         swings: swings(clip, path.moment(0.0), path.moment(path.seconds()))
     }
@@ -97,7 +97,7 @@ pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, 
 priv fn pictures_at(shot: Shot, path: CameraPath, times: [f64]) -> Vec<u64> fails { Problem } {
     if times.len() > MOST_FRAMES { fail problem("ask for 1 to $MOST_FRAMES frames at a time") }
     for time in times {
-        if !(time >= 0.0 && time <= path.seconds()) { fail problem("`times` count from the start of the shot, which lasts ${hundredths(path.seconds())} s: it has nothing at $time s") }
+        if !(time >= 0.0 && time <= path.seconds()) { fail problem("`times` count from the start of the clip, which lasts ${hundredths(path.seconds())} s: it has nothing at $time s") }
     }
     [std.num.min((time * shot.clip.frame_rate.per_second()).round().to_u64(), shot.length(path) - 1) for time in times]
 }
