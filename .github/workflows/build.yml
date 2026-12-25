@@ -31,7 +31,7 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
-      - run: blood build -o reframe360
+      - run: blood build --lto thin -o reframe360
       - name: Pack
         run: |
           ./reframe360 --version

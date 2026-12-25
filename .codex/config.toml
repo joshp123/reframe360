@@ -1,0 +1,4 @@
+[mcp_servers.reframe360]
+command = "devenv"
+args = ["--quiet", "shell", "--", "reframe360", "mcp"]
+startup_timeout_sec = 120

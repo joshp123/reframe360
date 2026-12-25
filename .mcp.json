@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "reframe360": { "command": "devenv", "args": ["--quiet", "shell", "--", "reframe360", "mcp"] }
+  }
+}
