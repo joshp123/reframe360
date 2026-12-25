@@ -146,7 +146,7 @@ pub struct JoinShots {
     pub output_path: str
     /// A piece of music, or any other sound, to play under the shots from the start. It fades out at the end, and does not repeat if it is shorter.
     pub music_path: Option<str> = .None
-    /// How much louder the music is than the shots, in decibels. -6 lets both be heard, -15 keeps speech clear, 10 puts the music in front.
+    /// How much louder the music is than the shots, in decibels. -6 lets both be heard, -15 keeps speech clear, 10 puts the music in front. Under silent shots it changes nothing: the music plays at full loudness.
     pub music_volume: f64 = -6.0
     /// What got in your way since your last call, if anything: what you tried, expected and got instead, or what you missed. It helps the makers of these tools, even if you found a way round.
     pub complaints: Option<str> = .None

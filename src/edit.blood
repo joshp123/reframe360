@@ -6,6 +6,8 @@ namespace reframe360
 priv const LOUDNESS: f64 = -16.0
 /// A quieter shot is raised by no more than this, in decibels, so that silence does not turn into hiss.
 priv const MOST_GAIN: f64 = 15.0
+/// What ffmpeg says of a file with nothing to hear, in LUFS.
+priv const SILENCE: f64 = -70.0
 /// Sound starts and stops this gently at a cut, in seconds, so that it does not click.
 priv const CUT_FADE: f64 = 0.01
 priv const MUSIC_FADE: f64 = 1.5
@@ -45,8 +47,10 @@ pub fn join_shots(asked: JoinShots) -> Reply needs { std.sys.Fs, std.sys.Process
         fail problem("output ${asked.output_path} must end in .mp4 or .mov, like the shots")
     }
     let ending = asked.output_path[asked.output_path.len() - 4..]
-    let music_volume = if asked.music_path is .Some(_) { asked.music_volume } else { 0.0 }
     let (first, _) = probe_shot(asked.input_paths[0])?
+    let loudnesses: Vec<Option<f64>> = [if first.streams.len() > 1 { loudness(path)? } else { Option.None } for path in asked.input_paths]
+    // Under silent shots the music is all there is to hear.
+    let music_volume = if asked.music_path is .Some(_) && loudnesses.any({ found => found is .Some(_) }) { asked.music_volume } else { 0.0 }
     let picture_list = ""
     let sound_inputs: Vec<str> = []
     let filters = ""
@@ -63,7 +67,7 @@ pub fn join_shots(asked: JoinShots) -> Reply needs { std.sys.Fs, std.sys.Process
         let whole_path = std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail problem("cannot find $path: $kind") }
         picture_list.push("file 'file:${whole_path.replace("'", "'\\''")}'\nduration $shot_seconds\n")
         let number = gains.len() + 1
-        let gain = if shot.streams.len() > 1 { gain_to(LOUDNESS - music_volume.max(0.0), path)? } else { 0.0 }
+        let gain = gain_to(LOUDNESS - music_volume.max(0.0), loudnesses[gains.len()])
         let sound = if shot.streams.len() > 1 { "[$number:a:0]" } else { "anullsrc=r=48000:cl=stereo," }
         // Exactly as long as the picture, so that the shots after it stay in step.
         filters.push("${sound}volume=${gain}dB,atrim=duration=$shot_seconds,apad=whole_dur=$shot_seconds,")
@@ -76,7 +80,7 @@ pub fn join_shots(asked: JoinShots) -> Reply needs { std.sys.Fs, std.sys.Process
     }
     filters.push("${parts}concat=n=${gains.len()}:v=0:a=1[shots];")
     if asked.music_path is .Some(music) {
-        let gain = gain_to(LOUDNESS + music_volume.min(0.0), music)?
+        let gain = gain_to(LOUDNESS + music_volume.min(0.0), loudness(music)?)
         sound_inputs.append_move(["-i", music.clone()])
         filters.push("[${gains.len() + 1}:a:0]volume=${gain}dB,atrim=duration=$seconds,afade=t=out:st=${seconds - MUSIC_FADE}:d=$MUSIC_FADE[music];")
         filters.push("[shots][music]amix=duration=first:normalize=0[mixed];")
@@ -112,15 +116,17 @@ priv fn probe_shot(path: str) -> (ShotReport, f64) needs { std.sys.Process, std.
     (report, seconds)
 }
 
-/// How many decibels louder a file's sound has to be made for a loudness.
-priv fn gain_to(loudness: f64, path: str) -> f64 needs { std.sys.Process, std.sys.Env } fails { Problem } {
+/// How loud a file's sound is, in LUFS, unless it is silent.
+priv fn loudness(path: str) -> Option<f64> needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let measured = run_tool(ffmpeg_path(), ["-nostdin", "-v", "info", "-nostats", "-i", path.clone(), "-map", "0:a:0", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]) catch {
         Problem { .. } => fail problem("no sound could be read from $path"),
     }
     let found = numbers_after(measured.remarks, "I:")
-    if found.is_empty() { return 0.0 }
-    (loudness - found[found.len() - 1]).min(MOST_GAIN)
+    if found.is_empty() || found[found.len() - 1] <= SILENCE { .None } else { .Some(found[found.len() - 1]) }
 }
+
+/// How many decibels louder a sound has to be made to reach a loudness.
+priv fn gain_to(wanted: f64, found: Option<f64>) -> f64 { match found { .Some(loudness) => (wanted - loudness).min(MOST_GAIN), .None => 0.0 } }
 
 priv fn described(shot: ShotReport) -> str {
     let picture = shot.streams[0]
@@ -186,7 +192,8 @@ pub fn inspect_cuts(asked: InspectCuts) -> Reply needs { std.sys.Process, std.sy
         true_peak_dbfs: if peaks.is_empty() { .None } else { .Some(peaks[peaks.len() - 1]) }
     }
     if shown == 0 { return Reply { facts: std.json.encode(facts), picture: .None } }
-    let sheet = Sheet.new(shown * frames_per_cut, frames_per_cut, picture.width, picture.height)
+    // One or two cuts get two rows each, the old shot above the new one, and twice the size.
+    let sheet = Sheet.new(shown * frames_per_cut, frames_per_cut / 2, picture.width, picture.height)
     let moments = [(cuts[i / frames_per_cut] + AROUND_THE_CUT[i % frames_per_cut]).clamp(0.0, seconds - 0.05) for i in 0..shown * frames_per_cut]
     let stills = read_stills(path, [moment - SEEK_EARLY for moment in moments], sheet.tile_width, sheet.tile_height)?
     for i in 0..stills.len() {
