@@ -13,7 +13,9 @@ let
     mkdir $out checkout && cd checkout
     cp ${../package.blood} package.blood && cp ${../package.lock} package.lock
     blood pkg fetch
-    rm -rf $out/git
+    rm -rf $out/git; cd $out
+    for e in $(ls -A); do echo "$(find $e -type f -exec sha256sum {} + | sort -k2 | sha256sum | cut -c1-10) $(find $e -printf '%y%m\n' | sort | uniq -c | tr -s '\n ' ' ') $e"; done
+    exit 1
   '';
 in
 stdenv.mkDerivation {
