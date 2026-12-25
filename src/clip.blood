@@ -116,7 +116,7 @@ pub fn Clip.lenses(clip: Clip, lens_px: u64) -> [FisheyeLens; 2] {
 /// How the camera was turned while each lens read a frame.
 pub fn Clip.pose(clip: Clip, track: OrientationTrack, frame: u64) -> FramePose {
     let still = NO_ROTATION.matrix()
-    let camera_from_world: [[Mat3; 9]; 2] = [[still; 9]; 2]
+    let camera_from_world: [[Mat3; 17]; 2] = [[still; 17]; 2]
     for side in 0..2 {
         let middle = clip.exposed_at(side, frame)
         for row in 0..POSE_ROWS {
