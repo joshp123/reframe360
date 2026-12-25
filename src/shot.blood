@@ -123,7 +123,7 @@ priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mut
     let is_finished = false
     let done: u64 = 0
     let part: u64 = 0
-    reader.read(mut frame)?
+    reader.read(pictures[0][0].frame, mut frame)?
     while done < pictures.len() {
         let exposure = pictures[done][part]
         let is_last_part = part + 1 == pictures[done].len()
@@ -132,7 +132,7 @@ priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mut
         scope {
             let drawing = fork { shot.draw(stitcher, LensPictures { bytes: frame.view_of(), lens_px }, exposure, light) }
             let written: Result<(), Problem> = if is_finished { try writer.add(finished.view_of()) } else { .Ok(()) }
-            let read: Result<(), Problem> = if next != exposure.frame { try reader.read(mut next_frame) } else { .Ok(()) }
+            let read: Result<(), Problem> = if next != exposure.frame { try reader.read(next, mut next_frame) } else { .Ok(()) }
             std.tasks.Task.join_ok(move drawing)
             written?
             read?

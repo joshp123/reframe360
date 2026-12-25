@@ -144,7 +144,7 @@ pub struct JoinShots {
     /// The video to write, with the same ending as the shots.
     @cli.Command(short: "o")
     pub output_path: str
-    /// A piece of music, or any other sound, to play under the shots from the start. It fades out at the end, and does not repeat if it is shorter.
+    /// A piece of music, or any other sound, to play under the shots from the start. It fades out over the last 1.5 seconds, and does not repeat if it is shorter.
     pub music_path: Option<str> = .None
     /// How much louder the music is than the shots, in decibels. -6 lets both be heard, -15 keeps speech clear, 10 puts the music in front. Under silent shots it changes nothing: the music plays at full loudness.
     pub music_volume: f64 = -6.0
