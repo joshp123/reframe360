@@ -1,0 +1,166 @@
+/// Unit tests for v0.6 decoupled optics, over-the-top vertical-plane following, editable ShotSpec
+/// validation/timing, subject box-to-sphere resolution, framing checks, and speed-matched audio chains.
+namespace reframe360
+
+priv fn close_enough(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+test "projection FOV limits reject impossible rectilinear 200 deg and allow panini/fisheye/stereographic" {
+    assert (try Projection.validate_fov(.Rectilinear, 100.0)) is .Ok(_)
+    assert (try Projection.validate_fov(.Rectilinear, 150.0)) is .Err(_)
+    assert (try Projection.validate_fov(.Rectilinear, 200.0)) is .Err(_)
+    assert (try Projection.validate_fov(.Panini, 160.0)) is .Ok(_)
+    assert (try Projection.validate_fov(.Panini, 190.0)) is .Err(_)
+    assert (try Projection.validate_fov(.Fisheye, 200.0)) is .Ok(_)
+    assert (try Projection.validate_fov(.Stereographic, 300.0)) is .Ok(_)
+}
+
+test "View.direction and View.position round-trip accurately across all four projections and horizon band" {
+    let cases: [(Projection, f64); 4] = [
+        (.Rectilinear, 90.0),
+        (.Panini, 130.0),
+        (.Fisheye, 160.0),
+        (.Stereographic, 220.0),
+    ]
+    for (proj, fov) in cases {
+        let aim = Aim { yaw: 35.0, pitch: 20.0, roll: -10.0, fov, projection: proj }
+        let view = View.through_camera(aim, 1920, 1080)
+        for (px, py) in [(960.0f64, 540.0f64), (400.0, 300.0), (1500.0, 800.0)] {
+            let dir = view.direction(px, py)
+            let (rx, ry) = view.position(dir).get()?
+            assert close_enough(rx, px, 0.05) && close_enough(ry, py, 0.05)
+        }
+    }
+    let band = View.HorizonBand { width: 1400.0, height: 400.0, pitch_min_deg: -25.0, pitch_max_deg: 45.0 }
+    let dir = band.direction(700.0, 200.0)
+    let (bx, by) = band.position(dir).get()?
+    assert close_enough(bx, 700.0, 0.05) && close_enough(by, 200.0, 0.05)
+}
+
+test "vertical_plane_elevation_deg tracks an off-axis overhead sign smoothly past 90 degrees without pole jump" {
+    // Sign passes slightly beside heading 58° (reaching max 3D elevation ~79.8° when abeam at azimuth 148°).
+    let heading: f64 = 58.0
+    let approach = direction_from_yaw_pitch(59.0, 30.0)
+    let overhead_side = direction_from_yaw_pitch(148.0, 79.8)
+    let past_overhead = direction_from_yaw_pitch(238.0, 60.0)
+    let e0 = vertical_plane_elevation_deg(approach, heading)
+    let e1 = vertical_plane_elevation_deg(overhead_side, heading)
+    let e2 = vertical_plane_elevation_deg(past_overhead, heading)
+    assert close_enough(e0, 30.0, 0.5)
+    assert close_enough(e1, 90.0, 0.5)
+    assert close_enough(e2, 120.0, 0.5)
+    assert e0 < e1 && e1 < e2
+}
+
+test "ShotSpec offline validation catches contradictions before rendering" {
+    let good = ShotSpec {
+        recording: "test.insv"
+        duration_frames: 75
+        projection: .Rectilinear
+        source_time_s: [ScalarKey { frame: 0.0, value: 10.0 }, ScalarKey { frame: 75.0, value: 13.0 }]
+        horizontal_fov_deg: [ScalarKey { frame: 0.0, value: 80.0 }]
+    }
+    good.validate_offline()?
+
+    // Contradiction 1: rectilinear with 200 deg FOV
+    let bad_fov = good.clone()
+    bad_fov.horizontal_fov_deg = [ScalarKey { frame: 0.0, value: 200.0 }]
+    assert (try bad_fov.validate_offline()) is .Err(_)
+
+    // Contradiction 2: source_time_s runs backwards
+    let bad_time = good.clone()
+    bad_time.source_time_s = [ScalarKey { frame: 0.0, value: 12.0 }, ScalarKey { frame: 50.0, value: 10.0 }]
+    assert (try bad_time.validate_offline()) is .Err(_)
+
+    // Contradiction 3: vertical_plane follow missing plane_heading_deg
+    let bad_plane = good.clone()
+    bad_plane.follow = [FollowInterval { track: "sign.track.json", from_frame: 0.0, to_frame: 75.0, axes: .VerticalPlane }]
+    assert (try bad_plane.validate_offline()) is .Err(_)
+}
+
+test "ResolvedShot separates camera easing from playback speed and distinguishes freeze, slow-mo, and 1x" {
+    let spec = ShotSpec {
+        recording: "test.insv"
+        duration_frames: 100
+        frame_rate: .Some(FrameRateSpec { frames: 25, seconds: 1 })
+        projection: .Rectilinear
+        source_time_s: [
+            ScalarKey { frame: 0.0, value: 10.0, ease: .Linear },
+            ScalarKey { frame: 25.0, value: 11.0, ease: .Linear }, // 1.0x
+            ScalarKey { frame: 50.0, value: 11.4, ease: .Linear }, // 0.4x slow-mo
+            ScalarKey { frame: 75.0, value: 11.4, ease: .Linear }, // 0.0x freeze
+            ScalarKey { frame: 100.0, value: 13.4, ease: .Linear }, // 2.0x speed-up
+        ]
+        yaw_deg: [ScalarKey { frame: 0.0, value: 0.0 }, ScalarKey { frame: 100.0, value: 90.0 }]
+        pitch_deg: [ScalarKey { frame: 0.0, value: 5.0 }, ScalarKey { frame: 100.0, value: 185.0 }]
+    }
+    provide { std.sys.MemFs } {
+        let resolved = ResolvedShot.compile(spec, FrameRate { frames: 25, seconds: 1 })?
+        assert close_enough(resolved.playback_speed_at(12.0), 1.0, 0.05)
+        assert close_enough(resolved.playback_speed_at(37.0), 0.4, 0.05)
+        assert close_enough(resolved.playback_speed_at(62.0), 0.0, 0.01)
+        assert close_enough(resolved.playback_speed_at(87.0), 2.0, 0.05)
+        assert resolved.has_slow_motion()
+        // Continuous over-the-top pitch crosses 90° smoothly up to 185°.
+        assert close_enough(resolved.aim_at(50.0).pitch, 95.0, 1.0)
+        assert close_enough(resolved.aim_at(100.0).pitch, 185.0, 0.01)
+    }
+}
+
+test "subject_fits_in_view catches cropped subjects and passes well-framed ones" {
+    let view = View.through_camera(Aim { yaw: 0.0, pitch: 0.0, roll: 0.0, fov: 80.0, projection: .Rectilinear }, 1920, 1080)
+    let center = direction_from_yaw_pitch(0.0, 0.0)
+    let (ok_center, clear_center) = subject_fits_in_view(view, 1920, 1080, center, 15.0, 20.0, 0.05)
+    assert ok_center && clear_center > 0.2
+
+    // Subject high near top edge (vertical FOV at 80 deg 16:9 is ~50 deg -> +/- 25 deg; pitch 24 with height 15 clips top!)
+    let top_edge = direction_from_yaw_pitch(0.0, 24.0)
+    let (ok_top, _) = subject_fits_in_view(view, 1920, 1080, top_edge, 10.0, 15.0, 0.05)
+    assert !ok_top
+}
+
+test "atempo_chain cascades extreme slow-mo and speed-ups cleanly within ffmpeg limits" {
+    assert atempo_chain(1.0) == "atempo=1.0"
+    assert atempo_chain(0.4).starts_with("atempo=0.5,atempo=")
+    assert atempo_chain(6.0).starts_with("atempo=2.0,atempo=2.0,atempo=")
+}
+
+test "MCP tool schema emits snake_case enum values and accepts camera_heading" {
+    let tools_json = ToolList.tools_json<Tool>()
+    assert tools_json.contains("\"camera_heading\"")
+    assert !tools_json.contains("\"cameraheading\"")
+    let parsed = Tool.called("recording_inspect", "{\"input_path\":\"a.insv\",\"reference_frame\":\"camera_heading\"}")?
+    assert parsed is .RecordingInspect(_)
+}
+
+test "output collision guard refuses overwriting inputs (including relative vs absolute) and recording_identity pairs LRV with INSV" {
+    provide { std.sys.Host } {
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        assert (try check_output_not_input("/a/b/master.mov", ["/a/b/master.mov"])) is .Err(_)
+        assert (try check_output_not_input("/a/b/shot.json", ["/a/b/./shot.json"])) is .Err(_)
+        assert (try check_output_not_input("$cwd/package.blood", ["package.blood"])) is .Err(_)
+        assert (try check_output_not_input("package.blood", ["$cwd/package.blood"])) is .Err(_)
+        assert (try check_output_not_input("/any/new_file.insv", [])) is .Err(_)
+        assert (try check_output_not_input("/any/new_file.LRV", [])) is .Err(_)
+        assert (try check_output_not_input("/a/b/out.jpg", ["/a/b/shot.json"])) is .Ok(_)
+    }
+    assert recording_identity("/dir/VID_20250101_120000_00_001.insv") == recording_identity("/other/LRV_20250101_120000_01_001.lrv")
+    assert recording_identity("VID_20250101_120000_00_001.insv") != recording_identity("VID_20250102_153000_00_002.insv")
+}
+
+test "needs_interpolation detects both slow motion and 25->50 fps upsampling" {
+    let spec50 = ShotSpec {
+        recording: "test.insv"
+        duration_frames: 20
+        frame_rate: .Some(FrameRateSpec { frames: 50, seconds: 1 })
+        projection: .Rectilinear
+        source_time_s: [
+            ScalarKey { frame: 0.0, value: 10.0, ease: .Linear },
+            ScalarKey { frame: 20.0, value: 10.4, ease: .Linear },
+        ]
+    }
+    provide { std.sys.MemFs } {
+        let resolved = ResolvedShot.compile(spec50, FrameRate { frames: 25, seconds: 1 })?
+        assert resolved.needs_interpolation(25.0)
+        assert !resolved.needs_interpolation(50.0)
+    }
+}

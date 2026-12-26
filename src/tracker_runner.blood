@@ -1,0 +1,251 @@
+/// Subject tracking commands (`track create`, `track correct`, `track inspect`) backed by a replaceable
+/// external tracker script (`REFRAME360_TRACKER`, defaulting to `helpers/reframe360-track-edgetam.py`).
+///
+/// Blood decodes and stitches the equirectangular frames directly from the recording, invokes the tracker
+/// backend on them, saves a portable `.track.json`, and draws a verification contact sheet showing cropped
+/// views of the tracked subject so an agent can spot and fix any tracking slip before building a shot.
+namespace reframe360
+
+@derive(std.Json)
+priv struct TrackerFrameRef {
+    frame: u64
+    time_s: f64
+    path: str
+}
+
+@derive(std.Json)
+priv struct TrackerRequest {
+    frame_width: u64
+    frame_height: u64
+    frames: Vec<TrackerFrameRef>
+    sightings: Vec<ResolvedSighting>
+}
+
+@derive(std.Json)
+priv struct TrackerResponse {
+    backend: str
+    samples: Vec<TrackSample>
+}
+
+@derive(std.Json)
+pub struct TrackSummaryFacts {
+    pub track_path: str
+    pub name: str
+    pub recording: str
+    pub backend: str
+    pub start_frame: u64
+    pub end_frame: u64
+    pub total_frames: u64
+    pub measured_frames: u64
+    pub interpolated_frames: u64
+    pub lost_frames: u64
+    pub measured_ranges: Vec<FrameInterval>
+    pub interpolated_ranges: Vec<FrameInterval>
+    pub lost_ranges: Vec<FrameInterval>
+    pub sightings: Vec<ResolvedSighting>
+    @std.Json(omit_empty: true)
+    pub sheet_path: Option<str>
+    pub note: str
+}
+
+/// Locates the tracker runner script and Python interpreter (including when launched via PATH).
+priv fn find_tracker_command() -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let python = std.sys.Env.var("REFRAME360_TRACKER_PYTHON") ?? "python3"
+    if std.sys.Env.var("REFRAME360_TRACKER") is .Some(custom) && !custom.trim().is_empty() {
+        if !(std.sys.Fs.exists(custom) ?? false) {
+            fail problem("REFRAME360_TRACKER points to $custom, which does not exist")
+        }
+        if custom.ends_with(".py") { return (python, [custom]) }
+        return (custom, [])
+    }
+    let script_candidates: Vec<str> = []
+    if resolve_executable_dir() is .Some(dir) {
+        script_candidates.push(std.path.join(dir, "reframe360-track-edgetam.py"))
+        script_candidates.push(std.path.join(dir, "../helpers/reframe360-track-edgetam.py"))
+        script_candidates.push(std.path.join(dir, "../share/reframe360/reframe360-track-edgetam.py"))
+    }
+    if std.sys.Env.var("DEVENV_ROOT") is .Some(root) {
+        script_candidates.push(std.path.join(root, "helpers/reframe360-track-edgetam.py"))
+    }
+    script_candidates.push("helpers/reframe360-track-edgetam.py")
+    let script = ""
+    for candidate in script_candidates {
+        if std.sys.Fs.exists(candidate) ?? false {
+            script = candidate.clone()
+            break
+        }
+    }
+    if script.is_empty() {
+        fail problem("no subject tracker backend found. Set REFRAME360_TRACKER to an executable tracker script or run from the reframe360 checkout containing helpers/reframe360-track-edgetam.py")
+    }
+    (python, [script])
+}
+
+/// Runs the external tracker over `[start_frame, end_frame]` of `clip` and writes the portable `SubjectTrack`.
+priv fn run_tracker(clip: Clip, track_ref: OrientationTrack, name: str, reference_frame: Hold, heading_smoothing_s: f64, start_frame: u64, end_frame: u64, sightings: Vec<ResolvedSighting>, report: (u64, u64) -> bool) -> SubjectTrack needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if start_frame > end_frame || end_frame >= clip.frame_count {
+        fail problem("track frame range $start_frame..$end_frame is outside recording (0..${clip.frame_count - 1})")
+    }
+    let (program, base_args) = find_tracker_command()?
+    let tmp = std.r#test.TempDir.with_prefix("reframe360-track-") catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot create temporary tracking directory: $kind"),
+    }
+    let tmp_dir = tmp.path()
+    let result = try {
+        // Choose equirectangular width: 2048 for large subjects, 2880 if any sighting is small (< 12 deg).
+        let is_small = sightings.any({ s => s.width_deg.min(s.height_deg) < 12.0 })
+        let eq_w: u64 = if is_small && clip.track_per_lens { 2880 } else { 2048 }
+        let eq_h: u64 = eq_w / 2
+        let view = View.Sphere { width: eq_w.to_f64(), height: eq_h.to_f64() }
+        let lens_px = clip.decode_size(view.pixels_per_degree())
+        let frames: Vec<u64> = [f for f in start_frame..=end_frame]
+        let grade: Option<Grade> = if clip.colour is .ILog { .Some(Grade.i_log()) } else { .None }
+        let stitcher = Stitcher.new(clip.lenses(lens_px))
+        let light = Light.dark(eq_w, eq_h)
+        let rgb = blank_picture(eq_w, eq_h)
+        let raw_frame = std.bytes.Bytes.new()
+        let reader = FrameReader.open(clip, frames, lens_px)?
+        let frame_refs: Vec<TrackerFrameRef> = []
+        let write_err = try {
+            for i in 0..frames.len() {
+                let f = frames[i]
+                reader.read(f, mut raw_frame)?
+                let lenses = LensPictures { bytes: raw_frame.view_of(), lens_px }
+                stitcher.match_lenses(lenses, 1.0)
+                stitcher.expose(lenses, [view], clip.pose(track_ref, f), grade, 1, mut light)
+                light.develop(mut rgb.slice_mut(0, rgb.len()))
+                let canvas = Canvas.new(eq_w, eq_h)
+                canvas.place(rgb.view_of(), eq_w, 0, 0)
+                let jpg = Canvas.jpeg(canvas)?
+                let jpg_path = std.path.join(tmp_dir, "f${sheet_number(i)}.jpg")
+                std.sys.Fs.write_atomic(jpg_path, jpg) catch {
+                    std.sys.IoError { kind, .. } => fail problem("cannot write temporary tracking frame: $kind"),
+                }
+                frame_refs.push(TrackerFrameRef { frame: f, time_s: hundredths(clip.time_of(f)), path: jpg_path })
+                if !report(i + 1, frames.len()) { fail problem("subject tracking cancelled") }
+            }
+        }
+        FrameReader.close(move reader)
+        write_err?
+
+        let req_path = std.path.join(tmp_dir, "request.json")
+        let resp_path = std.path.join(tmp_dir, "response.json")
+        let req = TrackerRequest { frame_width: eq_w, frame_height: eq_h, frames: frame_refs, sightings: sightings.clone() }
+        std.sys.Fs.write_atomic(req_path, std.json.encode(req)) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot write tracker request: $kind"),
+        }
+        base_args.push(req_path)
+        base_args.push(resp_path.clone())
+        let _ = run_tool(program, move base_args)?
+        let resp_text = std.sys.Fs.read_text(resp_path) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot read tracker response: $kind"),
+            std.Malformed { .. } => fail fault("tracker response is not valid UTF-8"),
+        }
+        let resp: TrackerResponse = std.json.decode(resp_text) catch {
+            std.json.Bad { at, expected, .. } => fail fault("tracker response JSON failed at $at (expected $expected)"),
+        }
+        if resp.samples.is_empty() { fail fault("tracker returned no samples") }
+        SubjectTrack {
+            version: 1
+            name: name.clone()
+            recording: std.path.file_name(clip.path) ?? clip.path.clone()
+            reference_frame
+            heading_smoothing_s
+            frame_rate: FrameRateSpec { frames: clip.frame_rate.frames, seconds: clip.frame_rate.seconds }
+            start_frame
+            end_frame
+            backend: resp.backend
+            sightings: sightings.clone()
+            samples: resp.samples
+        }
+    }
+    let _ = try tmp.close()
+    result?
+}
+
+/// Draws a verification contact sheet showing cropped views centred on the tracked subject with its
+/// bounding box drawn in yellow (measured), white (interpolated), or red (lost).
+pub fn draw_track_verification_sheet(shot: Shot, track: SubjectTrack, max_tiles: u64) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
+    let n = track.samples.len()
+    let tiles = std.num.min(std.num.max(max_tiles, 1), std.num.min(n, 16))
+    let indices: Vec<u64> = if tiles == 1 {
+        [n / 2]
+    } else {
+        [(n - 1) * i / (tiles - 1) for i in 0..tiles]
+    }
+    let sheet = Sheet.new(indices.len(), 1, 16, 9)
+    let exposures: Vec<Exposure> = []
+    let views: Vec<View> = []
+    for idx in indices {
+        let s = track.samples[idx]
+        let fov = (s.width_deg.max(s.height_deg) * 2.6).clamp(45.0, 125.0)
+        let proj = if fov <= 110.0 { Projection.Rectilinear } else { Projection.Panini }
+        let aim = Aim { yaw: s.yaw_deg, pitch: s.pitch_deg, roll: 0.0, fov, projection: proj }
+        let view = View.through_camera(aim, sheet.tile_width, sheet.tile_height)
+        views.push(view)
+        exposures.push(Exposure { frame: s.frame, views: [view] })
+    }
+    let stills = shot.stills(exposures, sheet.tile_width, sheet.tile_height)?
+    for i in 0..indices.len() {
+        let s = track.samples[indices[i]]
+        let tag = match s.status { .Measured => "MEAS", .Interpolated => "INTRP", .Lost => "LOST" }
+        sheet.put(i, stills[i], "f${s.frame} ${hundredths(s.time_s)}s $tag y${s.yaw_deg.round().to_i64()} p${s.pitch_deg.round().to_i64()}")
+        // Draw tracked angular bounding box onto the tile.
+        let ink = match s.status { .Measured => YELLOW, .Interpolated => WHITE, .Lost => RED }
+        let d = direction_from_yaw_pitch(s.yaw_deg, s.pitch_deg)
+        let up_ref = if d.y.abs() < 0.95 { UP } else { FORWARD }
+        let right = up_ref.cross(d).normalized()
+        let up = d.cross(right).normalized()
+        let hw = radians(s.width_deg * 0.5)
+        let hh = radians(s.height_deg * 0.5)
+        let corner = sheet.corner(i)
+        let left_dir = d.scaled(hw.cos()).minus(right.scaled(hw.sin())).normalized()
+        let right_dir = d.scaled(hw.cos()).plus(right.scaled(hw.sin())).normalized()
+        let top_dir = d.scaled(hh.cos()).plus(up.scaled(hh.sin())).normalized()
+        let bot_dir = d.scaled(hh.cos()).minus(up.scaled(hh.sin())).normalized()
+        let x0 = match views[i].position(left_dir) { .Some((x, _)) => x.clamp(2.0, (sheet.tile_width - 3).to_f64()).to_i64(), .None => 2i64 }
+        let x1 = match views[i].position(right_dir) { .Some((x, _)) => x.clamp(2.0, (sheet.tile_width - 3).to_f64()).to_i64(), .None => (sheet.tile_width - 3).to_i64() }
+        let y0 = match views[i].position(top_dir) { .Some((_, y)) => y.clamp(2.0, (sheet.tile_height - 3).to_f64()).to_i64(), .None => 2i64 }
+        let y1 = match views[i].position(bot_dir) { .Some((_, y)) => y.clamp(2.0, (sheet.tile_height - 3).to_f64()).to_i64(), .None => (sheet.tile_height - 3).to_i64() }
+        let (lx, rx) = if x0 <= x1 { (x0, x1) } else { (x1, x0) }
+        let (ty, by) = if y0 <= y1 { (y0, y1) } else { (y1, y0) }
+        for x in lx..=rx {
+            sheet.canvas.dot(corner.0.to_i64() + x, corner.1.to_i64() + ty, ink)
+            sheet.canvas.dot(corner.0.to_i64() + x, corner.1.to_i64() + by, ink)
+        }
+        for y in ty..=by {
+            sheet.canvas.dot(corner.0.to_i64() + lx, corner.1.to_i64() + y, ink)
+            sheet.canvas.dot(corner.0.to_i64() + rx, corner.1.to_i64() + y, ink)
+        }
+    }
+    Canvas.jpeg(sheet.canvas)?
+}
+
+pub fn summarize_track(track: SubjectTrack, track_path: str, sheet_path: Option<str>) -> TrackSummaryFacts {
+    let measured = track.samples.filter({ s => s.status is .Measured }).len()
+    let interpolated = track.samples.filter({ s => s.status is .Interpolated }).len()
+    let lost = track.samples.filter({ s => s.status is .Lost }).len()
+    let note = if lost > 0 {
+        "Inspect the verification sheet: $lost frame(s) are marked LOST. Run `track correct` with a sighting on a lost or drifted frame to refine the track."
+    } else {
+        "Inspect the verification sheet to confirm the yellow box stays on the intended subject before referencing this track in a shot."
+    }
+    TrackSummaryFacts {
+        track_path: track_path.clone()
+        name: track.name.clone()
+        recording: track.recording.clone()
+        backend: track.backend.clone()
+        start_frame: track.start_frame
+        end_frame: track.end_frame
+        total_frames: track.samples.len()
+        measured_frames: measured
+        interpolated_frames: interpolated
+        lost_frames: lost
+        measured_ranges: track.status_ranges(.Measured)
+        interpolated_ranges: track.status_ranges(.Interpolated)
+        lost_ranges: track.status_ranges(.Lost)
+        sightings: track.sightings.clone()
+        sheet_path: sheet_path.clone()
+        note
+    }
+}

@@ -28,6 +28,8 @@ priv struct ListedRecording {
     recorded_at: str
     recorded_colour: str
     seconds: u64
+    frames_per_second: f64
+    frame_count: u64
     /// The full-quality original is not here, so that a clip would be soft.
     only_proxy: bool
 }
@@ -35,10 +37,18 @@ priv struct ListedRecording {
 @derive(std.Json)
 priv struct FinishedClip { path: str, about: ClipNote }
 
-pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
-    if is_recording(asked.folder) { fail problem("${asked.folder} is one recording, not a folder. Look at it with inspect_sphere, or give the folder it is in") }
+pub fn recording_list(asked: RecordingList) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if is_recording(asked.folder) { fail problem("${asked.folder} is one recording, not a folder. Look at it with `recording inspect` or `recording scan`, or give the folder it is in") }
     let videos: Vec<str> = []
     let paths = recordings_in(asked.folder, mut videos)?
+    if asked.output_path is .Some(out) {
+        let protected: Vec<str> = [asked.folder.clone()]
+        for p in paths {
+            for r in recording_and_paired(p) { protected.push(r.clone()) }
+        }
+        for v in videos { protected.push(v.clone()) }
+        check_output_not_input(out, protected)?
+    }
     let finished_clips: Vec<FinishedClip> = []
     let other_videos: Vec<str> = []
     for path in videos {
@@ -52,10 +62,13 @@ pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs, std.sys.Process
     let recordings: Vec<ListedRecording> = []
     let unreadable: Vec<str> = []
     for path in shown {
-        let (overview, colour) = try {
+        let (overview, colour, fps, frames) = try {
             let overview = Overview.read(path)?
-            let colour = colour_of(path, overview.colour_mode)?
-            (overview, colour)
+            let probed = probe(path)?
+            let colour = RecordedColour.of(overview.colour_mode, if probed.streams.is_empty() { "" } else { probed.streams[0].color_transfer })
+            let fps = if probed.streams.is_empty() { 0.0 } else { match parse_frame_rate(probed.streams[0].r_frame_rate) { .Some(r) => hundredths(r.per_second()), .None => 0.0 } }
+            let frames = if probed.streams.is_empty() { 0 } else { std.num.parse_u64(probed.streams[0].nb_frames) ?? (overview.seconds.to_f64() * fps).round().to_u64() }
+            (overview, colour, fps, frames)
         } catch {
             problem => {
                 unreadable.push(problem.explained())
@@ -75,6 +88,8 @@ pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs, std.sys.Process
             recorded_at: overview.recorded_at
             recorded_colour: colour.name()
             seconds: overview.seconds
+            frames_per_second: fps
+            frame_count: frames
             only_proxy: path.ends_with(".lrv")
         })
     }
@@ -87,12 +102,12 @@ pub fn list_clips(asked: ListClips) -> Reply needs { std.sys.Fs, std.sys.Process
     }
     Reply {
         facts: std.json.encode(FolderFacts { recordings_found: paths.len(), recordings, unreadable, finished_clips, other_videos, note: std.text.join(notes, " ") })
-        picture: if shown.is_empty() { .None } else { .Some(Canvas.jpeg(sheet.canvas)?) }
+        pictures: if shown.is_empty() { [] } else { [Canvas.jpeg(sheet.canvas)?] }
     }
 }
 
 /// Every recording under a folder once, in the order of their names. Ordinary videos go into `videos`.
-priv fn recordings_in(folder: str, mut videos: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+pub fn recordings_in(folder: str, mut videos: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let entries = std.sys.Fs.list(folder) catch {
         std.sys.IoError { kind, .. } => fail problem("cannot look in $folder: $kind"),
     }

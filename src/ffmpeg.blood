@@ -32,18 +32,23 @@ priv fn last_line(text: str) -> str {
 /// The command that prints some frames, in order, each as the bytes of a `LensPictures`. Seeking to half a frame before the
 /// first cannot land on its neighbour.
 priv fn decode_command(clip: Clip, frames: [u64], lens_px: u64) -> std.sys.RawCommand needs { std.sys.Env } {
-    let on_video_hardware = clip.track_per_lens && std.os.target() is .MacOs
+    decode_selected(clip, frames, lens_px, chosen_frames(frames), false)
+}
+
+priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, scanning: bool) -> std.sys.RawCommand needs { std.sys.Env } {
+    let on_video_hardware = (clip.track_per_lens || scanning) && std.os.target() is .MacOs
     let args: Vec<str> = [ffmpeg_path(), "-nostdin", "-v", "error", "-filter_complex_threads", "1"]
     // The hardware decodes one picture at a time. More threads would only each hold on to one, 14 for each lens.
     if on_video_hardware { args.append_move(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld", "-threads", "1"]) }
     let first = frames[0]
     if first > 0 { args.append_move(["-ss", "${clip.time_of(first) - 0.5 * clip.time_of(1)}"]) }
     let front = clip.recording.front_track
-    let chosen = chosen_frames(frames)
     let filter = "[0:v:0]$chosen"
     if on_video_hardware {
         let fetch = "$chosen,hwdownload,format=${if clip.is_10_bit { "p010le" } else { "nv12" }}"
-        filter = "[0:v:$front]$fetch[front];[0:v:${1 - front}]$fetch[back];[front][back]hstack"
+        filter = if clip.track_per_lens {
+            "[0:v:$front]$fetch[front];[0:v:${1 - front}]$fetch[back];[front][back]hstack"
+        } else { "[0:v:0]$fetch" }
     } else if clip.track_per_lens {
         filter = "[0:v:$front]$chosen[front];[0:v:${1 - front}]$chosen[back];[front][back]hstack"
     }
@@ -100,9 +105,27 @@ priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_b
 pub linear struct FrameReader { priv ffmpeg: std.sys.ReadPipeChild, priv frame_bytes: u64, priv read_ahead: std.bytes.Bytes, priv coming: Vec<u64>, priv done: u64, priv frame_seconds: f64 }
 
 pub fn FrameReader.open(clip: Clip, wanted: [u64], lens_px: u64) -> FrameReader needs { std.sys.Process, std.sys.Env } fails { Problem } {
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
     let coming = handed_over(wanted)
-    let ffmpeg = std.sys.spawn_stdout_raw(decode_command(clip, coming, lens_px), options) catch {
+    let command = decode_command(clip, coming, lens_px)
+    FrameReader.start(clip, command, move coming, lens_px)?
+}
+
+/// One decoder for a scan of any length. Select before downloading or scaling. Only a single page
+/// sought in isolation needs an explicit list, as its first sample can be part way through a stride.
+pub fn FrameReader.scan(clip: Clip, frames: [u64], lens_px: u64, step: f64) -> FrameReader needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let last = frames[frames.len() - 1] - frames[0]
+    let filter = if last + 1 == frames.len() { "null" } else if frames.len() <= 48 {
+        chosen_frames(frames)
+    } else {
+        "select='eq(n,floor(selected_n*$step))+eq(n,$last)'"
+    }
+    let command = decode_selected(clip, frames, lens_px, filter, true)
+    FrameReader.start(clip, command, frames.to_vec(), lens_px)?
+}
+
+priv fn FrameReader.start(clip: Clip, command: std.sys.RawCommand, move coming: Vec<u64>, lens_px: u64) -> FrameReader needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let ffmpeg = std.sys.spawn_stdout_raw(command, options) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
     }
     FrameReader { ffmpeg, frame_bytes: lens_pictures_bytes(lens_px), read_ahead: std.bytes.Bytes.new(), coming, done: 0, frame_seconds: clip.time_of(1) }
@@ -153,6 +176,153 @@ pub linear struct VideoWriter { priv ffmpeg: std.sys.PipeChild, priv unfinished:
 
 /// Without this, water and leaves take three times as much. The loss only shows in stills, side by side.
 priv const MOST_BITS_PER_PIXEL: f64 = 0.35
+
+/// Builds an FFmpeg `atempo` filter chain for any positive playback speed (chaining `0.5` stages when `< 0.5`
+/// and `2.0` stages when `> 2.0` so pitch-preserving time-stretching stays within ffmpeg's valid bounds).
+pub fn atempo_chain(speed: f64) -> str {
+    let rem = speed.clamp(0.05, 64.0)
+    let stages: Vec<str> = []
+    while rem < 0.5 {
+        stages.push("atempo=0.5")
+        rem /= 0.5
+    }
+    while rem > 2.0 {
+        stages.push("atempo=2.0")
+        rem /= 2.0
+    }
+    stages.push("atempo=$rem")
+    std.text.join(stages, ",")
+}
+
+/// Checks whether a media file contains at least one audio stream.
+pub fn has_audio_stream(path: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let printed = run_tool(ffprobe_path(), [
+        "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", path.clone(),
+    ]) ?? return false
+    !printed.results.trim().is_empty()
+}
+
+/// Builds an exact-duration speed-matched audio filter graph for `resolved` (handling 1x, slow-mo, speed-up, and freezes).
+priv fn build_audio_filter(clip: Clip, resolved: ResolvedShot) -> str {
+    let exact_dur = resolved.duration_s()
+    if resolved.is_constant_realtime(clip) {
+        let t0 = resolved.source_time_at(0.0)
+        return "[1:a:0]atrim=start=$t0:duration=$exact_dur,asetpts=PTS-STARTPTS,apad=whole_dur=$exact_dur,atrim=duration=$exact_dur[aout]"
+    }
+    // Step frame-by-frame so freezes starting on ANY frame (not just 12-frame multiples) get exact silence
+    // without bleeding audio, while merging contiguous frames of matching speed to minimise atempo boundaries.
+    let total = resolved.spec.duration_frames
+    let frame_dt = resolved.output_time_s(1.0).max(1.0e-6)
+    let seg_starts: Vec<u64> = []
+    let seg_ends: Vec<u64> = []
+    let is_freeze: Vec<bool> = []
+    for f0 in 0..total {
+        let f1 = f0 + 1
+        let speed = (resolved.source_time_at(f1.to_f64()) - resolved.source_time_at(f0.to_f64())) / frame_dt
+        let frozen = speed < 0.01
+        if !seg_starts.is_empty() {
+            let prev = seg_starts.len() - 1
+            if is_freeze[prev] == frozen {
+                if frozen {
+                    seg_ends[prev] = f1
+                    continue
+                }
+                let p_dur = resolved.output_time_s((seg_ends[prev] - seg_starts[prev]).to_f64())
+                let p_speed = (resolved.source_time_at(seg_ends[prev].to_f64()) - resolved.source_time_at(seg_starts[prev].to_f64())) / p_dur.max(1.0e-6)
+                if (speed - p_speed).abs() < 0.06 {
+                    seg_ends[prev] = f1
+                    continue
+                }
+            }
+        }
+        seg_starts.push(f0)
+        seg_ends.push(f1)
+        is_freeze.push(frozen)
+    }
+    let count = seg_starts.len()
+    let real_audio_count: u64 = 0
+    for i in 0..count {
+        if !is_freeze[i] { real_audio_count += 1 }
+    }
+    let parts: Vec<str> = []
+    let labels: Vec<str> = []
+    if real_audio_count > 1 {
+        let splits: Vec<str> = ["[ain$i]" for i in 0..real_audio_count]
+        parts.push("[1:a:0]asplit=$real_audio_count${std.text.join(splits, "")}")
+    }
+    let real_idx: u64 = 0
+    for i in 0..count {
+        let a = seg_starts[i]
+        let b = seg_ends[i]
+        let out_dur = resolved.output_time_s((b - a).to_f64())
+        let t0 = resolved.source_time_at(a.to_f64())
+        let t1 = resolved.source_time_at(b.to_f64())
+        let speed = (t1 - t0) / out_dur.max(1.0e-6)
+        let lbl = "as$i"
+        if is_freeze[i] {
+            parts.push("aevalsrc=0:s=48000:c=stereo:d=$out_dur,aformat=sample_rates=48000:channel_layouts=stereo[$lbl]")
+        } else {
+            let in_lbl = if real_audio_count == 1 { "[1:a:0]" } else { "[ain$real_idx]" }
+            real_idx += 1
+            // Read slightly past t1 before atempo so its overlap-add window never shortchanges out_dur.
+            let padded_end = (t1 + 0.08 * speed.max(1.0)).min(clip.duration())
+            let safe_end = padded_end.max(t0 + 0.02)
+            parts.push("${in_lbl}atrim=start=$t0:end=$safe_end,asetpts=PTS-STARTPTS,${atempo_chain(speed)},aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=$out_dur,atrim=duration=$out_dur,asetpts=PTS-STARTPTS[$lbl]")
+        }
+        labels.push("[$lbl]")
+    }
+    if count == 1 {
+        return "${parts[0]};[as0]apad=whole_dur=$exact_dur,atrim=duration=$exact_dur,asetpts=PTS-STARTPTS[aout]"
+    }
+    "${std.text.join(parts, ";")};${std.text.join(labels, "")}concat=n=$count:v=0:a=1,apad=whole_dur=$exact_dur,atrim=duration=$exact_dur,asetpts=PTS-STARTPTS[aout]"
+}
+
+/// `.mp4` is H.264 for sharing; `.mov` is 10-bit ProRes 422 HQ for editing and grading.
+/// Supports exact rational frame rates, speed-matched audio, and optional metadata stripping.
+pub fn VideoWriter.create_for_shot(path: str, width: u64, height: u64, labels: Labels, clip: Clip, resolved: ResolvedShot, with_sound: bool) -> VideoWriter needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let fps = resolved.frame_rate.per_second()
+    let most_bits = (width * height).to_f64() * fps * MOST_BITS_PER_PIXEL
+    let audio_present = with_sound && has_audio_stream(clip.path)
+    let codec: Vec<str> = if path.ends_with(".mp4") {
+        let c: Vec<str> = ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-maxrate", "${most_bits.to_u64()}", "-bufsize", "${(2.0 * most_bits).to_u64()}", "-pix_fmt", "yuv420p"]
+        if audio_present { c.append_move(["-c:a", "aac", "-b:a", "192k"]) }
+        c.append_move(["-movflags", "+faststart", "-f", "mp4"])
+        c
+    } else if path.ends_with(".mov") {
+        let c: Vec<str> = ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"]
+        if audio_present { c.append_move(["-c:a", "pcm_s16le"]) }
+        c.append_move(["-movflags", "+write_colr", "-f", "mov"])
+        c
+    } else {
+        fail problem("`output_path` should end in .mov (10-bit ProRes, for editing) or .mp4 (H.264, for sharing), and $path does not")
+    }
+    if labels.timecode is .Some(timecode) && path.ends_with(".mov") { codec.append_move(["-timecode", timecode.clone()]) }
+    if labels.filmed is .Some(moment) { codec.append_move(["-metadata", "creation_time=${std.time.format_rfc3339(moment)}"]) }
+    if labels.comment is .Some(comment) { codec.append_move(["-metadata", "comment=$comment"]) }
+    make_folder_for(path)?
+    let rate = "${resolved.frame_rate.frames}/${resolved.frame_rate.seconds}"
+    let unfinished = "$path.part"
+    let vfilter = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,setparams=colorspace=bt709:range=tv${labels.colour_names}"
+    let args: Vec<str> = [
+        "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", "${width}x$height", "-r", rate, "-i", "pipe:0",
+    ]
+    if audio_present {
+        let audio_fg = build_audio_filter(clip, resolved)
+        args.append_move([
+            "-i", clip.path.clone(),
+            "-filter_complex", "[0:v:0]$vfilter[vout];$audio_fg",
+            "-map", "[vout]", "-map", "[aout]",
+        ])
+    } else {
+        args.append_move(["-map", "0:v:0", "-vf", vfilter])
+    }
+    args.append_move(move codec)
+    args.push(unfinished.clone())
+    let ffmpeg = std.sys.spawn_stdin(command(ffmpeg_path(), move args)) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
+    }
+    VideoWriter { ffmpeg, unfinished, finished: path.clone(), has_stopped: false }
+}
 
 /// `.mp4` is H.264 for sharing; `.mov` is 10-bit ProRes 422 HQ for editing and grading.
 pub fn VideoWriter.create(path: str, width: u64, height: u64, labels: Labels, clip: Clip, move_through: CameraPath, with_sound: bool, count: u64) -> VideoWriter needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {

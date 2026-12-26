@@ -14,7 +14,7 @@ priv fn handheld_minute(gyro_error: Vec3) -> (Recording, Vec<Quat>) {
     }
     let recording = Recording {
         camera: "test", recorded_at: "", colour_mode: "", calibration: [[], []], window_side: 1.0, cover_scale: 1.0, front_track: 0, readout_seconds: 0.0
-        motion, frame_times: [[0.0], [0.0]]
+        motion, frame_times: [[0.0], [0.0]], frame_exposures: [[0.005], [0.005]]
     }
     (recording, truth)
 }

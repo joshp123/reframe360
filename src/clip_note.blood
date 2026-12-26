@@ -1,5 +1,5 @@
-/// What a finished clip says about itself, in its comment field: its colour, the recording it came from, and the camera move
-/// that makes it again. Any program that reads video metadata shows it, and `list_clips` reads it back.
+/// What a finished clip says about itself in container metadata: colour profile, source recording,
+/// filming time, and the full editable `ShotSpec` (for v0.6+) or legacy `keyframes` (for v0.5).
 namespace reframe360
 
 @derive(std.Json)
@@ -15,10 +15,16 @@ pub struct ClipNote {
     pub seconds: f64
     pub width: u64
     pub height: u64
-    pub mode: Hold
-    pub follow_seconds: f64
-    pub shutter_angle: f64
-    pub keyframes: Vec<Keyframe>
+    /// `world`, `camera_heading` (or legacy `follow`), or `camera`.
+    @std.Json(rename: "mode")
+    pub mode_str: str = "world"
+    pub follow_seconds: f64 = 1.2
+    pub shutter_angle: f64 = 180.0
+    @std.Json(omit_empty: true)
+    pub keyframes: Vec<Keyframe> = []
+    @std.Json(omit_empty: true)
+    pub shot: Option<ShotSpec> = .None
+    pub is_preview: bool = false
 }
 
 priv const NOTE_STARTS: str = "{\"made_with\":\"reframe360 "
@@ -44,12 +50,12 @@ pub fn ClipNote.in_file(path: str) -> Option<ClipNote> needs { std.sys.Fs, std.s
     let video = report.streams[0]
     let seconds = std.num.parse_f64(video.duration) ?? 0.0
     let is_as_made = video.codec_name == note.codec
-        && video.width == note.width && video.height == note.height && (seconds - note.seconds).abs() < 0.02
+        && video.width == note.width && video.height == note.height && (seconds - note.seconds).abs() < 0.05
     if is_as_made { .Some(note) } else { .None }
 }
 
 /// Looks through the boxes of an MP4 or MOV file for the one that describes it, and in that for a note.
-priv fn note_in(file: [u8]) -> Option<ClipNote> {
+pub fn note_in(file: [u8]) -> Option<ClipNote> {
     let at: u64 = 0
     while at + 16 <= file.len() {
         let size = file.load_u32_be(at).to_u64()
@@ -57,11 +63,36 @@ priv fn note_in(file: [u8]) -> Option<ClipNote> {
         if size < 8 || size > file.len() - at { return .None }
         if file[at + 4..at + 8].eq("moov") {
             let starts = std.bytes.find(file, at, at + size, std.bytes.of_str(NOTE_STARTS))
-            let ends = std.bytes.find_byte(file, starts, at + size, 0)
+            if starts >= at + size { return .None }
+            // Find matching closing brace or NUL byte so embedded JSON decodes cleanly even without NUL termination.
+            let ends = find_json_end(file, starts, at + size)
             let note: ClipNote = std.json.decode_bytes(file[starts..ends]) ?? return .None
             return .Some(note)
         }
         at += size
     }
     .None
+}
+
+priv fn find_json_end(file: [u8], starts: u64, limit: u64) -> u64 {
+    let depth: i64 = 0
+    let in_str = false
+    let escape = false
+    let i = starts
+    while i < limit {
+        let b = file[i]
+        if b == 0 { return i }
+        if in_str {
+            if escape { escape = false } else if b == '\\' { escape = true } else if b == '"' { in_str = false }
+        } else {
+            if b == '"' { in_str = true }
+            else if b == '{' { depth += 1 }
+            else if b == '}' {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+        }
+        i += 1
+    }
+    limit
 }

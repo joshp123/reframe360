@@ -1,0 +1,109 @@
+/// Pluggable 16-bit optical-flow frame interpolation client for camera-coupled `< 1x` slow motion.
+///
+/// Discovers `REFRAME360_INTERPOLATOR` or a sibling `reframe360-vfi` binary beside `reframe360`.
+/// On platforms without an interpolator, returns `None` so callers fall back cleanly with an explicit warning.
+namespace reframe360
+
+pub linear struct VfiClient {
+    priv child: std.sys.IoChild
+    priv frame_bytes: u64
+    priv read_ahead: std.bytes.Bytes
+}
+
+/// Resolves the directory containing the running `reframe360` executable, including when invoked via `PATH`.
+pub fn resolve_executable_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let b = std.os.argv0_bytes() ?? return .None
+    let exe = std.text.from_utf8_lossy(b.view_of())
+    if exe.contains("/") {
+        if (try std.path.parent(exe)).ok() is .Some(dir) && !dir.is_empty() { return .Some(dir) }
+        return .None
+    }
+    let path_env = std.sys.Env.var("PATH") ?? return .None
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, exe)
+        if std.sys.Fs.exists(candidate) ?? false { return .Some(dir.clone()) }
+    }
+    .None
+}
+
+/// Locates an available frame interpolator binary, if one is installed.
+pub fn find_interpolator_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("REFRAME360_INTERPOLATOR") is .Some(path) && !path.trim().is_empty() {
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    }
+    if resolve_executable_dir() is .Some(dir) {
+        let sibling = std.path.join(dir, "reframe360-vfi")
+        if std.sys.Fs.exists(sibling) ?? false { return .Some(sibling) }
+    }
+    if std.sys.Env.var("DEVENV_STATE") is .Some(state) {
+        let candidate = std.path.join(state, "reframe360-vfi")
+        if std.sys.Fs.exists(candidate) ?? false { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Starts a persistent VFI helper process for `width x height` 16-bit RGB48 frames.
+pub fn VfiClient.open(program: str, width: u64, height: u64) -> VfiClient needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.Command { program: program.clone(), args: [], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    let opts = std.sys.SpawnOptions.piped()
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot start frame interpolator $program: $kind"),
+    }
+    // 9-byte header: width(u32 LE), height(u32 LE), mode(u8: 0 = random)
+    let header: Vec<u8> = []
+    push_u32_le(mut header, width.to_u32())
+    push_u32_le(mut header, height.to_u32())
+    header.push(0)
+    std.sys.IoChild.write_all(mut child, header) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.IoChild.abort(move child)
+            fail problem("frame interpolator $program rejected header: $kind")
+        },
+    }
+    VfiClient { child, frame_bytes: width * height * 6, read_ahead: std.bytes.Bytes.new() }
+}
+
+/// Interpolates between two sharp 16-bit RGB48 frames (`frame_a`, `frame_b`) at `phase` in `(0, 1)`.
+pub fn VfiClient.interpolate(mut client: VfiClient, phase: f64, frame_a: [u8], frame_b: [u8], mut out: std.bytes.Bytes) needs { std.sys.Process } fails { Problem } {
+    let p_bits = phase.to_f32().to_bits()
+    let phase_bytes: Vec<u8> = []
+    push_u32_le(mut phase_bytes, p_bits)
+    std.sys.IoChild.write_all(mut client.child, phase_bytes) catch {
+        std.sys.IoError { kind, .. } => fail problem("frame interpolator write failed: $kind"),
+    }
+    std.sys.IoChild.write_all(mut client.child, frame_a) catch {
+        std.sys.IoError { kind, .. } => fail problem("frame interpolator frame_a write failed: $kind"),
+    }
+    std.sys.IoChild.write_all(mut client.child, frame_b) catch {
+        std.sys.IoError { kind, .. } => fail problem("frame interpolator frame_b write failed: $kind"),
+    }
+    out.clear()
+    out.push_bytes(client.read_ahead.view_of())
+    while out.len() < client.frame_bytes {
+        let got = std.sys.IoChild.read_stdout_some(mut client.child, mut out) catch {
+            std.sys.IoError { kind, .. } => fail problem("frame interpolator read failed: $kind"),
+        }
+        if got == 0 {
+            let err_buf = std.bytes.Bytes.new()
+            let _ = try std.sys.IoChild.read_stderr_some(mut client.child, mut err_buf)
+            let reason = std.text.from_utf8_lossy(err_buf.view_of()).trim()
+            fail problem("frame interpolator exited early: ${if reason.is_empty() { "unexpected EOF" } else { reason }}")
+        }
+    }
+    client.read_ahead.clear()
+    client.read_ahead.push_bytes(out.view_range(client.frame_bytes, out.len()))
+    out.truncate(client.frame_bytes)
+}
+
+pub fn VfiClient.close(move client: VfiClient) needs { std.sys.Process } {
+    let VfiClient { child, frame_bytes: _, read_ahead: _ } = move client
+    let _ = try std.sys.IoChild.close(move child)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}

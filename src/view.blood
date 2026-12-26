@@ -1,50 +1,194 @@
-/// Which direction of the world each output pixel shows.
+/// Which direction of the world each output pixel shows, and where a world direction lands in the picture.
 namespace reframe360
+
+/// How the virtual lens maps directions onto a flat picture. Decoupled from field of view so impossible
+/// combinations (such as a 200-degree rectilinear lens) are caught before rendering.
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
+@std.Json(rename_all: "lowercase")
+pub enum Projection {
+    /// Straight lines stay straight. Valid horizontal FOV: 5 to 145 degrees.
+    Rectilinear
+    /// Keeps vertical lines straight while fitting ultra-wide horizontal views naturally. Valid FOV: 5 to 175 degrees.
+    Panini
+    /// Equidistant circular fisheye curvature without extreme corner stretch. Valid FOV: 5 to 220 degrees.
+    Fisheye
+    /// Conformal stereographic projection for ultra-wide views and little planets. Valid FOV: 5 to 340 degrees.
+    Stereographic
+}
+
+/// Checks that `horizontal_fov_deg` is physically valid for `projection`.
+pub fn Projection.validate_fov(projection: Projection, horizontal_fov_deg: f64) fails { Problem } {
+    if !(horizontal_fov_deg >= 5.0) {
+        fail problem("horizontal_fov_deg ${horizontal_fov_deg} is below the minimum of 5 degrees")
+    }
+    let (limit, hint): (f64, str) = match projection {
+        .Rectilinear => (145.0, "use `panini` (up to 175), `fisheye` (up to 220), or `stereographic` (up to 340) for wider views"),
+        .Panini => (175.0, "use `fisheye` (up to 220) or `stereographic` (up to 340) for wider views"),
+        .Fisheye => (220.0, "use `stereographic` (up to 340) for wider views"),
+        .Stereographic => (340.0, "340 degrees is the widest supported field of view"),
+    }
+    if horizontal_fov_deg > limit {
+        fail problem("horizontal_fov_deg ${horizontal_fov_deg} exceeds the ${limit}-degree limit for `projection: ${projection_name(projection)}`: $hint")
+    }
+}
+
+pub fn projection_name(projection: Projection) -> str {
+    match projection {
+        .Rectilinear => "rectilinear",
+        .Panini => "panini",
+        .Fisheye => "fisheye",
+        .Stereographic => "stereographic",
+    }
+}
 
 @derive(Copy)
 pub enum View {
     /// Through the virtual camera.
-    Camera { world_from_view: Mat3, centre_x: f64, centre_y: f64, focal: f64, curve: f64 }
-    /// The whole sphere as a map: yaw -180 to 180 from left to right, straight up at the top.
-    Sphere { width: f64, height: f64 }
+    Camera {
+        world_from_view: Mat3
+        centre_x: f64
+        centre_y: f64
+        focal: f64
+        projection: Projection
+    }
+    /// The whole sphere as an equirectangular map: yaw -180 to 180 from left to right (shifted by `center_yaw_deg`), straight up at the top.
+    Sphere { width: f64, height: f64, center_yaw_deg: f64 = 0.0 }
+    /// A horizontal band of the sphere between `pitch_min_deg` (bottom) and `pitch_max_deg` (top),
+    /// centred on `center_yaw_deg` (default 0), dropping wasted sky and ground poles to double detail along the horizon.
+    HorizonBand { width: f64, height: f64, pitch_min_deg: f64, pitch_max_deg: f64, center_yaw_deg: f64 = 0.0 }
 }
 
-/// Up to 100° the view is flat, like a normal lens. Beyond, straight lines bend gradually, until from 200° it is the
-/// stereographic view that makes little planets; a flat view would stretch to nothing at 180°.
+/// Builds a virtual camera view. Pitch is unconstrained so over-the-top camera tilts pass smoothly through ±90°.
 pub fn View.through_camera(aim: Aim, width: u64, height: u64) -> View {
-    let curve = 1.0 + ((aim.fov - 100.0) / 100.0).clamp(0.0, 1.0)
     let turned = Quat.about_y(radians(aim.yaw)).after(Quat.about_x(radians(aim.pitch))).after(Quat.about_z(radians(aim.roll)))
+    let half_fov = radians(aim.fov) * 0.5
+    let half_w = width.to_f64() * 0.5
+    let focal = match aim.projection {
+        .Rectilinear => half_w / half_fov.tan(),
+        .Panini => half_w / panini_across(half_fov),
+        .Fisheye => half_w / half_fov,
+        .Stereographic => half_w / (2.0 * (half_fov * 0.5).tan()),
+    }
     .Camera {
         world_from_view: turned.matrix()
         centre_x: (width.to_f64() - 1.0) * 0.5
         centre_y: (height.to_f64() - 1.0) * 0.5
-        focal: width.to_f64() * 0.5 / (curve * (radians(aim.fov) * 0.5 / curve).tan())
-        curve
+        focal
+        projection: aim.projection
     }
 }
 
-/// How finely the middle of the picture shows the world.
+/// Horizontal projection coordinate of a Panini cylinder for azimuth `sideways` in radians.
+priv fn panini_across(sideways: f64) -> f64 { 2.0 * sideways.sin() / (1.0 + sideways.cos()).max(1.0e-9) }
+
+/// How finely the middle of the picture shows the world, in pixels per degree.
 pub fn View.pixels_per_degree(view: View) -> f64 {
     match view {
         .Camera { focal, .. } => focal * PI / 180.0,
         .Sphere { width, .. } => width / 360.0,
+        .HorizonBand { width, .. } => width / 360.0,
     }
 }
 
 pub fn View.direction(view: View, x: f64, y: f64) -> Vec3 {
     match view {
-        .Camera { world_from_view, centre_x, centre_y, focal, curve } => {
+        .Camera { world_from_view, centre_x, centre_y, focal, projection } => {
             let right = x - centre_x
             let down = y - centre_y
-            let from_centre = right.hypot(down).max(1.0e-9)
-            let angle = curve * std.f64.atan2(from_centre, curve * focal)
-            let sideways = angle.sin() / from_centre
-            world_from_view.apply(Vec3 { x: right * sideways, y: down * sideways, z: angle.cos() })
+            let seen = match projection {
+                .Rectilinear => Vec3 { x: right, y: down, z: focal }.normalized(),
+                .Panini => {
+                    let turned = 2.0 * std.f64.atan2(right, 2.0 * focal)
+                    let cos_t = turned.cos()
+                    let lowered = std.f64.atan2(down * (1.0 + cos_t), 2.0 * focal)
+                    Vec3 { x: turned.sin() * lowered.cos(), y: lowered.sin(), z: cos_t * lowered.cos() }
+                },
+                .Fisheye => {
+                    let from_centre = right.hypot(down)
+                    if from_centre < 1.0e-9 {
+                        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+                    } else {
+                        let angle = (from_centre / focal).min(PI)
+                        let sideways = angle.sin() / from_centre
+                        Vec3 { x: right * sideways, y: down * sideways, z: angle.cos() }
+                    }
+                },
+                .Stereographic => {
+                    let from_centre = right.hypot(down)
+                    if from_centre < 1.0e-9 {
+                        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+                    } else {
+                        let angle = 2.0 * std.f64.atan2(from_centre, 2.0 * focal)
+                        let sideways = angle.sin() / from_centre
+                        Vec3 { x: right * sideways, y: down * sideways, z: angle.cos() }
+                    }
+                },
+            }
+            world_from_view.apply(seen)
         },
-        .Sphere { width, height } => {
-            let yaw = (x / width * 2.0 - 1.0) * PI
+        .Sphere { width, height, center_yaw_deg } => {
+            let yaw = (x / width * 2.0 - 1.0) * PI + radians(center_yaw_deg)
             let pitch = (0.5 - y / height) * PI
             Vec3 { x: pitch.cos() * yaw.sin(), y: -pitch.sin(), z: pitch.cos() * yaw.cos() }
+        },
+        .HorizonBand { width, height, pitch_min_deg, pitch_max_deg, center_yaw_deg } => {
+            let yaw = (x / width * 2.0 - 1.0) * PI + radians(center_yaw_deg)
+            let pitch = radians(pitch_max_deg - (y / height) * (pitch_max_deg - pitch_min_deg))
+            Vec3 { x: pitch.cos() * yaw.sin(), y: -pitch.sin(), z: pitch.cos() * yaw.cos() }
+        },
+    }
+}
+
+/// Where a direction of the world falls in the picture: the exact inverse of `View.direction`.
+/// Returns `None` if the direction lies behind the projection's valid hemisphere/horizon.
+pub fn View.position(view: View, direction: Vec3) -> Option<(f64, f64)> {
+    match view {
+        .Camera { world_from_view, centre_x, centre_y, focal, projection } => {
+            let d = direction.normalized()
+            // Transpose of orthogonal rotation matrix world_from_view = view_from_world.
+            let seen = Vec3 {
+                x: world_from_view.x.x * d.x + world_from_view.y.x * d.y + world_from_view.z.x * d.z
+                y: world_from_view.x.y * d.x + world_from_view.y.y * d.y + world_from_view.z.y * d.z
+                z: world_from_view.x.z * d.x + world_from_view.y.z * d.y + world_from_view.z.z * d.z
+            }
+            match projection {
+                .Rectilinear => {
+                    if seen.z <= 1.0e-5 { return .None }
+                    .Some((centre_x + focal * seen.x / seen.z, centre_y + focal * seen.y / seen.z))
+                },
+                .Panini => {
+                    let horiz = seen.x.hypot(seen.z)
+                    if horiz < 1.0e-9 { return .None }
+                    let turned = std.f64.atan2(seen.x, seen.z)
+                    if turned.abs() >= PI * 0.96 { return .None }
+                    let denom = (1.0 + turned.cos()).max(1.0e-9)
+                    let rx = panini_across(turned) * focal
+                    let ry = 2.0 * focal * seen.y / (horiz * denom)
+                    .Some((centre_x + rx, centre_y + ry))
+                },
+                .Fisheye => {
+                    let aside = seen.x.hypot(seen.y)
+                    let angle = std.f64.atan2(aside, seen.z)
+                    if angle >= PI * 0.99 { return .None }
+                    let scale = if aside < 1.0e-9 { 0.0 } else { focal * angle / aside }
+                    .Some((centre_x + seen.x * scale, centre_y + seen.y * scale))
+                },
+                .Stereographic => {
+                    let aside = seen.x.hypot(seen.y)
+                    let angle = std.f64.atan2(aside, seen.z)
+                    if angle >= PI * 0.98 { return .None }
+                    let scale = if aside < 1.0e-9 { 0.0 } else { 2.0 * focal * (angle * 0.5).tan() / aside }
+                    .Some((centre_x + seen.x * scale, centre_y + seen.y * scale))
+                },
+            }
+        },
+        .Sphere { width, height, center_yaw_deg: _ } => .Some(place_on_sphere(direction, width, height)),
+        .HorizonBand { width, height, pitch_min_deg, pitch_max_deg, center_yaw_deg: _ } => {
+            let pitch_deg = degrees((-direction.normalized().y).clamp(-1.0, 1.0).asin())
+            if pitch_deg < pitch_min_deg || pitch_deg > pitch_max_deg { return .None }
+            let x = (heading_of(direction) / PI + 1.0) * 0.5 * width
+            let y = (pitch_max_deg - pitch_deg) / (pitch_max_deg - pitch_min_deg) * height
+            .Some((x, y))
         },
     }
 }
@@ -53,4 +197,15 @@ pub fn View.direction(view: View, x: f64, y: f64) -> Vec3 {
 pub fn place_on_sphere(direction: Vec3, width: f64, height: f64) -> (f64, f64) {
     let pitch = (-direction.y).clamp(-1.0, 1.0).asin()
     ((heading_of(direction) / PI + 1.0) * 0.5 * width, (0.5 - pitch / PI) * height)
+}
+
+/// Converts a world unit direction vector into `(yaw_deg, pitch_deg)` where yaw is compass right, pitch is above horizon.
+pub fn yaw_pitch_of(direction: Vec3) -> (f64, f64) {
+    let d = direction.normalized()
+    (degrees(heading_of(d)), degrees((-d.y).clamp(-1.0, 1.0).asin()))
+}
+
+/// Unit world direction from `(yaw_deg, pitch_deg)`.
+pub fn direction_from_yaw_pitch(yaw_deg: f64, pitch_deg: f64) -> Vec3 {
+    Quat.about_y(radians(yaw_deg)).after(Quat.about_x(radians(pitch_deg))).apply(FORWARD)
 }

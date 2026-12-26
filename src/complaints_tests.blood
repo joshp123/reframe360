@@ -44,3 +44,17 @@ test "a complaint on the command line is found wherever it stands, and shows no 
     let complaint = Complaint.in_command(["reframe-clip", "a.insv", "--grade", "wedding.cube", "--width", "1080", "--complaints", "too dark"]).get()?
     assert complaint.arguments_in_public == "[path] --grade [path] --width 1080"
 }
+
+test "complaint links scrub json filenames, dates, track names, --name= syntax, and directories containing spaces" {
+    provide { std.sys.Host } {
+        let call = "{\"shot\":\"/Volumes/External Drive/2025-04-12-trip/highway_sign.shot.json\",\"name\":\"van_2025_04_12\",\"complaints\":\"Failed on 2025-04-12 with van_2025_04_12 and `My Trip Folder/highway_sign.shot.json` and rel/secret dir/file.json inside /Volumes/External Drive/2025-04-12-trip/out.mov\"}"
+        let complaint = Complaint.in_call("track_create", call).get()?
+        let link = issue_for(complaint, .Some("follow track `loaded_secret_name` cannot open rel/secret dir/file.json: missing"))
+        for secret in ["External", "highway_sign", "2025-04-12", "2025_04_12", "van_", "loaded_secret_name", "secret", "My+Trip", "trip", "out.mov"] {
+            assert !link.contains(secret)
+        }
+        let cli_c = Complaint.in_command(["track-create", "a.insv", "--name=private_label_2025", "--complaints=broke"]).get()?
+        let cli_link = issue_for(cli_c, .Some("follow track `private_label_2025` failed"))
+        assert !cli_link.contains("private_label")
+    }
+}

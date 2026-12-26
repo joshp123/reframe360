@@ -1,109 +1,135 @@
-/// The tools that show an agent what surrounds the camera, and what a camera move would look like.
+/// Detailed frame inspection of a single raw 360 recording (`recording inspect`): full sphere with
+/// yaw/pitch grid and red dual-lens stitch seam, OR directional camera crop, plus shift-left IMU diagnostics
+/// (swings, raw camera-shake blur spikes, and low-gravity-trust intervals).
 namespace reframe360
 
 priv const MOST_MOMENTS: u64 = 18
-priv const MOST_FRAMES: u64 = 24
 
 @derive(std.Json)
-priv struct SphereFacts {
+priv struct RecordingInspectFacts {
     looked_at: str
     camera: str
     recorded_colour: str
     seconds: f64
+    frame_count: u64
     frames_per_second: f64
-    shown_at: Vec<f64>
+    shown_frames: Vec<u64>
+    shown_at_s: Vec<f64>
     swings: Vec<Swing>
+    raw_blur_spikes: Vec<BlurSpike>
+    low_gravity_trust_ranges: Vec<LowGravityRange>
 }
 
-pub fn inspect_sphere(asked: InspectSphere) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let path: Option<CameraPath> = if asked.keyframes.list.is_empty() { .None } else { .Some(CameraPath.through(asked.keyframes.list)?) }
+pub fn recording_inspect(asked: RecordingInspect) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let protected = recording_and_paired(asked.input_path)
+    if asked.shot is .Some(s) { protected.push(s.clone()) }
+    if asked.output_path is .Some(out) { check_output_not_input(out, protected)? }
     check_size(asked.width, asked.height)?
-    let looked_at = proxy_beside(asked.input_path)
-    let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, .Rec709)?
-    let clip = shot.clip
-    let start = asked.start ?? match path { .Some(planned) => planned.moment(0.0), .None => 0.0 }
-    let end = std.num.min(asked.end ?? match path { .Some(planned) => planned.moment(planned.seconds()), .None => clip.duration() }, clip.duration())
-    let frames = if asked.times.is_empty() {
-        if start > end { fail problem("`start` (${hundredths(start)} s) comes after `end` (${hundredths(end)} s)") }
-        spread(clip.frame_at(start)?, clip.frame_at(end)?, asked.count)
+    if asked.yaw is .Some(_) {
+        Projection.validate_fov(asked.projection, asked.fov)?
+    }
+    let looked_at = if asked.original {
+        let orig = original_beside(asked.input_path)
+        if orig.ends_with(".lrv") { fail problem("no .insv original beside ${asked.input_path}; omit `original` to inspect the proxy") }
+        orig
     } else {
+        proxy_beside(asked.input_path)
+    }
+    let shot = Shot.open_with_options(looked_at, asked.reference_frame, asked.heading_smoothing_s, HorizonOffset {}, asked.lens_profile, .Rec709)?
+    let clip = shot.clip
+    let resolved_opt: Option<ResolvedShot> = match asked.shot {
+        .Some(s) => {
+            let loaded_spec = load_shot_spec(s)?
+            if asked.output_path is .Some(out) {
+                check_output_not_input(out, shot_referenced_inputs(s, loaded_spec, ""))?
+            }
+            .Some(ResolvedShot.compile(loaded_spec, clip.frame_rate)?)
+        },
+        .None => .None,
+    }
+    let start = asked.start ?? match resolved_opt { .Some(r) => r.source_time_at(0.0), .None => 0.0 }
+    let end = std.num.min(asked.end ?? match resolved_opt { .Some(r) => r.source_time_at((r.spec.duration_frames - 1).to_f64()), .None => clip.duration() }, clip.duration())
+    let frames = if !asked.frames.is_empty() {
+        for f in asked.frames {
+            if f >= clip.frame_count { fail problem("frame $f is outside 0..${clip.frame_count - 1}") }
+        }
+        asked.frames.clone()
+    } else if !asked.times.is_empty() {
         let chosen: Vec<u64> = []
         for time in asked.times { chosen.push(clip.frame_at(time)?) }
         chosen
+    } else {
+        if start > end { fail problem("`start` (${hundredths(start)} s) comes after `end` (${hundredths(end)} s)") }
+        spread(clip.frame_at(start)?, clip.frame_at(end)?, asked.count)
     }
     if frames.is_empty() || frames.len() > MOST_MOMENTS { fail problem("ask for 1 to $MOST_MOMENTS moments at a time") }
-    let sheet = Sheet.new(frames.len(), 1, 2, 1)
-    let view = View.Sphere { width: sheet.tile_width.to_f64(), height: sheet.tile_height.to_f64() }
+
+    let is_regional = asked.yaw is .Some(_)
+    let sheet = if is_regional { Sheet.new(frames.len(), 1, asked.width, asked.height) } else { Sheet.new(frames.len(), 1, 2, 1) }
+    let view = if asked.yaw is .Some(yaw) {
+        View.through_camera(Aim { yaw, pitch: asked.pitch, roll: 0.0, fov: asked.fov, projection: asked.projection }, sheet.tile_width, sheet.tile_height)
+    } else {
+        View.Sphere { width: sheet.tile_width.to_f64(), height: sheet.tile_height.to_f64() }
+    }
     let stills = shot.stills([Exposure { frame, views: [view] } for frame in frames], sheet.tile_width, sheet.tile_height)?
     for i in 0..frames.len() {
         let exposed_at = clip.exposed_at(0, frames[i])
         let turning = clip.recording.fastest_turn(exposed_at - 0.05, exposed_at + 0.05)
-        sheet.put(i, stills[i], "${hundredths(clip.time_of(frames[i]))}s   camera turning ${turning.round().to_i64()} deg/s")
-        draw_grid(mut sheet, i)
-        draw_lens_seam(mut sheet, i, shot.track.at(exposed_at))
-        if path is .Some(planned) { draw_framing(mut sheet, i, planned.aim(planned.time_of_moment(clip.time_of(frames[i]))), asked.width, asked.height) }
+        sheet.put(i, stills[i], "f${frames[i]} ${hundredths(clip.time_of(frames[i]))}s   ${turning.round().to_i64()} deg/s")
+        if !is_regional {
+            draw_grid(mut sheet, i)
+            draw_lens_seam(mut sheet, i, shot.track.at(exposed_at))
+            if resolved_opt is .Some(r) {
+                // Find the output frame nearest this source frame and draw its yellow framing outline.
+                let best_out = find_output_frame_for_source_time(r, clip.time_of(frames[i]))
+                draw_framing(mut sheet, i, r.aim_at(best_out), r.spec.width, r.spec.height)
+            }
+        }
     }
-    let facts = SphereFacts {
+    let min_f = frames[0]
+    let max_f = frames[0]
+    for f in frames {
+        if f < min_f { min_f = f }
+        if f > max_f { max_f = f }
+    }
+    let range_start = if !asked.frames.is_empty() || !asked.times.is_empty() {
+        (clip.time_of(min_f) - 1.0).max(0.0)
+    } else {
+        clip.time_of(min_f).min(start)
+    }
+    let range_end = if !asked.frames.is_empty() || !asked.times.is_empty() {
+        (clip.time_of(max_f) + 1.0).min(clip.duration())
+    } else {
+        clip.time_of(max_f).max(end)
+    }
+    let facts = RecordingInspectFacts {
         looked_at
         camera: clip.recording.camera.clone()
         recorded_colour: clip.colour.name()
         seconds: hundredths(clip.duration())
+        frame_count: clip.frame_count
         frames_per_second: hundredths(clip.frame_rate.per_second())
-        shown_at: [hundredths(clip.time_of(frame)) for frame in frames]
-        swings: swings(clip, start, end)
+        shown_frames: frames.clone()
+        shown_at_s: [hundredths(clip.time_of(frame)) for frame in frames]
+        swings: swings(clip, range_start, range_end)
+        raw_blur_spikes: raw_blur_spikes(clip, range_start, range_end, asked.width, asked.fov)
+        low_gravity_trust_ranges: shot.track.low_gravity_trust_ranges(clip, range_start, range_end)
     }
-    Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
+    Reply { facts: std.json.encode(facts), pictures: [Canvas.jpeg(sheet.canvas)?] }
 }
 
-@derive(std.Json)
-priv struct PreviewFacts {
-    looked_at: str
-    clip_seconds: f64
-    fastest_pan: FastestPan
-    swings: Vec<Swing>
-}
-
-pub fn preview_reframe(asked: PreviewReframe) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let path = CameraPath.through(asked.keyframes.list)?
-    let looked_at = proxy_beside(asked.input_path)
-    let shot = Shot.open(looked_at, asked.mode, asked.follow_seconds, .Rec709)?
-    let clip = shot.clip
-    check_move(shot, path)?
-    if asked.count == 0 || asked.count > MOST_FRAMES { fail problem("ask for 1 to $MOST_FRAMES frames at a time") }
-    check_size(asked.width, asked.height)?
-    check_shutter(asked.shutter_angle)?
-    let pictures = if asked.times.is_empty() { spread(0, shot.length(path) - 1, asked.count) } else { pictures_at(shot, path, asked.times)? }
-    let sheet = Sheet.new(pictures.len(), 1, asked.width, asked.height)
-    let shown: Vec<Exposure> = []
-    for picture in pictures {
-        let exposures = shot.exposures(path, picture, asked.shutter_angle, sheet.tile_width, sheet.tile_height)
-        shown.push(exposures[exposures.len() / 2].clone())
+priv fn find_output_frame_for_source_time(resolved: ResolvedShot, target_s: f64) -> f64 {
+    let lo: f64 = 0.0
+    let hi = (resolved.spec.duration_frames - 1).to_f64().max(0.0)
+    for _ in 0..32 {
+        let mid = (lo + hi) * 0.5
+        if resolved.source_time_at(mid) < target_s { lo = mid } else { hi = mid }
     }
-    let stills = shot.stills(shown, sheet.tile_width, sheet.tile_height)?
-    for i in 0..pictures.len() {
-        let time = clip.time_of(pictures[i])
-        let aim = path.aim(time)
-        sheet.put(i, stills[i], "${hundredths(time)}s t=${hundredths(clip.time_of(shown[i].frame))} yaw ${aim.yaw.round().to_i64()} pitch ${aim.pitch.round().to_i64()} fov ${aim.fov.round().to_i64()}")
-    }
-    let facts = PreviewFacts {
-        looked_at
-        clip_seconds: hundredths(clip.time_of(shot.length(path)))
-        fastest_pan: fastest_pan(shot, path)
-        swings: swings(clip, path.moment(0.0), path.moment(path.seconds()))
-    }
-    Reply { facts: std.json.encode(facts), picture: .Some(Canvas.jpeg(sheet.canvas)?) }
-}
-
-priv fn pictures_at(shot: Shot, path: CameraPath, times: [f64]) -> Vec<u64> fails { Problem } {
-    if times.len() > MOST_FRAMES { fail problem("ask for 1 to $MOST_FRAMES frames at a time") }
-    for time in times {
-        if !(time >= 0.0 && time <= path.seconds()) { fail problem("`times` count from the start of the clip, which lasts ${hundredths(path.seconds())} s: it has nothing at $time s") }
-    }
-    [std.num.min((time * shot.clip.frame_rate.per_second()).round().to_u64(), shot.length(path) - 1) for time in times]
+    hi
 }
 
 /// Evenly spread from the first frame to the last, both included; each frame once.
-priv fn spread(first: u64, last: u64, most: u64) -> Vec<u64> {
+pub fn spread(first: u64, last: u64, most: u64) -> Vec<u64> {
     let count = std.num.min(most, last - first + 1)
     if count == 1 { return [(first + last) / 2] }
     [first + (last - first) * i / (count - 1) for i in 0..count]
@@ -134,8 +160,7 @@ priv fn draw_grid(mut sheet: Sheet, tile: u64) {
     }
 }
 
-/// Red dots where one lens hands over to the other, turned the way the camera was. Things close to the camera can look
-/// broken there.
+/// Red dots where one lens hands over to the other, turned the way the camera was.
 priv fn draw_lens_seam(mut sheet: Sheet, tile: u64, world_from_camera: Quat) {
     for i in 0..180 {
         let around = radians(i.to_f64() * 2.0)

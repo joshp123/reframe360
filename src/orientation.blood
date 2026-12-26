@@ -7,14 +7,42 @@ namespace reframe360
 
 /// What the picture holds on to.
 @derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
-@std.Json(rename_all: "lowercase")
+@std.Json(rename_all: "snake_case")
 pub enum Hold {
-    /// Level horizon, fixed compass direction.
+    /// Level horizon, fixed compass direction (FlowState + Direction Lock).
     World
-    /// Level horizon, turning smoothly with the camera.
-    Follow
-    /// Nothing: the picture moves with the camera.
+    /// Level horizon, turning smoothly with the camera's heading.
+    CameraHeading
+    /// Unstabilised: moves rigidly with the camera body.
     Camera
+}
+
+pub fn hold_name(hold: Hold) -> str {
+    match hold {
+        .World => "world",
+        .CameraHeading => "camera_heading",
+        .Camera => "camera",
+    }
+}
+
+/// Optional manual horizon correction applied on top of IMU levelling, in degrees.
+@derive(Copy, std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct HorizonOffset {
+    /// Pitch trim in degrees (positive tilts horizon down / lifts gaze).
+    pub pitch_deg: f64 = 0.0
+    /// Roll trim in degrees clockwise.
+    pub roll_deg: f64 = 0.0
+}
+
+/// A recording interval where accelerometer gravity trust fell below threshold, risking horizon wobble.
+@derive(std.Json)
+pub struct LowGravityRange {
+    pub from_source_frame: u64
+    pub to_source_frame: u64
+    pub from_s: f64
+    pub to_s: f64
+    pub min_trust: f64
 }
 
 priv const UP: Vec3 = Vec3 { x: 0.0, y: -1.0, z: 0.0 }
@@ -33,6 +61,10 @@ pub struct OrientationTrack {
     priv world_from_camera: Vec<Quat>
     /// The heading the picture is held to, for each `GRAVITY_STEP_SECONDS`: a single one when it never turns.
     priv held_headings: Vec<f64>
+    /// Gravity trust per `GRAVITY_STEP_SECONDS` step (0..1), for shift-left horizon-drift reporting.
+    priv step_trust: Vec<f64>
+    /// Optional manual horizon offset applied after levelling.
+    priv horizon_offset: Quat
 }
 
 /// One `GRAVITY_STEP_SECONDS` of the recording, averaged.
@@ -55,18 +87,60 @@ priv const MOTIONLESS_SPREAD: f64 = 0.0026
 
 /// Yaw 0 is the direction the front lens faces in the first video frame.
 pub fn OrientationTrack.solve(recording: Recording, hold: Hold, follow_seconds: f64) -> OrientationTrack {
-    if hold is .Camera { return OrientationTrack { times: [0.0], world_from_camera: [NO_ROTATION], held_headings: [0.0] } }
+    OrientationTrack.solve_with_offset(recording, hold, follow_seconds, HorizonOffset {})
+}
+
+pub fn OrientationTrack.solve_with_offset(recording: Recording, hold: Hold, follow_seconds: f64, offset: HorizonOffset) -> OrientationTrack {
+    let offset_q = Quat.about_x(radians(offset.pitch_deg)).after(Quat.about_z(radians(offset.roll_deg)))
+    if hold is .Camera {
+        return OrientationTrack { times: [0.0], world_from_camera: [NO_ROTATION], held_headings: [0.0], step_trust: [1.0], horizon_offset: offset_q }
+    }
     let motion = recording.motion.view_of()
     let gyro_error = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     for _ in 0..2 { gyro_error = gyro_error.plus(gyro_error_left(slow_steps(motion, integrate_gyro(motion, gyro_error)), gyro_error)) }
     let rotations = integrate_gyro(motion, gyro_error)
     let times = [sample.time for sample in motion]
-    level(mut rotations, times, slow_steps(motion, rotations))
+    let steps = slow_steps(motion, rotations)
+    let step_trust = [step.trust() for step in steps]
+    level(mut rotations, times, steps)
     let first_frame = if recording.frame_times[0].len() > 0 { recording.frame_times[0][0] } else { 0.0 }
-    let track = OrientationTrack { times, world_from_camera: rotations, held_headings: [0.0] }
+    let track = OrientationTrack { times, world_from_camera: rotations, held_headings: [0.0], step_trust, horizon_offset: offset_q }
     let starting_heading: Vec<f64> = [heading_of(track.at(first_frame).apply(FORWARD))]
-    track.held_headings = if hold is .Follow { track.followed_headings(follow_seconds) } else { starting_heading }
+    track.held_headings = if hold is .CameraHeading { track.followed_headings(follow_seconds) } else { starting_heading }
     track
+}
+
+/// Intervals in `[start_s, end_s]` where gravity trust stays below 0.15 for at least 0.3 seconds.
+pub fn OrientationTrack.low_gravity_trust_ranges(track: OrientationTrack, clip: Clip, start_s: f64, end_s: f64) -> Vec<LowGravityRange> {
+    let ranges: Vec<LowGravityRange> = []
+    if track.step_trust.len() <= 1 || track.times.is_empty() { return ranges }
+    let origin = clip.exposed_at(0, 0) - track.times[0]
+    let step_start = ((start_s + origin) / GRAVITY_STEP_SECONDS).floor().max(0.0).to_u64()
+    let step_end = std.num.min(((end_s + origin) / GRAVITY_STEP_SECONDS).ceil().max(0.0).to_u64(), track.step_trust.len())
+    let i = step_start
+    while i < step_end {
+        if track.step_trust[i] >= 0.15 { i += 1; continue }
+        let run_start = i
+        let min_trust = track.step_trust[i]
+        while i < step_end && track.step_trust[i] < 0.15 {
+            min_trust = min_trust.min(track.step_trust[i])
+            i += 1
+        }
+        if i - run_start >= 3 {
+            let from_s = ((run_start.to_f64() * GRAVITY_STEP_SECONDS) - origin).max(start_s)
+            let to_s = ((i.to_f64() * GRAVITY_STEP_SECONDS) - origin).min(end_s)
+            if to_s > from_s {
+                ranges.push(LowGravityRange {
+                    from_source_frame: clip.nearest_frame(from_s)
+                    to_source_frame: clip.nearest_frame(to_s)
+                    from_s: hundredths(from_s)
+                    to_s: hundredths(to_s)
+                    min_trust: hundredths(min_trust)
+                })
+            }
+        }
+    }
+    ranges
 }
 
 /// How the camera is turned at a moment of its clock, seen from the heading the picture is held to.
@@ -81,7 +155,7 @@ pub fn OrientationTrack.at(track: OrientationTrack, time: f64) -> Quat {
         let step = track.times[after] - track.times[before]
         track.world_from_camera[before].mix(track.world_from_camera[after], (time - track.times[before]) / step)
     }
-    Quat.about_y(-track.held_heading(time)).after(turned)
+    track.horizon_offset.after(Quat.about_y(-track.held_heading(time)).after(turned))
 }
 
 /// The heading the picture is held to at a moment of the camera's clock, in radians.

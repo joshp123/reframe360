@@ -1,15 +1,8 @@
-/// The tool that renders a shot.
+/// Shared validation helpers and timing utilities for camera shots.
 namespace reframe360
 
-/// Checks that a move lasts, and that the clip has every moment it shows.
-pub fn check_move(shot: Shot, path: CameraPath) fails { Problem } {
-    if shot.length(path) == 0 { fail problem("the clip would last no time: it runs from the first keyframe to the last, so give at least two, some way apart") }
-    let _ = shot.clip.frame_at(path.moment(0.0))?
-    let _ = shot.clip.frame_at(path.moment(path.seconds()))?
-}
-
 pub fn check_shutter(shutter_angle: f64) fails { Problem } {
-    if !(shutter_angle >= 0.0 && shutter_angle <= 360.0) { fail problem("`shutter_angle` should be from 0 to 360") }
+    if !(shutter_angle >= 0.0 && shutter_angle <= 360.0) { fail problem("`virtual_shutter_angle_deg` should be from 0 to 360") }
 }
 
 pub fn check_size(width: u64, height: u64) fails { Problem } {
@@ -21,102 +14,8 @@ pub fn check_size(width: u64, height: u64) fails { Problem } {
 @derive(std.Json)
 pub struct FastestPan { pub degrees_per_second: f64, pub at: f64 }
 
-/// Where the virtual camera moves fastest, in seconds of the shot, which stills cannot show.
-pub fn fastest_pan(shot: Shot, path: CameraPath) -> FastestPan {
-    let clip = shot.clip
-    let fastest = FastestPan { degrees_per_second: 0.0, at: 0.0 }
-    for picture in 1..shot.length(path) {
-        let frame = clip.nearest_frame(path.moment(clip.time_of(picture)))
-        let turned = angle_between(shot.aim(path, clip.time_of(picture - 1), frame).direction(), shot.aim(path, clip.time_of(picture), frame).direction())
-        let speed = turned * clip.frame_rate.per_second()
-        if speed > fastest.degrees_per_second { fastest = FastestPan { degrees_per_second: speed, at: clip.time_of(picture) } }
-    }
-    FastestPan { degrees_per_second: fastest.degrees_per_second.round(), at: hundredths(fastest.at) }
-}
-
-@derive(std.Json)
-priv struct RenderFacts {
-    output_path: str
-    colour: str
-    rendered_from: str
-    @std.Json(omit_empty: true)
-    filmed_at: str
-    seconds: f64
-    width: u64
-    height: u64
-    frames_per_second: f64
-    fastest_pan: FastestPan
-    swings: Vec<Swing>
-    @std.Json(omit_empty: true)
-    note: Option<str>
-}
-
-priv const DRAFT_SIDE: u64 = 640
-
-/// The same shape, no longer than `DRAFT_SIDE`.
-priv fn draft_size(width: u64, height: u64) -> (u64, u64) {
-    let longest = std.num.max(width, height)
-    if longest <= DRAFT_SIDE { return (width, height) }
-    (std.num.max(width * DRAFT_SIDE / longest / 2 * 2, 16), std.num.max(height * DRAFT_SIDE / longest / 2 * 2, 16))
-}
-
 /// A time of day as editors write it, with the frame within the second at the end.
-priv fn timecode(filmed_at: std.time.DateTime, frames_per_second: f64) -> str {
+pub fn timecode(filmed_at: std.time.DateTime, frames_per_second: f64) -> str {
     let frame = (filmed_at.time.nano.to_f64() / 1.0e9 * frames_per_second.round()).to_u64()
     "${std.time.format_civil(filmed_at, "%H:%M:%S")}:${if frame < 10 { "0" } else { "" }}$frame"
-}
-
-pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let path = CameraPath.through(asked.keyframes.list)?
-    let grading = Grading.named(asked.grade)?
-    check_size(asked.width, asked.height)?
-    check_shutter(asked.shutter_angle)?
-    let rendered_from = if asked.draft { proxy_beside(asked.input_path) } else { original_beside(asked.input_path) }
-    let (width, height) = if asked.draft { draft_size(asked.width, asked.height) } else { (asked.width, asked.height) }
-    let shot = Shot.open(rendered_from, asked.mode, asked.follow_seconds, grading)?
-    check_move(shot, path)?
-    if grading is .Rec709 && shot.clip.colour is .Hlg {
-        fail fault("$rendered_from was recorded in Dolby Vision, whose HLG colour reframe360 cannot turn into Rec.709 yet. Use `grade` `none` and convert it in an editor, or give a .cube file made for HLG")
-    }
-    let count = shot.length(path)
-    let colour = FinishedColour.of(shot.clip.colour, grading)
-    let starts_at = shot.clip.time_of(shot.clip.nearest_frame(path.moment(0.0)))
-    let filmed = shot.clip.recording.filmed_at(starts_at)
-    let filmed_at = if filmed is .Some(moment) { std.time.format_civil(moment, "%F %T") } else { "" }
-    let note = ClipNote {
-        made_with: "reframe360 $VERSION"
-        colour: colour.said.clone()
-        recording: std.path.file_name(rendered_from) ?? rendered_from.clone()
-        filmed_at: filmed_at.clone()
-        codec: if asked.output_path.ends_with(".mov") { "prores" } else { "h264" }
-        seconds: hundredths(shot.clip.time_of(count))
-        width
-        height
-        mode: asked.mode
-        follow_seconds: asked.follow_seconds
-        shutter_angle: asked.shutter_angle
-        keyframes: asked.keyframes.list.clone()
-    }
-    let labels = Labels {
-        colour_names: colour.stream_names
-        filmed: if shot.clip.began is .Some(began) { (try std.time.add(began, std.time.nanos((starts_at * 1.0e9).to_u64()))).ok() } else { .None }
-        timecode: if filmed is .Some(moment) { .Some(timecode(moment, shot.clip.frame_rate.per_second())) } else { .None }
-        // A draft is thrown away.
-        comment: if asked.draft { .None } else { .Some(std.json.encode(note)) }
-    }
-    shot.render(path, asked.shutter_angle, asked.sound, width, height, asked.output_path, labels, { done => report(done, count) })?
-    let facts = RenderFacts {
-        output_path: asked.output_path.clone()
-        colour: colour.said
-        filmed_at
-        note: if rendered_from.ends_with(".lrv") && !asked.draft { .Some("Only the small proxy was there. Put the .insv original beside it for full quality.") } else { .None }
-        rendered_from
-        seconds: hundredths(shot.clip.time_of(count))
-        width
-        height
-        frames_per_second: hundredths(shot.clip.frame_rate.per_second())
-        fastest_pan: fastest_pan(shot, path)
-        swings: swings(shot.clip, path.moment(0.0), path.moment(path.seconds()))
-    }
-    Reply { facts: std.json.encode(facts), picture: .None }
 }

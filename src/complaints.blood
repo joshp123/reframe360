@@ -22,7 +22,7 @@ pub struct Complaint {
 }
 
 priv fn names_a_file(text: str) -> bool {
-    [".insv", ".lrv", ".mov", ".mp4", ".cube", ".jpg"].any({ ending => text.contains(ending) })
+    [".insv", ".lrv", ".mov", ".mp4", ".cube", ".jpg", ".jpeg", ".png", ".json", ".gpx", ".txt", ".log"].any({ ending => text.contains(ending) })
 }
 
 pub fn Complaint.in_call(tool: str, arguments: str) -> Option<Complaint> {
@@ -40,8 +40,11 @@ pub fn Complaint.in_call(tool: str, arguments: str) -> Option<Complaint> {
             continue
         }
         as_made.push("$key: ${values[i].encode()}")
-        if ["folder", "input_path", "output_path"].any({ known => known == key }) || text.contains("/") || names_a_file(text) {
+        if ["folder", "input_path", "output_path", "output_dir", "sheet_path", "shot", "track_path", "track", "recording"].any({ known => known == key }) || text.contains("/") || names_a_file(text) {
             in_public.push("$key: [path]")
+            paths.push(text)
+        } else if key == "name" && !text.is_empty() {
+            in_public.push("$key: [name]")
             paths.push(text)
         } else {
             in_public.push("$key: ${values[i].encode()}")
@@ -71,8 +74,26 @@ pub fn Complaint.in_command(words: [str]) -> Option<Complaint> {
     let paths: Vec<str> = []
     for i in 1..others.len() {
         let word = others[i].clone()
-        let is_an_options_value = i > 1 && others[i - 1].starts_with("-")
-        if !word.starts_with("-") && !is_an_options_value || word.contains("/") || names_a_file(word) {
+        let prev_flag = if i > 1 && others[i - 1].starts_with("-") { others[i - 1].clone() } else { "" }
+        let is_an_options_value = !prev_flag.is_empty()
+        if word.starts_with("--name=") {
+            let val = "${word["--name=".len()..]}"
+            in_public.push("--name=[name]")
+            if !val.is_empty() { paths.push(val) }
+        } else if word.starts_with("-") && (try std.text.find(word, "=")).ok() is .Some(eq) {
+            let flag = "${word[..eq]}"
+            let val = "${word[eq + 1..]}"
+            let is_path_flag = ["--output-path", "--output-dir", "--sheet-path", "--shot", "--track-path", "--track", "--recording", "--color-grade", "-o"].any({ k => k == flag })
+            if is_path_flag || val.contains("/") || names_a_file(val) {
+                in_public.push("$flag=[path]")
+                paths.push(val)
+            } else {
+                in_public.push(word)
+            }
+        } else if prev_flag == "--name" {
+            in_public.push("[name]")
+            paths.push(word)
+        } else if !word.starts_with("-") && !is_an_options_value || word.contains("/") || names_a_file(word) {
             in_public.push("[path]")
             paths.push(word)
         } else {
@@ -104,7 +125,7 @@ pub fn Complaint.issue_link(complaint: Complaint, failure: Option<str>, report: 
     link.push("&body=")
     push_fitting(mut link, complaint.without_paths(complaint.said), 2000)
     push_fitting(mut link, FACTS_FOLLOW, 300)
-    push_fitting(mut link, "Called: ${complaint.tool} ${complaint.arguments_in_public}", 1200)
+    push_fitting(mut link, "Called: ${complaint.tool} ${complaint.without_paths(complaint.arguments_in_public)}", 1200)
     push_fitting(mut link, "\n\n${if failure is .Some(reason) { "It failed: ${complaint.without_paths(reason)}" } else { "It worked." }}", 600)
     link.push(in_link("\n\n```\n"))
     let ending = in_link("\n```\n</details>")
@@ -113,13 +134,16 @@ pub fn Complaint.issue_link(complaint: Complaint, failure: Option<str>, report: 
     link
 }
 
-/// Takes out what a text gives away about files: their names and folders.
-priv fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+/// Takes out what a text gives away about files, directories (including ones with spaces), and filming dates.
+pub fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let told = text.clone()
     let folders = [std.sys.Env.var(own) ?? "" for own in ["PWD", "HOME"]]
     for path in complaint.paths {
-        // A folder like `.` or `clips` stands for nobody, and is part of other words.
-        if !path.contains("/") && !names_a_file(path) { continue }
+        if path.trim().is_empty() { continue }
+        if !path.contains("/") && !names_a_file(path) {
+            if path.len() >= 3 { told = told.replace(path, "[name]") }
+            continue
+        }
         for found in [path.clone(), proxy_beside(path), original_beside(path)] {
             told = told.replace(found, "[path]")
             if names_a_file(found) { told = told.replace(std.path.file_name(found) ?? found.clone(), "[file]") }
@@ -127,21 +151,167 @@ priv fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { 
         let folder = std.path.parent(path) ?? ""
         while folder.len() > 3 {
             folders.push(folder.clone())
+            if folder.starts_with("./") && folder.len() > 5 { folders.push("${folder[2..]}") }
             folder = std.path.parent(folder) ?? ""
         }
     }
     folders.sort_by { a, b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal } }
     for folder in folders { if folder.len() > 3 { told = told.replace(folder, "[path]") } }
+    // Scrub any backticked subject/track names loaded from `.track.json` in error/status messages.
+    told = scrub_labeled_backticks(told, "track `")
+    told = scrub_labeled_backticks(told, "subject `")
+    // Scrub unquoted paths (including relative directories with spaces) right after common file error prefixes.
+    for err_prefix in ["cannot open ", "cannot read ", "cannot write ", "cannot look in ", "cannot create ", "cannot move verified export into "] {
+        told = scrub_after_prefix(told, err_prefix)
+    }
+    // Scrub any remaining absolute paths (including directories containing spaces, e.g. /Volumes/My Drive/...)
+    for root in ["/Volumes/", "/Users/", "/home/", "/private/", "/tmp/", "/var/", "/mnt/", "/media/", "/opt/"] {
+        told = scrub_path_prefix(told, root)
+    }
+    // Scrub quoted/backticked segments that contain a path separator or filename (catches relative dirs with spaces).
+    told = scrub_delimited_paths(told, '`')
+    told = scrub_delimited_paths(told, '"')
     let pieces = told.split("[path]/")
     let shown = "${pieces[0]}"
     for piece in pieces[1..] { shown.push("[path]${piece[end_of_path(piece)..]}") }
-    std.text.join([if names_a_file(word) { "[file]" } else { word.clone() } for word in shown.split(" ")], " ")
+    // Scrub standalone filenames, remaining slash-paths (including unquoted relative dirs with spaces like `a/b c/d.json`),
+    // and ISO/compact dates (YYYY-MM-DD, YYYY_MM_DD, 20YYMMDD).
+    let raw_words = shown.split(" ")
+    let words: Vec<str> = []
+    let wi: u64 = 0
+    while wi < raw_words.len() {
+        let w = raw_words[wi]
+        let is_path_tok = (w.contains("/") && !w.starts_with("http")) || names_a_file(w)
+        if is_path_tok {
+            // Merge any subsequent path-like span (up to 4 space-separated tokens) belonging to the same path.
+            let last_path = wi
+            let look = wi + 1
+            while look < raw_words.len() && look <= last_path + 4 {
+                let lw = raw_words[look]
+                if (lw.contains("/") && !lw.starts_with("http")) || names_a_file(lw) { last_path = look }
+                look += 1
+            }
+            words.push(if last_path > wi || w.contains("/") { "[path]" } else { "[file]" })
+            wi = last_path + 1
+            continue
+        }
+        words.push(scrub_dates(w))
+        wi += 1
+    }
+    std.text.join(words, " ")
 }
 
-/// How far a path runs on in a text that starts in the middle of one.
+priv fn scrub_labeled_backticks(text: str, marker: str) -> str {
+    let out = text.clone()
+    let guard: u64 = 0
+    let search_from: u64 = 0
+    while guard < 32 && search_from < out.len() {
+        guard += 1
+        let tail = "${out[search_from..]}"
+        let rel = std.text.find(tail, marker) ?? break
+        let start = search_from + rel + marker.len()
+        let after = "${out[start..]}"
+        let close = std.text.find(after, "`") ?? break
+        out = "${out[..start]}[name]${after[close..]}"
+        search_from = start + "[name]".len() + 1
+    }
+    out
+}
+
+priv fn scrub_after_prefix(text: str, prefix: str) -> str {
+    let out = text.clone()
+    let guard: u64 = 0
+    let search_from: u64 = 0
+    while guard < 32 && search_from < out.len() {
+        guard += 1
+        let tail = "${out[search_from..]}"
+        let rel = std.text.find(tail, prefix) ?? break
+        let start = search_from + rel + prefix.len()
+        let rest = "${out[start..]}"
+        let stop = end_of_path(rest)
+        if stop > 0 {
+            out = "${out[..start]}[path]${rest[stop..]}"
+            search_from = start + "[path]".len()
+        } else {
+            search_from = start
+        }
+    }
+    out
+}
+
+priv fn scrub_delimited_paths(text: str, delim: u8) -> str {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == delim {
+            let j = i + 1
+            while j < n && bytes[j] != delim && bytes[j] != '\n' { j += 1 }
+            if j < n && bytes[j] == delim {
+                let inner = std.text.from_utf8_lossy(bytes[i + 1..j])
+                if inner.contains("/") || names_a_file(inner) {
+                    out.push(delim)
+                    for b in std.bytes.of_str("[path]") { out.push(b) }
+                    out.push(delim)
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn scrub_path_prefix(text: str, prefix: str) -> str {
+    let out = text.clone()
+    let guard: u64 = 0
+    while guard < 32 {
+        guard += 1
+        let idx = std.text.find(out, prefix) ?? break
+        let rest = "${out[idx..]}"
+        let stop = end_of_path(rest)
+        out = "${out[..idx]}[path]${rest[stop..]}"
+    }
+    out
+}
+
+priv fn scrub_dates(word: str) -> str {
+    let bytes: [u8] = word
+    let n = bytes.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        // Match YYYY-MM-DD or YYYY_MM_DD
+        if i + 10 <= n && is_digit(bytes[i]) && is_digit(bytes[i + 1]) && is_digit(bytes[i + 2]) && is_digit(bytes[i + 3])
+            && (bytes[i + 4] == '-' || bytes[i + 4] == '_') && is_digit(bytes[i + 5]) && is_digit(bytes[i + 6])
+            && bytes[i + 7] == bytes[i + 4] && is_digit(bytes[i + 8]) && is_digit(bytes[i + 9]) {
+            for b in std.bytes.of_str("[date]") { out.push(b) }
+            i += 10
+            continue
+        }
+        // Match 20YYMMDD or 19YYMMDD
+        if i + 8 <= n && ((bytes[i] == '2' && bytes[i + 1] == '0') || (bytes[i] == '1' && bytes[i + 1] == '9'))
+            && is_digit(bytes[i + 2]) && is_digit(bytes[i + 3])
+            && is_digit(bytes[i + 4]) && is_digit(bytes[i + 5]) && is_digit(bytes[i + 6]) && is_digit(bytes[i + 7]) {
+            for b in std.bytes.of_str("[date]") { out.push(b) }
+            i += 8
+            continue
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// How far a path runs on in a text that starts in the middle of one (preserving directories with spaces).
 priv fn end_of_path(text: str) -> u64 {
     let end = text.len()
-    for stop in [": ", ". ", ", ", "\"", "\n"] { end = std.num.min(end, std.text.find(text, stop) ?? end) }
+    for stop in [": ", ". ", ", ", "\"", "'", "`", "\n", "}", "]", ")"] { end = std.num.min(end, std.text.find(text, stop) ?? end) }
     end
 }
 

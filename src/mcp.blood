@@ -6,19 +6,21 @@ namespace reframe360
 priv const PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
 /// What the agent is told before it sees any tool.
-priv const INSTRUCTIONS: str = "Turns 360 recordings from Insta360 cameras into normal video clips, ready for any editor. The camera recorded in every direction at once, so you decide afterwards where to look, by aiming a virtual camera with keyframes.
+priv const INSTRUCTIONS: str = "Turns raw 360° Insta360 recordings (.insv/.lrv) into clean flat video clips ready for an NLE such as DaVinci Resolve.
 
-1. list_clips shows what is in a folder.
-2. inspect_sphere shows everything around the camera at several moments of a recording. Find the subject and read its yaw and pitch off the grid.
-3. preview_reframe shows stills of the move your keyframes make. Look at every one: is the subject where you want it, is the horizon in a good place, is anything in the picture that should not be? Adjust the keyframes and preview again until all of them are right.
-4. reframe_clip with `draft` makes a small video of the move within seconds. Watch it and listen to it.
-5. reframe_clip without `draft` makes the finished clip. It needs to know the colour: ask the person you work for whether they want it ungraded, in normal colour or with a look of their own.
+Scope boundary:
+- reframe360 owns ONLY 360° work that requires the full sphere, dual-lens calibration, or camera IMU telemetry: folder/recording scouting, spherical subject tracking, virtual camera direction/projection/FOV, FlowState horizon levelling, dual-lens stitching, virtual shutter motion blur, camera-coupled speed ramps/freezes/slow-motion, Log/LUT/Rec.709 export, and flat-clip QC inspection (`clip_inspect`, `clip_frames`).
+- DaVinci Resolve (or another NLE) owns flat-clip finishing: timeline assembly, cuts, transitions, titles, music, audio cleanup, colour grading beyond Log/LUT, grain removal, uniform flat-clip slow-mo / Speed Warp, and delivery encoding.
 
-A subject that moves needs a keyframe about every second, each read off the sphere at that moment.
+Recommended workflow:
+1. Scout: `recording_list` lists paired recordings and colour profiles. `recording_scan` scans a folder or recording into adaptive horizon-band contact sheets (~24 pages by default); zoom into promising moments with `start`, `end`, `interval` / `every_nth_frame`, and `yaw`/`pitch`/`fov`.
+2. Inspect: `recording_inspect` shows exact source frames with a yaw/pitch grid, red dual-lens stitch seam, and IMU diagnostics (raw camera-shake blur spikes, swings, low-gravity intervals).
+3. Track (optional): `track_create` tracks a subject across the sphere into a portable `.track.json` with honest `measured`/`interpolated`/`lost` intervals and a verification sheet. Fix any slip with `track_correct`.
+4. Author & validate one editable shot: `shot_init` generates a `shot.json` starter (or extracts the embedded `shot.json` from an existing master clip). Edit its independent curves (`source_time_s`, `yaw_deg`, `pitch_deg`, `roll_deg`, `horizontal_fov_deg`, `virtual_shutter_angle_deg`, `follow`, `keep_in_frame`), then run `shot_validate` to catch optical contradictions, raw blur spikes, seam crossings, framing violations, and cut-handoff motion before rendering.
+5. Preview & export: `shot_preview` renders stills or a fast proxy video (`is_preview: true`). `clip_export` renders the full 8K master (`.mov` 10-bit ProRes 422 HQ) or viewing copy (`.mp4` H.264) with an explicit `color_grade` (`none`, `rec709`, or `.cube` LUT) and mandatory post-export verification.
+6. Verify at full fidelity: `clip_inspect` scans ANY exported or NLE-assembled `.mp4`/`.mov` for low bitrate, audio sync drift, scene cuts, repeated frames, and single-frame focus drops. `clip_frames` extracts every single frame (`every: 1`) at native resolution by default (or around any cut with `around_second`) so you never miss 1-2 frame defects.
 
-Make one clip for each shot. Putting clips together, with cuts, music and titles, happens elsewhere, in any editor. When somebody then wants another angle, list_clips on the folder of finished clips says which recording and keyframes each came from: change them and render again. It says the colour of each as well, so nobody has to guess it from the picture.
-
-When something here gets in your way, or cannot do what you or the person you work for want, say so in `complaints` on your next call to any tool. You get a link to report it with."
+When anything here gets in your way or is missing, report it in `complaints` on your next tool call."
 
 @derive(std.Json)
 priv struct Initialize { @std.Json(rename: "protocolVersion") protocol_version: str = "" }
@@ -100,17 +102,37 @@ priv fn answer_request(id: jsonrpc.Id, method: str, params: str, mut received: s
     }
 }
 
+/// Rejects `shot: "-"` in MCP calls before reading stdin, because stdin is the MCP JSON-RPC transport.
+priv fn reject_mcp_stdin(tool: Tool) fails { Problem } {
+    let is_dash = match tool {
+        .RecordingInspect(a) => (a.shot ?? "").trim() == "-",
+        .ShotValidate(a) => a.shot.trim() == "-",
+        .ShotPreview(a) => a.shot.trim() == "-",
+        .ClipExport(a) => a.shot.trim() == "-",
+        _ => false,
+    }
+    if is_dash {
+        fail problem("`shot: \"-\"` reads stdin and is only supported on the CLI; in MCP pass a `shot.json` file path or inline JSON string")
+    }
+}
+
 /// A tool that cannot do what was asked still answers, so that the model reads why and can try again.
 priv fn call_tool(id: jsonrpc.Id, call: ToolCall, mut received: std.bytes.Bytes) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
-    let answered = try { Tool.called(call.name, call.arguments)?.run({ done, total =>
-        report_progress(call.meta.progress_token, done, total)
-        is_awaited(id, mut received)
-    })? }
+    let answered = try {
+        let tool = Tool.called(call.name, call.arguments)?
+        reject_mcp_stdin(tool)?
+        tool.run({ done, total =>
+            report_progress(call.meta.progress_token, done, total)
+            is_awaited(id, mut received)
+        })?
+    }
     let said = match answered { .Ok(reply) => reply.facts.clone(), .Err(problem) => problem.explained() }
     let content = std.json.encode(TextContent { text: said.clone() })
-    if answered is .Ok(reply) && reply.picture is .Some(jpeg) {
-        content.push(",")
-        content.push(std.json.encode(ImageContent { data: std.enc.base64_str(jpeg, .Standard) }))
+    if answered is .Ok(reply) {
+        for jpeg in reply.pictures {
+            content.push(",")
+            content.push(std.json.encode(ImageContent { data: std.enc.base64_str(jpeg, .Standard) }))
+        }
     }
     if Complaint.in_call(call.name, call.arguments) is .Some(complaint) {
         content.push(",")

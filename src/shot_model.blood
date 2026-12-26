@@ -1,0 +1,473 @@
+/// The central editable object of reframe360: one `ShotSpec` with independent timed curves for source time,
+/// camera orientation, lens projection/FOV, virtual shutter, timed subject following, and framing checks.
+///
+/// Both `shot preview` and `clip export` evaluate the exact same `ResolvedShot`, and `shot validate`
+/// checks every contradiction and recording risk before a single frame is rendered.
+namespace reframe360
+
+/// One keyframe on a scalar channel, keyed by output frame index (exact rational timing).
+@derive(Copy, std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct ScalarKey {
+    /// Output frame index (0 = first frame of the clip). Fractional values are permitted for sub-frame timing anchors.
+    pub frame: f64
+    /// Channel value at this output frame.
+    pub value: f64
+    /// Curve shape leaving this keyframe: `smooth` (non-overshooting quintic) or `linear` (constant slope).
+    pub ease: Ease = Ease.Smooth
+}
+
+/// Which camera axes respond to a tracked subject during a `FollowInterval`.
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
+@std.Json(rename_all: "snake_case")
+pub enum FollowAxes {
+    /// Follow both horizontal yaw and vertical pitch.
+    Full
+    /// Follow horizontal yaw only while preserving the shot's manual `pitch_deg` curve.
+    YawOnly
+    /// Follow vertical pitch only while preserving the shot's manual `yaw_deg` curve.
+    PitchOnly
+    /// Project the tracked subject onto a fixed vertical plane at `plane_heading_deg` and tilt continuously
+    /// over-the-top through 90 degrees without any pole jump (ideal for overhead gantries, signs, or bridges).
+    VerticalPlane
+}
+
+/// Optional automatic FOV adjustment to keep a tracked subject near a desired fraction of frame height.
+@derive(Copy, std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct AutoFov {
+    /// Target subject height as a fraction of frame height (e.g. 0.45).
+    pub target_height_fraction: f64 = 0.45
+    /// Minimum horizontal FOV in degrees.
+    pub min_fov_deg: f64 = 45.0
+    /// Maximum horizontal FOV in degrees.
+    pub max_fov_deg: f64 = 120.0
+}
+
+/// One timed interval during which the virtual camera follows a saved `SubjectTrack`.
+@derive(std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct FollowInterval {
+    /// Path to a saved `.track.json` file created by `track create`.
+    pub track: str
+    /// Output frame where following starts (inclusive).
+    pub from_frame: f64
+    /// Output frame where following ends (inclusive).
+    pub to_frame: f64
+    /// Smooth quintic blend-in duration in output frames (default 12).
+    pub blend_in_frames: f64 = 12.0
+    /// Smooth quintic blend-out duration in output frames (default 12).
+    pub blend_out_frames: f64 = 12.0
+    /// Which camera axes follow the tracked subject: `full`, `yaw_only`, `pitch_only`, or `vertical_plane`.
+    pub axes: FollowAxes = FollowAxes.Full
+    /// Compass heading (degrees) of the vertical plane; required when `axes` is `vertical_plane`.
+    @std.Json(omit_empty: true)
+    pub plane_heading_deg: Option<f64> = .None
+    /// Follow strength from 0 (ignore track) to 1 (lock fully to track, default 1).
+    pub weight: f64 = 1.0
+    /// Temporal Gaussian smoothing of the subject trajectory in seconds (default 0.25, damps footstep bob).
+    pub smoothing_s: f64 = 0.25
+    /// Horizontal screen placement offset (-0.45 left .. 0 centre .. +0.45 right).
+    pub screen_x: f64 = 0.0
+    /// Vertical screen placement offset (-0.45 top .. 0 centre .. +0.45 bottom).
+    pub screen_y: f64 = 0.0
+    /// Optional automatic FOV sizing based on the tracked subject's angular height.
+    @std.Json(omit_empty: true)
+    pub auto_fov: Option<AutoFov> = .None
+}
+
+/// Checks during `shot validate` that a tracked subject stays inside the frame with at least `margin` clearance.
+@derive(std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct KeepInFrame {
+    /// Path to a saved `.track.json` file.
+    pub track: str
+    /// Output frame start.
+    pub from_frame: f64
+    /// Output frame end.
+    pub to_frame: f64
+    /// Minimum normalised clearance from every frame edge (0.0 .. 0.45, default 0.05).
+    pub margin: f64 = 0.05
+}
+
+/// Complete, editable description of one 360-to-flat shot.
+@derive(std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct ShotSpec {
+    /// Schema version (1).
+    pub version: u64 = 1
+    /// Path to the raw `.insv` or `.lrv` recording. Export automatically prefers the sibling `.insv` original.
+    pub recording: str
+    /// Stabilisation reference frame: `world` (FlowState + Direction Lock), `camera_heading`, or `camera` (raw).
+    pub reference_frame: Hold = Hold.World
+    /// Smoothing window in seconds when `reference_frame` is `camera_heading` (default 1.2).
+    pub heading_smoothing_s: f64 = 1.2
+    /// Optional manual horizon pitch/roll trim in degrees.
+    pub horizon_offset_deg: HorizonOffset = HorizonOffset {}
+    /// Lens guard / ND filter optical profile: `auto` (read camera metadata), `bare`, `nd`, or `guard`.
+    pub lens_profile: LensProfile = LensProfile.Auto
+    /// Output width in pixels (even, 16..7680).
+    pub width: u64 = 1920
+    /// Output height in pixels (even, 16..7680).
+    pub height: u64 = 1080
+    /// Optional rational output frame rate. Omit to inherit the recording's exact frame rate.
+    @std.Json(omit_empty: true)
+    pub frame_rate: Option<FrameRateSpec> = .None
+    /// Exact number of output frames in the half-open interval `[0, duration_frames)`.
+    pub duration_frames: u64
+    /// Virtual lens projection: `rectilinear`, `panini`, `fisheye`, or `stereographic`.
+    pub projection: Projection = Projection.Rectilinear
+    /// Monotone mapping from output frame index to recording time in seconds. Equal consecutive values freeze time;
+    /// slopes < 1 slow motion (interpolated); slopes > 1 speed up.
+    pub source_time_s: Vec<ScalarKey>
+    /// Base camera yaw keyframes in degrees (shortest turn within ±180; write past ±180 for explicit spins).
+    pub yaw_deg: Vec<ScalarKey> = []
+    /// Base camera pitch keyframes in degrees (unconstrained for continuous over-the-top tilts past ±90).
+    pub pitch_deg: Vec<ScalarKey> = []
+    /// Base camera roll keyframes in degrees clockwise.
+    pub roll_deg: Vec<ScalarKey> = []
+    /// Base horizontal field of view keyframes in degrees (validated against `projection`).
+    pub horizontal_fov_deg: Vec<ScalarKey> = []
+    /// Virtual shutter angle keyframes in degrees (0 = sharp, 180 = cinematic blur, 360 = full frame blur).
+    pub virtual_shutter_angle_deg: Vec<ScalarKey> = []
+    /// Timed subject-following intervals layered smoothly over the base camera curves.
+    pub follow: Vec<FollowInterval> = []
+    /// Framing inclusion checks evaluated by `shot validate` to catch cropped heads or cut-off landmarks.
+    pub keep_in_frame: Vec<KeepInFrame> = []
+    /// `clip` keeps and speed-matches the recording's audio; `none` writes silence.
+    pub sound: Sound = Sound.Clip
+}
+
+/// A compiled 1D spline channel over output frames.
+pub struct ScalarChannel {
+    priv frames: Vec<f64>
+    priv knots: Vec<Knot>
+}
+
+pub fn ScalarChannel.constant(value: f64) -> ScalarChannel {
+    ScalarChannel { frames: [0.0], knots: [Knot { value, arriving: 0.0, leaving: 0.0 }] }
+}
+
+pub fn ScalarChannel.compile(keys: [ScalarKey], default_value: f64, unwrap_angles: bool, monotone_time: bool) -> ScalarChannel fails { Problem } {
+    if keys.is_empty() { return ScalarChannel.constant(default_value) }
+    for i in 1..keys.len() {
+        if !(keys[i].frame > keys[i - 1].frame) {
+            fail problem("keyframe frames must strictly increase: frame ${keys[i].frame} does not come after ${keys[i - 1].frame}")
+        }
+        if monotone_time && keys[i].value < keys[i - 1].value - 1.0e-9 {
+            fail problem("source_time_s cannot run backwards: ${keys[i].value}s at frame ${keys[i].frame} comes after ${keys[i - 1].value}s")
+        }
+    }
+    let frames = [k.frame for k in keys]
+    let easing = [k.ease for k in keys]
+    let raw_values = [k.value for k in keys]
+    let values = if unwrap_angles { shortest_turns(raw_values) } else { raw_values }
+    let built: Vec<Knot> = if frames.len() == 1 {
+        [Knot { value: values[0], arriving: 0.0, leaving: 0.0 }]
+    } else if monotone_time {
+        speed_ramps(frames, easing, values)
+    } else {
+        knots(frames, easing, values)
+    }
+    ScalarChannel { frames, knots: built }
+}
+
+pub fn ScalarChannel.at(channel: ScalarChannel, frame: f64) -> f64 {
+    let n = channel.frames.len()
+    if n == 1 || frame <= channel.frames[0] { return channel.knots[0].value }
+    if frame >= channel.frames[n - 1] { return channel.knots[n - 1].value }
+    let after = channel.frames.view_of().partition_point { f => f <= frame }
+    if after == 0 { return channel.knots[0].value }
+    if after >= n { return channel.knots[n - 1].value }
+    let start = channel.frames[after - 1]
+    let span = channel.frames[after] - start
+    let share = ((frame - start) / span).clamp(0.0, 1.0)
+    glide(channel.knots[after - 1], channel.knots[after], span, share)
+}
+
+/// Loaded follow interval paired with its parsed `SubjectTrack`.
+pub struct LoadedFollow {
+    pub interval: FollowInterval
+    pub track: SubjectTrack
+}
+
+/// Compiled, validated, ready-to-evaluate shot path.
+pub struct ResolvedShot {
+    pub spec: ShotSpec
+    pub frame_rate: FrameRate
+    pub source_time: ScalarChannel
+    pub yaw: ScalarChannel
+    pub pitch: ScalarChannel
+    pub roll: ScalarChannel
+    pub fov: ScalarChannel
+    pub shutter: ScalarChannel
+    pub follows: Vec<LoadedFollow>
+}
+
+/// Validates a `ShotSpec` completely offline (without decoding video) and rejects any contradiction.
+pub fn ShotSpec.validate_offline(spec: ShotSpec) fails { Problem } {
+    if spec.recording.trim().is_empty() { fail problem("`recording` is required") }
+    if spec.duration_frames == 0 { fail problem("`duration_frames` must be at least 1") }
+    check_size(spec.width, spec.height)?
+    if spec.reference_frame is .CameraHeading && !(spec.heading_smoothing_s > 0.0) {
+        fail problem("`heading_smoothing_s` must be positive when `reference_frame` is `camera_heading`")
+    }
+    if spec.frame_rate is .Some(fr) && (fr.frames == 0 || fr.seconds == 0) {
+        fail problem("`frame_rate` numerator and denominator must both be positive")
+    }
+    if spec.source_time_s.is_empty() {
+        fail problem("`source_time_s` needs at least one keyframe (or two for a moving shot), e.g. [{\"frame\":0,\"value\":10.0},{\"frame\":125,\"value\":15.0}]")
+    }
+    for k in spec.source_time_s {
+        if k.value < 0.0 { fail problem("source_time_s value ${k.value}s at frame ${k.frame} cannot be negative") }
+    }
+    let _ = ScalarChannel.compile(spec.source_time_s, 0.0, false, true)?
+    let _ = ScalarChannel.compile(spec.yaw_deg, 0.0, true, false)?
+    let _ = ScalarChannel.compile(spec.pitch_deg, 0.0, false, false)?
+    let _ = ScalarChannel.compile(spec.roll_deg, 0.0, true, false)?
+    if spec.horizontal_fov_deg.is_empty() {
+        Projection.validate_fov(spec.projection, 80.0)?
+    } else {
+        for k in spec.horizontal_fov_deg { Projection.validate_fov(spec.projection, k.value)? }
+        let _ = ScalarChannel.compile(spec.horizontal_fov_deg, 80.0, false, false)?
+    }
+    for k in spec.virtual_shutter_angle_deg { check_shutter(k.value)? }
+    let _ = ScalarChannel.compile(spec.virtual_shutter_angle_deg, 180.0, false, false)?
+    for f in spec.follow {
+        if f.track.trim().is_empty() { fail problem("each `follow` interval needs a `track` file path") }
+        if !(f.to_frame > f.from_frame) { fail problem("follow interval `to_frame` (${f.to_frame}) must be greater than `from_frame` (${f.from_frame})") }
+        if !(f.weight >= 0.0 && f.weight <= 1.0) { fail problem("follow `weight` (${f.weight}) must be between 0 and 1") }
+        if !(f.smoothing_s >= 0.0) { fail problem("follow `smoothing_s` (${f.smoothing_s}) cannot be negative") }
+        if !(f.blend_in_frames >= 0.0 && f.blend_out_frames >= 0.0) { fail problem("follow blend durations cannot be negative") }
+        if f.screen_x.abs() > 0.45 || f.screen_y.abs() > 0.45 { fail problem("follow `screen_x` and `screen_y` must be within -0.45..0.45") }
+        if f.axes is .VerticalPlane && f.plane_heading_deg is .None {
+            fail problem("follow interval with `axes: vertical_plane` requires `plane_heading_deg` (the compass heading of the vertical plane in degrees)")
+        }
+        if f.auto_fov is .Some(af) {
+            if !(af.target_height_fraction > 0.05 && af.target_height_fraction <= 0.95) {
+                fail problem("auto_fov `target_height_fraction` must be between 0.05 and 0.95")
+            }
+            if !(af.min_fov_deg <= af.max_fov_deg) { fail problem("auto_fov `min_fov_deg` must not exceed `max_fov_deg`") }
+            Projection.validate_fov(spec.projection, af.min_fov_deg)?
+            Projection.validate_fov(spec.projection, af.max_fov_deg)?
+        }
+    }
+    for k in spec.keep_in_frame {
+        if k.track.trim().is_empty() { fail problem("each `keep_in_frame` check needs a `track` file path") }
+        if !(k.to_frame > k.from_frame) { fail problem("keep_in_frame `to_frame` must exceed `from_frame`") }
+        if !(k.margin >= 0.0 && k.margin <= 0.45) { fail problem("keep_in_frame `margin` must be between 0 and 0.45") }
+    }
+}
+
+/// Compiles a validated `ShotSpec`, loading any referenced subject track files.
+pub fn ResolvedShot.compile(spec: ShotSpec, default_rate: FrameRate) -> ResolvedShot needs { std.sys.Fs } fails { Problem } {
+    spec.validate_offline()?
+    let frame_rate = match spec.frame_rate {
+        .Some(fr) => FrameRate { frames: fr.frames, seconds: fr.seconds },
+        .None => default_rate,
+    }
+    let follows: Vec<LoadedFollow> = []
+    for f in spec.follow {
+        let track = SubjectTrack.load(f.track)?
+        follows.push(LoadedFollow { interval: f.clone(), track })
+    }
+    ResolvedShot {
+        source_time: ScalarChannel.compile(spec.source_time_s, 0.0, false, true)?
+        yaw: ScalarChannel.compile(spec.yaw_deg, 0.0, true, false)?
+        pitch: ScalarChannel.compile(spec.pitch_deg, 0.0, false, false)?
+        roll: ScalarChannel.compile(spec.roll_deg, 0.0, true, false)?
+        fov: ScalarChannel.compile(spec.horizontal_fov_deg, 80.0, false, false)?
+        shutter: ScalarChannel.compile(spec.virtual_shutter_angle_deg, 180.0, false, false)?
+        follows
+        frame_rate
+        spec: spec.clone()
+    }
+}
+
+/// Exact output time in seconds of output frame `frame` (rational arithmetic).
+pub fn ResolvedShot.output_time_s(resolved: ResolvedShot, frame: f64) -> f64 {
+    frame * resolved.frame_rate.seconds.to_f64() / resolved.frame_rate.frames.to_f64()
+}
+
+/// Exact output duration in seconds for the half-open interval `[0, duration_frames)`.
+pub fn ResolvedShot.duration_s(resolved: ResolvedShot) -> f64 {
+    resolved.output_time_s(resolved.spec.duration_frames.to_f64())
+}
+
+/// Source recording time in seconds at continuous output frame `frame`.
+pub fn ResolvedShot.source_time_at(resolved: ResolvedShot, frame: f64) -> f64 {
+    resolved.source_time.at(frame)
+}
+
+/// Instantaneous playback speed (`d source_time_s / d output_time_s`) at output frame `frame`.
+/// `0.0` = freeze, `< 1.0` = slow motion, `1.0` = normal speed, `> 1.0` = speed-up.
+pub fn ResolvedShot.playback_speed_at(resolved: ResolvedShot, frame: f64) -> f64 {
+    let last = (resolved.spec.duration_frames - 1).to_f64().max(0.0)
+    if last <= 0.0 { return 1.0 }
+    let eps: f64 = 0.05
+    let a = (frame - eps).max(0.0)
+    let b = (frame + eps).min(last)
+    if b <= a { return 1.0 }
+    let dt_src = resolved.source_time.at(b) - resolved.source_time.at(a)
+    let dt_out = resolved.output_time_s(b - a)
+    (dt_src / dt_out).max(0.0)
+}
+
+/// True if every output frame plays at exact 1x source speed (same frame rate, no ramps or freezes).
+pub fn ResolvedShot.is_constant_realtime(resolved: ResolvedShot, clip: Clip) -> bool {
+    let rate_diff = (resolved.frame_rate.per_second() - clip.frame_rate.per_second()).abs()
+    if rate_diff > 1.0e-4 { return false }
+    let t0 = resolved.source_time.at(0.0)
+    for i in 0..resolved.spec.duration_frames {
+        let expected = t0 + resolved.output_time_s(i.to_f64())
+        if (resolved.source_time.at(i.to_f64()) - expected).abs() > 1.0e-4 { return false }
+    }
+    true
+}
+
+/// True if any output frame runs in slow motion (`0.001 < speed < 0.98`).
+pub fn ResolvedShot.has_slow_motion(resolved: ResolvedShot) -> bool {
+    for i in 0..resolved.spec.duration_frames {
+        let s = resolved.playback_speed_at(i.to_f64())
+        if s > 0.001 && s < 0.98 { return true }
+    }
+    false
+}
+
+/// True if any output frame needs optical-flow frame interpolation: either `< 1x` slow motion (including
+/// slight retiming like 0.994x where nearest-frame sampling would repeat a frame) OR frame-rate upsampling
+/// (e.g. 25 fps source exported at 50 fps) landing between source frames.
+pub fn ResolvedShot.needs_interpolation(resolved: ResolvedShot, source_fps: f64) -> bool {
+    let out_fps = resolved.frame_rate.per_second().max(1.0)
+    for i in 0..resolved.spec.duration_frames {
+        let fi = i.to_f64()
+        let src_step = resolved.playback_speed_at(fi) * source_fps / out_fps
+        if src_step > 0.001 && src_step < 1.0 - 1.0e-6 {
+            let pos = resolved.source_time_at(fi) * source_fps
+            let frac = pos - pos.floor()
+            if frac > 0.02 && frac < 0.98 { return true }
+        }
+    }
+    false
+}
+
+/// Virtual shutter angle in degrees at output frame `frame`.
+pub fn ResolvedShot.shutter_angle_at(resolved: ResolvedShot, frame: f64) -> f64 {
+    resolved.shutter.at(frame).clamp(0.0, 360.0)
+}
+
+/// Quintic smootherstep envelope on `0..1`.
+priv fn smootherstep01(x: f64) -> f64 {
+    let t = x.clamp(0.0, 1.0)
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Blend weight of a `FollowInterval` at output frame `frame`.
+priv fn follow_weight_at(interval: FollowInterval, frame: f64) -> f64 {
+    if frame < interval.from_frame || frame > interval.to_frame { return 0.0 }
+    let w_in = if interval.blend_in_frames <= 0.0 { 1.0 } else { smootherstep01((frame - interval.from_frame) / interval.blend_in_frames) }
+    let w_out = if interval.blend_out_frames <= 0.0 { 1.0 } else { smootherstep01((interval.to_frame - frame) / interval.blend_out_frames) }
+    interval.weight * w_in * w_out
+}
+
+/// Projects unit world direction `d` onto the vertical plane with compass heading `heading_deg`,
+/// returning continuous elevation angle in degrees (crosses 90° smoothly overhead, up to 180°+ behind).
+pub fn vertical_plane_elevation_deg(d: Vec3, heading_deg: f64) -> f64 {
+    let h = radians(heading_deg)
+    let forward_comp = d.x * h.sin() + d.z * h.cos()
+    let up_comp = -d.y
+    let elev = degrees(std.f64.atan2(up_comp, forward_comp))
+    // Keep continuous overhead arc in [-90, 270] so climbing past 90 goes 90 -> 180 rather than jumping.
+    if elev < -90.0 { elev + 360.0 } else { elev }
+}
+
+/// Evaluates the virtual camera `Aim` at continuous output frame `frame`, combining base curves with any active `follow` intervals.
+pub fn ResolvedShot.aim_at(resolved: ResolvedShot, frame: f64) -> Aim {
+    let yaw = resolved.yaw.at(frame)
+    let pitch = resolved.pitch.at(frame)
+    let roll = resolved.roll.at(frame)
+    let fov = resolved.fov.at(frame)
+    let src_t = resolved.source_time.at(frame)
+    let aspect = resolved.spec.width.to_f64() / resolved.spec.height.to_f64().max(1.0)
+
+    for loaded in resolved.follows {
+        let w = follow_weight_at(loaded.interval, frame)
+        if w <= 1.0e-6 { continue }
+        let (dir, _subj_w_deg, subj_h_deg) = loaded.track.direction_and_extent_at(src_t, loaded.interval.smoothing_s)
+        // Optional automatic FOV based on subject height
+        let target_fov = fov
+        if loaded.interval.auto_fov is .Some(af) {
+            let vfov_needed = subj_h_deg / af.target_height_fraction
+            let hfov_needed = vfov_needed * aspect
+            target_fov = hfov_needed.clamp(af.min_fov_deg, af.max_fov_deg)
+        }
+        let eff_fov = fov + (target_fov - fov) * w
+        let vfov = eff_fov / aspect
+        let (raw_yaw, raw_pitch) = yaw_pitch_of(dir)
+        let (target_yaw, target_pitch) = match loaded.interval.axes {
+            .Full => (nearest_whole_turn_deg(raw_yaw, yaw), raw_pitch),
+            .YawOnly => (nearest_whole_turn_deg(raw_yaw, yaw), pitch),
+            .PitchOnly => (yaw, raw_pitch),
+            .VerticalPlane => {
+                let heading = loaded.interval.plane_heading_deg ?? yaw
+                let elev = vertical_plane_elevation_deg(dir, heading)
+                (nearest_whole_turn_deg(heading, yaw), elev)
+            },
+        }
+        // Apply screen placement offsets (positive screen_x places subject right of centre -> camera aims left).
+        let aimed_yaw = target_yaw - loaded.interval.screen_x * eff_fov
+        let aimed_pitch = target_pitch + loaded.interval.screen_y * vfov
+        yaw = yaw + (aimed_yaw - yaw) * w
+        pitch = pitch + (aimed_pitch - pitch) * w
+        fov = eff_fov
+    }
+    Aim { yaw, pitch, roll, fov, projection: resolved.spec.projection }
+}
+
+priv fn nearest_whole_turn_deg(angle: f64, reference: f64) -> f64 {
+    angle - 360.0 * ((angle - reference) / 360.0).round()
+}
+
+/// Resolves a relative path against `base_dir` first, falling back to the raw path.
+priv fn resolve_relative_to(base_dir: str, path: str) -> str needs { std.sys.Fs } {
+    if base_dir.is_empty() || path.starts_with("/") || path.trim().is_empty() { return path.clone() }
+    let joined = std.path.join(base_dir, path)
+    if std.sys.Fs.exists(joined) ?? false { joined } else { path.clone() }
+}
+
+/// Reads a `ShotSpec` JSON from a file path, `-` (stdin), or raw JSON text (if it starts with `{`).
+/// Relative `recording` and `track` paths resolve relative to the `shot.json` file's parent folder first.
+pub fn load_shot_spec(source: str) -> ShotSpec needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let trimmed = source.trim()
+    let base_dir = if !trimmed.starts_with("{") && trimmed != "-" {
+        (try std.path.parent(trimmed)).ok() ?? ""
+    } else {
+        ""
+    }
+    let text = if trimmed.starts_with("{") {
+        trimmed.clone()
+    } else if trimmed == "-" {
+        let buf = std.bytes.Bytes.new()
+        while true {
+            let got = std.sys.Stdio.read_in(mut buf) catch {
+                std.sys.IoError { kind, .. } => fail problem("cannot read shot JSON from stdin: $kind"),
+            }
+            if got == 0 { break }
+        }
+        std.text.from_utf8_lossy(buf.view_of())
+    } else {
+        std.sys.Fs.read_text(trimmed) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot read shot file $trimmed: $kind"),
+            std.Malformed { .. } => fail problem("shot file $trimmed is not valid UTF-8 text"),
+        }
+    }
+    let spec: ShotSpec = std.json.decode(text) catch {
+        bad => fail problem(what_does_not_fit(bad, text, "{${ArgumentType.schema_members<ShotSpec>()}}")),
+    }
+    if !base_dir.is_empty() {
+        spec.recording = resolve_relative_to(base_dir, spec.recording)
+        for i in 0..spec.follow.len() { spec.follow[i].track = resolve_relative_to(base_dir, spec.follow[i].track) }
+        for i in 0..spec.keep_in_frame.len() { spec.keep_in_frame[i].track = resolve_relative_to(base_dir, spec.keep_in_frame[i].track) }
+    }
+    spec
+}

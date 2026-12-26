@@ -1,0 +1,310 @@
+/// Portable, reusable 3D spherical subject tracks with honest measured / interpolated / lost intervals.
+///
+/// Tracking establishes *where* a subject was on the sphere at each source frame.
+/// Camera following in `ShotSpec` independently decides *how* the camera responds.
+namespace reframe360
+
+/// Honest per-frame observation state — never conflates proximity with identity confidence.
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
+@std.Json(rename_all: "lowercase")
+pub enum TrackStatus {
+    /// Directly segmented/observed by the tracker backend on this frame.
+    Measured
+    /// Smoothly interpolated between two measured frames across a short gap.
+    Interpolated
+    /// Subject was not detected here; position is held from the nearest observation.
+    Lost
+}
+
+/// Optional view context when selecting a subject by a normalised 2D box `[x0, y0, x1, y1]` in a rendered image.
+@derive(Copy, std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct SightingView {
+    /// Camera yaw in degrees used when rendering the displayed image. Leave unset for a full-sphere equirectangular image.
+    @std.Json(omit_empty: true)
+    pub yaw_deg: Option<f64> = .None
+    /// Camera pitch in degrees for a camera view (default 0).
+    pub pitch_deg: f64 = 0.0
+    /// Camera roll in degrees for a camera view (default 0).
+    pub roll_deg: f64 = 0.0
+    /// Horizontal FOV in degrees for a camera view (default 100).
+    pub horizontal_fov_deg: f64 = 100.0
+    /// Projection of the displayed camera view.
+    pub projection: Projection = .Rectilinear
+    /// Aspect ratio (width / height) of the displayed image (default 16/9 for camera views, 2/1 for sphere).
+    @std.Json(omit_empty: true)
+    pub aspect: Option<f64> = .None
+}
+
+/// One user/agent sighting used to initialise or correct a subject track.
+/// Give either spherical `(yaw_deg, pitch_deg, width_deg, height_deg)` OR a normalised `[x0, y0, x1, y1]` `box` (0..1) inside `view`.
+@derive(std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct TrackSighting {
+    /// Source frame number (preferred for exact frame targeting). Provide either `frame` or `time_s`.
+    @std.Json(omit_empty: true)
+    pub frame: Option<u64> = .None
+    /// Source time in seconds (resolved to the nearest source frame when `frame` is omitted).
+    @std.Json(omit_empty: true)
+    pub time_s: Option<f64> = .None
+    /// Spherical yaw in degrees (required if `box` is omitted).
+    @std.Json(omit_empty: true)
+    pub yaw_deg: Option<f64> = .None
+    /// Spherical pitch in degrees (required if `box` is omitted).
+    @std.Json(omit_empty: true)
+    pub pitch_deg: Option<f64> = .None
+    /// Subject angular width in degrees (default 20 if using yaw/pitch).
+    @std.Json(omit_empty: true)
+    pub width_deg: Option<f64> = .None
+    /// Subject angular height in degrees (default 25 if using yaw/pitch).
+    @std.Json(omit_empty: true)
+    pub height_deg: Option<f64> = .None
+    /// Normalised bounding box `[x0, y0, x1, y1]` (0..1) in a displayed image from `recording scan` or `recording inspect`.
+    @std.Json(omit_empty: true)
+    pub r#box: Option<Vec<f64>> = .None
+    /// View parameters of the image that `box` was read from (omit for full-sphere equirectangular).
+    @std.Json(omit_empty: true)
+    pub view: Option<SightingView> = .None
+}
+
+/// Resolved spherical sighting at a concrete source frame.
+@derive(Copy, std.Json)
+pub struct ResolvedSighting {
+    pub frame: u64
+    pub time_s: f64
+    pub yaw_deg: f64
+    pub pitch_deg: f64
+    pub width_deg: f64
+    pub height_deg: f64
+}
+
+/// One per-frame sample in a saved `SubjectTrack`.
+@derive(Copy, std.Json)
+pub struct TrackSample {
+    pub frame: u64
+    pub time_s: f64
+    pub status: TrackStatus
+    pub yaw_deg: f64
+    pub pitch_deg: f64
+    pub width_deg: f64
+    pub height_deg: f64
+}
+
+/// A contiguous frame range for reporting measured / interpolated / lost intervals.
+@derive(Copy, std.Json)
+pub struct FrameInterval {
+    pub from_frame: u64
+    pub to_frame: u64
+    pub from_s: f64
+    pub to_s: f64
+}
+
+/// Serializable rational frame rate.
+@derive(Copy, std.Json, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct FrameRateSpec {
+    /// Numerator (e.g. 25 or 30000).
+    pub frames: u64
+    /// Denominator (e.g. 1 or 1001).
+    pub seconds: u64 = 1
+}
+
+pub fn FrameRateSpec.per_second(rate: FrameRateSpec) -> f64 { rate.frames.to_f64() / rate.seconds.to_f64() }
+
+/// Portable saved subject track file (`<name>.track.json`).
+@derive(std.Json)
+pub struct SubjectTrack {
+    pub version: u64 = 1
+    pub name: str
+    /// Source recording filename (portable; does not embed private machine paths).
+    pub recording: str
+    pub reference_frame: Hold = .World
+    pub heading_smoothing_s: f64 = 1.2
+    pub frame_rate: FrameRateSpec
+    pub start_frame: u64
+    pub end_frame: u64
+    pub backend: str
+    pub sightings: Vec<ResolvedSighting>
+    pub samples: Vec<TrackSample>
+}
+
+/// Resolves a user/agent `TrackSighting` (either spherical angles or 2D box in a displayed image) into spherical coordinates.
+pub fn TrackSighting.resolve(sighting: TrackSighting, clip: Clip) -> ResolvedSighting fails { Problem } {
+    let frame = match (sighting.frame, sighting.time_s) {
+        (.Some(f), _) => {
+            if f >= clip.frame_count {
+                fail problem("sighting frame $f is outside the recording (0..${clip.frame_count - 1})")
+            }
+            f
+        },
+        (.None, .Some(t)) => clip.frame_at(t)?,
+        (.None, .None) => fail problem("each sighting needs `frame` or `time_s`"),
+    }
+    let time_s = hundredths(clip.time_of(frame))
+    if sighting.r#box is .Some(b) {
+        if b.len() != 4 { fail problem("sighting `box` must have 4 normalised numbers [x0, y0, x1, y1] in 0..1") }
+        let (x0, y0, x1, y1) = (b[0], b[1], b[2], b[3])
+        if !(x0 >= 0.0 && y0 >= 0.0 && x1 <= 1.0 && y1 <= 1.0 && x1 > x0 && y1 > y0) {
+            fail problem("sighting `box` [$x0, $y0, $x1, $y1] must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+        }
+        let sv = sighting.view ?? SightingView {}
+        let (view, w, h): (View, f64, f64) = if sv.yaw_deg is .Some(yaw) {
+            Projection.validate_fov(sv.projection, sv.horizontal_fov_deg)?
+            let aspect = sv.aspect ?? (16.0 / 9.0)
+            let w: u64 = 1000
+            let h = std.num.max((1000.0 / aspect).round().to_u64(), 100)
+            let aim = Aim { yaw, pitch: sv.pitch_deg, roll: sv.roll_deg, fov: sv.horizontal_fov_deg, projection: sv.projection }
+            (View.through_camera(aim, w, h), w.to_f64(), h.to_f64())
+        } else {
+            (View.Sphere { width: 2000.0, height: 1000.0 }, 2000.0, 1000.0)
+        }
+        let cx = (x0 + x1) * 0.5 * w
+        let cy = (y0 + y1) * 0.5 * h
+        let center = view.direction(cx, cy)
+        let left = view.direction(x0 * w, cy)
+        let right = view.direction(x1 * w, cy)
+        let top = view.direction(cx, y0 * h)
+        let bottom = view.direction(cx, y1 * h)
+        let (yaw_deg, pitch_deg) = yaw_pitch_of(center)
+        let width_deg = angle_between(left, right).max(1.0)
+        let height_deg = angle_between(top, bottom).max(1.0)
+        return ResolvedSighting {
+            frame, time_s
+            yaw_deg: hundredths(yaw_deg)
+            pitch_deg: hundredths(pitch_deg)
+            width_deg: hundredths(width_deg)
+            height_deg: hundredths(height_deg)
+        }
+    }
+    let yaw_deg = sighting.yaw_deg ?? fail problem("sighting needs either `box` or `yaw_deg` and `pitch_deg`")
+    let pitch_deg = sighting.pitch_deg ?? fail problem("sighting needs either `box` or `yaw_deg` and `pitch_deg`")
+    let width_deg = sighting.width_deg ?? 20.0
+    let height_deg = sighting.height_deg ?? 25.0
+    if !(width_deg > 0.0 && height_deg > 0.0) { fail problem("sighting `width_deg` and `height_deg` must be positive") }
+    ResolvedSighting { frame, time_s, yaw_deg, pitch_deg, width_deg, height_deg }
+}
+
+/// Loads a `SubjectTrack` JSON from disk.
+pub fn SubjectTrack.load(path: str) -> SubjectTrack needs { std.sys.Fs } fails { Problem } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read track file $path: $kind"),
+        std.Malformed { .. } => fail problem("track file $path is not valid UTF-8 text"),
+    }
+    let track: SubjectTrack = std.json.decode(text) catch {
+        std.json.Bad { at, expected, .. } => fail problem("track file $path is not valid JSON at byte $at (expected $expected)"),
+    }
+    if track.samples.is_empty() { fail problem("track file $path has no samples") }
+    track
+}
+
+/// Writes a `SubjectTrack` JSON atomically to disk.
+pub fn SubjectTrack.save(track: SubjectTrack, path: str) needs { std.sys.Fs } fails { Problem } {
+    make_folder_for(path)?
+    std.sys.Fs.write_atomic(path, std.json.encode(track)) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot write track file $path: $kind"),
+    }
+}
+
+/// Honest observation status of the track at source frame `frame`.
+pub fn SubjectTrack.status_at_frame(track: SubjectTrack, frame: u64) -> TrackStatus {
+    if track.samples.is_empty() { return .Lost }
+    if frame < track.samples[0].frame || frame > track.samples[track.samples.len() - 1].frame { return .Lost }
+    let idx = track.samples.view_of().partition_point { s => s.frame < frame }
+    if idx < track.samples.len() && track.samples[idx].frame == frame { return track.samples[idx].status }
+    if idx > 0 { track.samples[idx - 1].status } else { .Lost }
+}
+
+/// Summarises contiguous frame ranges of a given status (`Measured`, `Interpolated`, or `Lost`).
+pub fn SubjectTrack.status_ranges(track: SubjectTrack, wanted: TrackStatus) -> Vec<FrameInterval> {
+    let out: Vec<FrameInterval> = []
+    let i: u64 = 0
+    while i < track.samples.len() {
+        if track.samples[i].status != wanted { i += 1; continue }
+        let start = i
+        while i < track.samples.len() && track.samples[i].status == wanted { i += 1 }
+        let first = track.samples[start]
+        let last = track.samples[i - 1]
+        out.push(FrameInterval { from_frame: first.frame, to_frame: last.frame, from_s: hundredths(first.time_s), to_s: hundredths(last.time_s) })
+    }
+    out
+}
+
+/// Samples the subject's unit 3D direction vector and angular extent `(width_deg, height_deg)` at `source_time_s`,
+/// with optional Gaussian temporal smoothing (`smoothing_s` seconds) to suppress footstep bob.
+pub fn SubjectTrack.direction_and_extent_at(track: SubjectTrack, source_time_s: f64, smoothing_s: f64) -> (Vec3, f64, f64) {
+    let n = track.samples.len()
+    if n == 1 || smoothing_s <= 1.0e-4 {
+        return track.raw_at(source_time_s)
+    }
+    let fps = track.frame_rate.per_second().max(1.0)
+    let sigma_frames = smoothing_s * fps
+    let radius = std.num.min((sigma_frames * 3.0).ceil().to_i64(), 120)
+    let center_pos = (source_time_s * fps - track.samples[0].frame.to_f64()).clamp(0.0, (n - 1).to_f64())
+    let center_idx = center_pos.round().to_i64()
+    let sum_dir = ZERO
+    let sum_w: f64 = 0.0
+    let sum_h: f64 = 0.0
+    let total_weight: f64 = 0.0
+    for offset in -radius..=radius {
+        let idx = std.num.clamp(center_idx + offset, 0, n.to_i64() - 1).to_u64()
+        let dist = (idx.to_f64() - center_pos) / sigma_frames
+        let w = (-0.5 * dist * dist).exp()
+        let s = track.samples[idx]
+        let d = direction_from_yaw_pitch(s.yaw_deg, s.pitch_deg)
+        sum_dir = sum_dir.plus(d.scaled(w))
+        sum_w += s.width_deg * w
+        sum_h += s.height_deg * w
+        total_weight += w
+    }
+    if total_weight <= 1.0e-12 || sum_dir.length() <= 1.0e-9 {
+        return track.raw_at(source_time_s)
+    }
+    (sum_dir.normalized(), sum_w / total_weight, sum_h / total_weight)
+}
+
+priv fn SubjectTrack.raw_at(track: SubjectTrack, source_time_s: f64) -> (Vec3, f64, f64) {
+    let n = track.samples.len()
+    let fps = track.frame_rate.per_second().max(1.0)
+    let pos = (source_time_s * fps - track.samples[0].frame.to_f64()).clamp(0.0, (n - 1).to_f64())
+    let i0 = std.num.min(pos.floor().to_u64(), n - 1)
+    let i1 = std.num.min(i0 + 1, n - 1)
+    let share = (pos - i0.to_f64()).clamp(0.0, 1.0)
+    let s0 = track.samples[i0]
+    let s1 = track.samples[i1]
+    let d0 = direction_from_yaw_pitch(s0.yaw_deg, s0.pitch_deg)
+    let d1 = direction_from_yaw_pitch(s1.yaw_deg, s1.pitch_deg)
+    let d = d0.scaled(1.0 - share).plus(d1.scaled(share)).normalized()
+    let w = s0.width_deg + (s1.width_deg - s0.width_deg) * share
+    let h = s0.height_deg + (s1.height_deg - s0.height_deg) * share
+    (d, w, h)
+}
+
+/// Checks if a subject at `(dir, width_deg, height_deg)` fits inside `view` (`width x height`) with normalised `margin`.
+/// Returns `(fits, min_clearance_fraction)`.
+pub fn subject_fits_in_view(view: View, width: u64, height: u64, dir: Vec3, width_deg: f64, height_deg: f64, margin: f64) -> (bool, f64) {
+    let d = dir.normalized()
+    // Build orthonormal tangent basis around `d` to test its 4 cardinal bounding-box edges.
+    let up_ref = if d.y.abs() < 0.95 { UP } else { FORWARD }
+    let right = up_ref.cross(d).normalized()
+    let up = d.cross(right).normalized()
+    let half_w = radians(width_deg * 0.5)
+    let half_h = radians(height_deg * 0.5)
+    let test_dirs = [
+        d,
+        d.scaled(half_w.cos()).plus(right.scaled(half_w.sin())).normalized(),
+        d.scaled(half_w.cos()).minus(right.scaled(half_w.sin())).normalized(),
+        d.scaled(half_h.cos()).plus(up.scaled(half_h.sin())).normalized(),
+        d.scaled(half_h.cos()).minus(up.scaled(half_h.sin())).normalized(),
+    ]
+    let min_clear: f64 = 1.0
+    let w = width.to_f64()
+    let h = height.to_f64()
+    for ray in test_dirs {
+        let Some((px, py)) = view.position(ray) else { return (false, -1.0) }
+        let nx = px / w
+        let ny = py / h
+        let clear = nx.min(1.0 - nx).min(ny).min(1.0 - ny)
+        min_clear = min_clear.min(clear)
+    }
+    (min_clear >= margin, min_clear)
+}

@@ -1,7 +1,7 @@
-/// `reframe360 <tool> ...` runs one tool; `reframe360 mcp` serves them all to an agent.
+/// `reframe360 <noun> <verb> ...` (or `<noun>-<verb> ...`) runs one tool; `reframe360 mcp` serves them all to an agent.
 namespace reframe360
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     std.sys.Process.ignore_sigpipe()
@@ -15,8 +15,37 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
     }
 }
 
-/// Runs one tool: prints the facts and leaves the picture or video where the caller asked.
-priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+/// Normalises nested noun-verb CLI invocations (`reframe360 recording scan ...`) to the derived
+/// hyphenated command (`reframe360 recording-scan ...`), while keeping flat hyphenated invocations working too.
+/// Note: `std.os.args()` in Blood excludes `argv[0]`, so `args[0]` is the first user argument.
+priv fn normalise_args(args: Vec<str>) -> (Vec<str>, Option<str>) {
+    if args.is_empty() { return (args.clone(), .None) }
+    let noun = args[0].clone()
+    let is_group = noun == "recording" || noun == "track" || noun == "shot" || noun == "clip"
+    if !is_group { return (args.clone(), .None) }
+    if args.len() == 1 || args[1] == "-h" || args[1] == "--help" {
+        let help = match noun {
+            "recording" => "reframe360 recording — discover and inspect raw 360° .insv/.lrv recordings\n\nSubcommands:\n  recording list <folder>        List paired recordings, colour profiles, thumbnails, and exported clips\n  recording scan <path> -o DIR   Fast adaptive contact sheets (horizon band by default, --full-sphere opt-in)\n  recording inspect <file>       Full-sphere grid/seam view or regional crop + IMU blur-spike diagnostics\n",
+            "track" => "reframe360 track — create, refine, and inspect portable 3D spherical subject tracks\n\nSubcommands:\n  track create <file> --name N -o track.json --sightings [...]   Track a subject and verify crops\n  track correct <track.json> --recording <file> --sightings [...] Refine drift/lost frames\n  track inspect <track.json> --recording <file> -o sheet.jpg      Inspect crops and measured/lost intervals\n",
+            "shot" => "reframe360 shot — author, shift-left validate, and preview one editable shot.json\n\nSubcommands:\n  shot init <recording-or-clip>     Generate starter shot.json or extract embedded shot from a master clip\n  shot validate <shot.json | ->     Check optical contradictions, blur spikes, seam crossings, framing, cut handoff\n  shot preview <shot.json | -> -o   Render stills (.jpg) or fast proxy preview video (.mp4/.mov)\n",
+            _ => "reframe360 clip — export full-quality flat masters and inspect ANY flat .mp4/.mov video\n\nSubcommands:\n  clip export <shot.json | -> -o out.mov --color-grade ...   Full 8K export with post-export verification\n  clip inspect <video>                                       Probe bitrate, audio sync, scene cuts, repeated frames, focus drops\n  clip frames <video> -o DIR                                 Extract every frame (every=1) at native resolution by default\n",
+        }
+        return (args.clone(), .Some(help))
+    }
+    if args[1].starts_with("-") { return (args.clone(), .None) }
+    let rewritten: Vec<str> = ["$noun-${args[1]}"]
+    for i in 2..args.len() { rewritten.push(args[i].clone()) }
+    (rewritten, .None)
+}
+
+/// Runs one tool: prints structured JSON facts to stdout and leaves pictures/videos where requested.
+/// Progress and errors go exclusively to stderr so stdout stays cleanly pipeable.
+priv fn run_command(raw_args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let (args, group_help) = normalise_args(raw_args)
+    if group_help is .Some(help) {
+        std.sys.Stdio.write_out(help)?
+        return 0
+    }
     let complaint = Complaint.in_command(args)
     let tool = cli.parse_versioned<Tool>("reframe360", VERSION, args) catch {
         usage => {
@@ -30,7 +59,11 @@ priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, s
     }
     let shows_progress = std.sys.Stdio.is_tty(2)
     let answered = try {
-        if tool.output_path() is .None && !(tool is .ListClips(_)) { fail problem("add `--output-path sheet.jpg`, to say where the picture goes") }
+        if tool.output_path() is .None && tool is .RecordingScan(_) { fail problem("give an empty folder for the contact sheets, for example -o sheets") }
+        if tool.output_path() is .None && tool is .RecordingInspect(_) { fail problem("add `-o inspect.jpg` to say where the inspection sheet goes") }
+        if tool.output_path() is .None && tool is .TrackInspect(_) { fail problem("add `-o track.jpg` to say where the verification sheet goes") }
+        if tool.output_path() is .None && tool is .ShotPreview(_) { fail problem("add `-o preview.jpg` (stills) or `-o preview.mp4` (proxy video)") }
+        if tool.output_path() is .None && tool is .ClipFrames(_) { fail problem("add `-o frames/` to say where the native-resolution frame images go") }
         tool.run({ done, total =>
             if shows_progress { let _ = try std.sys.Stdio.write_err_bytes("\r$done of $total frames") }
             true
@@ -40,5 +73,9 @@ priv fn run_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, s
     let said = match answered { .Ok(reply) => reply.facts.clone(), .Err(problem) => "reframe360: ${problem.explained()}" }
     if answered is .Ok(_) { std.sys.Stdio.write_out("$said\n")? } else { std.sys.Stdio.eprintln(said) }
     if complaint is .Some(said_with_it) { std.sys.Stdio.eprintln(said_with_it.pass_on(said, answered is .Err(_))) }
-    if answered is .Ok(_) { 0 } else { 1 }
+    match answered {
+        .Ok(_) => 0,
+        .Err(Problem { is_ours: false, .. }) => 2,
+        .Err(Problem { is_ours: true, .. }) => 1,
+    }
 }

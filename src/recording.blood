@@ -18,6 +18,20 @@ priv const EXPOSURE_SAMPLE_BYTES: u64 = 16
 /// gyro on X5 (0.5 ms, 0.3 ms scatter) and consistent with X6 footage.
 priv const SENSOR_LAG_SECONDS: f64 = 0.0005
 
+/// Lens cover / filter optical scaling profile. `auto` reads what the camera recorded.
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
+@std.Json(rename_all: "lowercase")
+pub enum LensProfile {
+    /// Use what the camera recorded in its metadata (bare lens, lens guard, or ND filter).
+    Auto
+    /// Force bare-lens calibration with no cover scaling.
+    Bare
+    /// Apply ND filter optical cover scaling for this camera model.
+    Nd
+    /// Apply lens guard optical cover scaling for this camera model.
+    Guard
+}
+
 pub struct Recording {
     pub camera: str
     /// See `Overview.recorded_at`.
@@ -37,6 +51,8 @@ pub struct Recording {
     pub motion: Vec<MotionSample>
     /// For each lens, when the middle row of each video frame was exposed.
     pub frame_times: [Vec<f64>; 2]
+    /// For each lens, the physical shutter exposure duration in seconds for each video frame.
+    pub frame_exposures: [Vec<f64>; 2]
 }
 
 @derive(Copy)
@@ -98,6 +114,33 @@ pub fn Overview.read(path: str) -> Overview needs { std.sys.Fs } fails { Problem
     parsed?
 }
 
+/// Optical cover scale for an explicit lens profile override.
+pub fn Recording.cover_scale_for(recording: Recording, profile: LensProfile) -> f64 {
+    match profile {
+        .Auto => recording.cover_scale,
+        .Bare => 1.0,
+        .Nd | .Guard => match recording.camera {
+            "Insta360 X4" => 1.015,
+            "Insta360 X5" => 1.024,
+            _ => 1.0225,
+        },
+    }
+}
+
+/// Peak instantaneous angular rate of the camera body (deg/s) during `[from_time, to_time]`.
+pub fn Recording.peak_gyro_deg_per_s(recording: Recording, from_time: f64, to_time: f64) -> f64 {
+    let motion = recording.motion.view_of()
+    if motion.is_empty() { return 0.0 }
+    let i = motion.partition_point { sample => sample.time < from_time }
+    if i > 0 { i -= 1 }
+    let peak: f64 = 0.0
+    while i < motion.len() && motion[i].time <= to_time {
+        peak = peak.max(degrees(motion[i].turn_rate.length()))
+        i += 1
+    }
+    peak
+}
+
 /// The fastest the camera was turned between two moments of its clock, in degrees per second, averaged over tenths of a
 /// second.
 pub fn Recording.fastest_turn(recording: Recording, from_time: f64, to_time: f64) -> f64 {
@@ -126,7 +169,7 @@ pub fn Recording.filmed_at(recording: Recording, seconds: f64) -> Option<std.tim
 
 pub fn open_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Problem } {
     std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
-        std.sys.IoError { kind, .. } => fail problem("cannot open $path: $kind. list_clips shows what is in a folder"),
+        std.sys.IoError { kind, .. } => fail problem("cannot open $path: $kind. `recording list` shows what is in a folder"),
     }
 }
 
@@ -136,7 +179,7 @@ priv fn read_metadata(file: [u8], path: str) -> Metadata fails { Problem } {
     let span = record(file, RECORD_METADATA) ?? fail problem(if is_recording(path) {
         "$path does not end the way a recording does. Either it was not copied completely, or another app has changed it: copy it from the camera again"
     } else {
-        "$path is not a recording from the camera. Only the camera's own .insv and .lrv files hold what the lenses and the motion sensor saw, and no exported video does"
+        "$path is a flat video (no Insta360 360-degree dual-lens streams or camera trailer), not a raw .insv/.lrv 360 recording. Use `clip inspect` or `clip frames` to examine flat videos, or edit flat clips (cuts, transitions, grading beyond Log/LUT, uniform slow-mo, audio cleanup, assembly) in an NLE such as DaVinci Resolve"
     })
     parse_metadata(file[span.from_byte..span.to_byte]) catch {
         proto.Error { .. } => fail fault("the camera's notes in $path cannot be read"),
@@ -183,6 +226,8 @@ priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
     let clock_start = motion_bytes.load_u64_le(0)
     let front = record(file, RECORD_EXPOSURE_FRONT) ?? fail fault("$path has no exposure times, so its frames cannot be matched to the camera's motion")
     let back = record(file, RECORD_EXPOSURE_BACK) ?? front
+    let (front_times, front_exposures) = frame_times_and_exposures(file[front.from_byte..front.to_byte], clock_start, metadata)
+    let (back_times, back_exposures) = frame_times_and_exposures(file[back.from_byte..back.to_byte], clock_start, metadata)
     Recording {
         camera: metadata.camera.clone()
         recorded_at: written_out(metadata.recorded_at)
@@ -193,10 +238,8 @@ priv fn parse_recording(file: [u8], path: str) -> Recording fails { Problem } {
         front_track: if metadata.tracks_in_calibration_order { 0 } else { 1 }
         readout_seconds: metadata.readout_ms / 1000.0
         motion: motion_samples(motion_bytes, clock_start, metadata)
-        frame_times: [
-            frame_times(file[front.from_byte..front.to_byte], clock_start, metadata),
-            frame_times(file[back.from_byte..back.to_byte], clock_start, metadata),
-        ]
+        frame_times: [front_times, back_times]
+        frame_exposures: [front_exposures, back_exposures]
     }
 }
 
@@ -337,8 +380,9 @@ priv fn chip_axes_to_camera(bytes: [u8], at: u64) -> Vec3 {
 
 /// Exposures are recorded from before the first video frame, so counting starts at the one stamped as that frame. The
 /// stamp marks the end of the exposure; the picture shows its middle.
-priv fn frame_times(bytes: [u8], clock_start: u64, metadata: Metadata) -> Vec<f64> {
+priv fn frame_times_and_exposures(bytes: [u8], clock_start: u64, metadata: Metadata) -> (Vec<f64>, Vec<f64>) {
     let times: Vec<f64> = []
+    let exposures: Vec<f64> = []
     for i in 0..bytes.len() / EXPOSURE_SAMPLE_BYTES {
         let at = i * EXPOSURE_SAMPLE_BYTES
         let stamp = bytes.load_u64_le(at)
@@ -346,7 +390,8 @@ priv fn frame_times(bytes: [u8], clock_start: u64, metadata: Metadata) -> Vec<f6
             let exposure_seconds = std.f64.from_bits(bytes.load_u64_le(at + 8))
             let since_start = stamp.to_i64() - clock_start.to_i64()
             times.push(since_start.to_f64() / 1.0e6 + metadata.motion_delay_ms / 1000.0 - SENSOR_LAG_SECONDS - exposure_seconds * 0.5)
+            exposures.push(exposure_seconds)
         }
     }
-    times
+    (times, exposures)
 }

@@ -1,128 +1,350 @@
-/// The tools an agent has. The command line and the MCP server offer the same ones, and both take their help from the
-/// comments here: the one on a tool says when to use it, the ones on its fields describe the arguments. So do the
-/// explanations of what is wrong with a call.
+/// The tools an agent has. The CLI and MCP server expose the exact same orthogonal primitives,
+/// generated at compile time from the structs and `///` doc comments here.
+///
+/// Four noun groups follow Unix / clig.dev principles:
+///   recording {list, scan, inspect}  — discover and examine raw 360° .insv/.lrv recordings
+///   track     {create, correct, inspect} — build and verify reusable 3D spherical subject tracks
+///   shot      {init, validate, preview}  — author, shift-left validate, and preview one editable shot.json
+///   clip      {export, inspect, frames}  — render full-quality flat masters and inspect any flat .mp4/.mov
 namespace reframe360
 
-/// Turns 360 recordings from Insta360 cameras into normal video clips: look around the whole sphere, aim a virtual camera, render.
+/// Turns raw 360° Insta360 recordings (.insv/.lrv) into clean flat clips ready for DaVinci Resolve or any NLE.
 @derive(cli.Command, ToolList)
 pub enum Tool {
-    /// Shows what is in a folder: every 360 recording with its first moment, length and colour, and every clip that was already made from one, with its colour and with the recording and keyframes that make it again.
-    ListClips(ListClips)
-    /// Shows everything around the camera at several moments of a recording: the whole sphere laid flat, horizon level, with a yaw and pitch grid. Use it to find out what happens in a recording, and to read the yaw and pitch of a subject off the grid. Red dots mark where the pictures of the two lenses meet: things near the camera can look broken there. `swings` in the answer says when the camera itself was swung round, from and to which second.
-    InspectSphere(InspectSphere)
-    /// Shows stills of a planned camera move, framed as reframe_clip would render them, within seconds. Use it to check that the subject stays in the picture, and adjust the keyframes, before you render. To watch and hear the move, use reframe_clip with `draft`. `swings` in the answer says between which `t` the camera itself was swung round: the recording is blurred there, more than these small stills show.
-    PreviewReframe(PreviewReframe)
-    /// Renders a camera move through a recording as a normal video clip, steady and with the recording's sound. With `draft` it takes seconds: watch and listen to that first. The finished clip remembers its colour, its recording and its keyframes, and list_clips reads them back.
-    ReframeClip(ReframeClip)
-    /// Serves these tools to an AI agent: a Model Context Protocol server on standard input and output.
+    /// Lists raw 360° recordings (.insv/.lrv paired) in a folder with duration, colour profile, and first-frame thumbnails, plus finished reframe360 clips and their embedded shot metadata.
+    RecordingList(RecordingList)
+    /// Scans a whole folder or single 360° recording into numbered JPEG contact sheets. Adaptively budgets ~24 pages and crops to the horizon band (-25°..+45°) by default for sharper detail; use `full_sphere` for overhead/ground or `yaw`/`pitch`/`fov` with `interval`/`every_nth_frame` to zoom into specific moments.
+    RecordingScan(RecordingScan)
+    /// Inspects exact frames of one raw 360° recording as a full sphere (with yaw/pitch grid, red dual-lens seam, and optional planned shot outline) or as a directional camera view, returning IMU swing, raw camera-shake blur spike, and low-gravity-trust diagnostics.
+    RecordingInspect(RecordingInspect)
+    /// Tracks a subject through a 360° recording from one or more sightings (spherical angles or 2D box in a displayed view), saves a portable `.track.json`, and returns honest measured/interpolated/lost ranges plus a verification contact sheet.
+    TrackCreate(TrackCreate)
+    /// Adds or replaces sighting(s) on an existing `.track.json` and retracks to fix drift or lost intervals, returning updated measured/interpolated/lost ranges and a refreshed verification contact sheet.
+    TrackCorrect(TrackCorrect)
+    /// Renders a verification contact sheet of cropped views and bounding boxes along an existing `.track.json` and reports its measured/interpolated/lost intervals.
+    TrackInspect(TrackInspect)
+    /// Creates an editable `shot.json` starter from a raw 360° recording, or extracts the embedded `shot.json` from an existing reframe360 exported clip so you can revise and re-render it.
+    ShotInit(ShotInit)
+    /// Validates a `shot.json` before rendering: rejects optical/schema contradictions (such as rectilinear FOV >= 150°) and reports exact output-frame raw blur spikes, seam crossings, low-gravity intervals, over-zoom, keep_in_frame violations, slow-motion segments, and entry/exit cut-handoff motion.
+    ShotValidate(ShotValidate)
+    /// Previews a `shot.json` as either a stills contact sheet (default / .jpg) or a fast proxy video (.mp4/.mov) over the full shot or a frame range, using the exact same camera/timing math as `clip export` and explicitly stamping `is_preview: true`.
+    ShotPreview(ShotPreview)
+    /// Exports a full-quality flat clip from a `shot.json` (.mov 10-bit ProRes 422 HQ master with embedded shot metadata, or .mp4 H.264 with optional `--strip-metadata`). Requires an explicit `color_grade` and runs mandatory post-export verification of frame count, audio sync, dimensions, and colour tags.
+    ClipExport(ClipExport)
+    /// Inspects ANY flat .mp4 or .mov video (reframe360 export or NLE assembly): reads embedded shot metadata if present, checks bitrate/bpp and audio sync, and scans every frame for scene cuts, repeated/near-identical adjacent frames, and sudden single-frame focus/blur drops.
+    ClipInspect(ClipInspect)
+    /// Reads actual encoded frames from ANY flat .mp4 or .mov at native resolution and every single frame (`every: 1`) by default in bounded pages or around a cut timestamp (`around_second`, `radius_frames`). Explicitly warns if `every > 1` or `max_width` subsamples the video.
+    ClipFrames(ClipFrames)
+    /// Serves these tools to an AI agent over the Model Context Protocol (JSON-RPC on stdin/stdout).
     Mcp
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
-pub struct ListClips {
-    /// The folder to look in, with the folders inside it.
+pub struct RecordingList {
+    /// Folder to scan recursively for Insta360 recordings (.insv/.lrv) and exported clips.
     @cli.Command(positional: true)
     pub folder: str
-    /// Leave out this many recordings at the start, to see the next ones when there are more than fit on one sheet.
+    /// Skip this many recordings from the start to paginate large folders.
     pub skip: u64 = 0
-    /// Also save the sheet here, as a JPEG.
+    /// Optional path to save the overview thumbnail sheet as a JPEG.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
-    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round. Leave out names, places and dates, because it may end up in public.
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
     pub complaints: Option<str> = .None
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
-pub struct InspectSphere {
-    /// The recording: an .insv original or its .lrv proxy.
+pub struct RecordingScan {
+    /// Raw 360° recording (.insv/.lrv) or a folder (scanned recursively, skipping damaged recordings).
     @cli.Command(positional: true)
     pub input_path: str
-    /// How many moments to show, spread evenly from `start` to `end`. At most 18; 1 or 2 show the most detail.
-    pub count: u64 = 6
-    /// Exact moments to show, in seconds, instead of `count`.
-    @cli.Command(short: "t", delimiter: ",")
-    pub times: Vec<f64> = []
-    /// Look from this second of the recording. Defaults to its start, or to the first keyframe.
+    /// Empty destination folder for JPEG contact sheets and index.json (required on CLI and for folders).
+    @cli.Command(short: "o")
+    pub output_path: Option<str> = .None
+    /// Decode from full-quality 8K .insv originals instead of proxies (use on short time ranges for fine detail).
+    pub original: bool = false
+    /// Render the full -90°..+90° sphere instead of the default -25°..+45° horizon band.
+    pub full_sphere: bool = false
+    /// Rotate the horizon-band or full-sphere unwrap horizontally by this many degrees (e.g. 180 puts rear-mounted forward view in the centre instead of split across the edges).
+    pub center_yaw: f64 = 0.0
+    /// Sampling interval in seconds. Omit for an adaptive default targeting ~24 pages across the scan.
+    pub interval: Option<f64> = .None
+    /// Take every Nth source frame instead of a time interval (1 = every single frame).
+    pub every_nth_frame: Option<u64> = .None
+    /// Start time in seconds (single recording only).
     pub start: Option<f64> = .None
-    /// Look up to this second of the recording. Defaults to its end, or to the last keyframe.
+    /// End time in seconds (single recording only).
     pub end: Option<f64> = .None
-    /// A planned camera move. Its framing is drawn on the sphere as a yellow outline, which shows whether heads and tall things fit.
-    pub keyframes: Keyframes = Keyframes { list: [] }
-    /// Width of the planned clip, for the shape of the outline.
-    pub width: u64 = 1920
-    /// Height of the planned clip, for the shape of the outline.
-    pub height: u64 = 1080
-    /// What yaw is measured from. `world`, the default: where the front lens faced in the first frame, all through the recording. `follow`: the camera's own heading, smoothed. `camera`: the front lens, with nothing stabilised. Render with the mode you looked with.
-    pub mode: Hold = Hold.World
-    /// In `follow` mode, over how many seconds the view catches up with the camera.
-    pub follow_seconds: f64 = 1.2
-    /// Also save the sheet here, as a JPEG.
-    @cli.Command(short: "o")
-    pub output_path: Option<str> = .None
-    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round. Leave out names, places and dates, because it may end up in public.
+    /// Tiles per contact sheet, 1 to 48 (default 15).
+    pub per_sheet: u64 = 15
+    /// Seek directly to one 1-indexed page of a single recording.
+    pub page: Option<u64> = .None
+    /// Render a 16:9 directional view at this yaw (degrees right of start) instead of the sphere band.
+    pub yaw: Option<f64> = .None
+    /// Pitch in degrees above the horizon for a directional view (requires `yaw`).
+    pub pitch: f64 = 0.0
+    /// Horizontal FOV in degrees for a directional view (requires `yaw`).
+    pub fov: f64 = 100.0
+    /// Stabilisation reference frame: `world`, `camera_heading`, or `camera`.
+    pub reference_frame: Hold = Hold.World
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
     pub complaints: Option<str> = .None
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
-pub struct PreviewReframe {
-    /// The recording: an .insv original or its .lrv proxy.
+pub struct RecordingInspect {
+    /// Raw 360° recording (.insv or .lrv).
     @cli.Command(positional: true)
     pub input_path: str
-    /// Where the virtual camera looks at each moment. It moves smoothly from one to the next. The clip runs from the first to the last.
-    pub keyframes: Keyframes
-    /// How many stills of the clip to show, the first and last included. At most 24. They are in normal colour, whatever the recording's is.
-    pub count: u64 = 9
-    /// Exact moments to show, in seconds from the start of the clip, instead of `count`. One or two show the most detail.
+    /// Number of evenly spaced moments to show (1..18) when `frames` and `times` are omitted.
+    pub count: u64 = 6
+    /// Exact source frame numbers to inspect.
+    @cli.Command(delimiter: ",")
+    pub frames: Vec<u64> = []
+    /// Exact source times in seconds to inspect (ignored if `frames` is given).
     @cli.Command(short: "t", delimiter: ",")
     pub times: Vec<f64> = []
-    /// Width of the planned clip in pixels.
+    /// Start time in seconds for evenly spaced sampling.
+    pub start: Option<f64> = .None
+    /// End time in seconds for evenly spaced sampling.
+    pub end: Option<f64> = .None
+    /// Decode from the 8K .insv original instead of the proxy.
+    pub original: bool = false
+    /// Optional yaw (degrees) to render a directional camera crop instead of the full sphere.
+    pub yaw: Option<f64> = .None
+    /// Pitch in degrees for a directional crop (requires `yaw`).
+    pub pitch: f64 = 0.0
+    /// Horizontal FOV in degrees for a directional crop (requires `yaw`).
+    pub fov: f64 = 90.0
+    /// Lens projection for a directional crop (`rectilinear`, `panini`, `fisheye`, `stereographic`).
+    pub projection: Projection = Projection.Rectilinear
+    /// Optional `shot.json` path (or inline JSON) whose planned framing outline is drawn in yellow on the sphere.
+    pub shot: Option<str> = .None
+    /// Width for regional crop or shot outline aspect (default 1920).
     pub width: u64 = 1920
-    /// Height of the planned clip in pixels.
+    /// Height for regional crop or shot outline aspect (default 1080).
     pub height: u64 = 1080
-    /// What the picture holds on to. `world`, the default: a level horizon and a fixed direction. `follow`: a level horizon, turning smoothly with the camera. `camera`: nothing, so it shakes as the camera did.
-    pub mode: Hold = Hold.World
-    /// In `follow` mode, over how many seconds the view catches up with the camera.
-    pub follow_seconds: f64 = 1.2
-    /// Blur for the virtual camera's own moves, as the shutter angle of a film camera: 180 looks natural, 0 keeps every frame sharp, 360 smears most. It blurs everything in view, so where the view turns fast to follow someone, use 0 to 45 or they smear too.
-    pub shutter_angle: f64 = 180.0
-    /// Also save the stills here, as a JPEG.
+    /// Stabilisation reference frame: `world`, `camera_heading`, or `camera`.
+    pub reference_frame: Hold = Hold.World
+    /// Smoothing window in seconds when `reference_frame` is `camera_heading`.
+    pub heading_smoothing_s: f64 = 1.2
+    /// Lens cover / filter optical profile: `auto`, `bare`, `nd`, or `guard`.
+    pub lens_profile: LensProfile = LensProfile.Auto
+    /// Path to save the inspection JPEG sheet.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
-    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round. Leave out names, places and dates, because it may end up in public.
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
     pub complaints: Option<str> = .None
+}
+
+/// JSON list of `TrackSighting`s, also accepted as a JSON CLI flag value.
+@derive(std.Json)
+@std.Json(transparent)
+pub struct TrackSightings { pub list: Vec<TrackSighting> }
+
+impl ArgumentType for TrackSightings { fn schema_members() -> str { ArgumentType.schema_members<Vec<TrackSighting>>() } }
+
+impl cli.Value for TrackSightings {
+    fn kind() -> cli.Kind { .One }
+    fn choices() -> Vec<str> { [] }
+    fn read(move texts: Vec<str>) -> TrackSightings fails { cli.ValueError } {
+        std.json.decode(texts[0]) catch {
+            bad => fail cli.ValueError {
+                text: texts[0].clone()
+                expected: "a JSON array of sightings, e.g. [{\"frame\":100,\"yaw_deg\":45,\"pitch_deg\":10,\"width_deg\":18,\"height_deg\":25}]"
+                detail: what_does_not_fit(bad, texts[0], "{\"properties\":{\"sightings\":{${ArgumentType.schema_members<TrackSightings>()}}}}")
+            },
+        }
+    }
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
-pub struct ReframeClip {
-    /// The recording. Given a .lrv proxy, the full-quality .insv beside it is used if it is there.
+pub struct TrackCreate {
+    /// Raw 360° recording (.insv or .lrv).
     @cli.Command(positional: true)
     pub input_path: str
-    /// The clip to write. `.mov` is 10-bit ProRes 422 HQ, for editing. `.mp4` is H.264, for sharing.
+    /// Human/agent label for this subject (e.g. `highway_sign`, `walker`, `bridge`).
+    pub name: str
+    /// Destination path for the portable `.track.json` file.
     @cli.Command(short: "o")
     pub output_path: str
-    /// The colour of the clip. Ask the person you work for, unless they have said. `none` keeps what the camera recorded, for somebody who will grade it: a clip from an I-Log recording then looks grey. `rec709` is normal colour, ready to watch. Or the path of a .cube file, for a look of their own. A draft is easiest to judge in `rec709`, whatever the clip will have.
-    pub grade: str
-    /// Where the virtual camera looks at each moment. It moves smoothly from one to the next. The clip runs from the first to the last.
-    pub keyframes: Keyframes
-    /// A quick, small version of the same clip, made from the proxy, to watch and listen to before the full render. `width` and `height` only give its shape.
-    pub draft: bool = false
-    /// Width in pixels. 1080 with height 1920 makes a vertical clip.
+    /// One or more sightings locating the subject (either spherical angles or 2D `box` in a displayed `view`).
+    pub sightings: TrackSightings
+    /// Start time in seconds (defaults to earliest sighting or 0).
+    pub start: Option<f64> = .None
+    /// End time in seconds (defaults to latest sighting + 5s or recording end).
+    pub end: Option<f64> = .None
+    /// Stabilisation reference frame (`world`, `camera_heading`, or `camera`); must match the shot that uses this track.
+    pub reference_frame: Hold = Hold.World
+    /// Smoothing window in seconds when `reference_frame` is `camera_heading`.
+    pub heading_smoothing_s: f64 = 1.2
+    /// Decode from the 8K .insv original (recommended for small distant subjects < 12°).
+    pub original: bool = false
+    /// Optional path to save the verification contact sheet JPEG showing tracked crops and boxes.
+    pub sheet_path: Option<str> = .None
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct TrackCorrect {
+    /// Existing `.track.json` file to refine.
+    @cli.Command(positional: true)
+    pub track_path: str
+    /// Path to the raw 360° recording (.insv or .lrv) that the track belongs to.
+    pub recording: str
+    /// One or more corrective sightings (replaces any prior sighting on the same frame and retracks).
+    pub sightings: TrackSightings
+    /// Decode from the 8K .insv original.
+    pub original: bool = false
+    /// Optional path to save the refreshed verification contact sheet JPEG.
+    pub sheet_path: Option<str> = .None
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct TrackInspect {
+    /// Saved `.track.json` file to inspect.
+    @cli.Command(positional: true)
+    pub track_path: str
+    /// Path to the raw 360° recording (.insv or .lrv) for rendering verification crops.
+    pub recording: str
+    /// Number of verification crops to show (1..16, default 9).
+    pub count: u64 = 9
+    /// Optional path to save the verification contact sheet JPEG.
+    @cli.Command(short: "o")
+    pub output_path: Option<str> = .None
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct ShotInit {
+    /// Raw 360° recording (.insv/.lrv) to start a new shot from, OR an exported reframe360 clip (.mov/.mp4) to extract its embedded shot.json.
+    @cli.Command(positional: true)
+    pub input_path: str
+    /// Optional path to the source recording when reopening an exported clip whose embedded metadata stores only the filename.
+    pub recording: Option<str> = .None
+    /// Optional destination path for the generated `shot.json` (also always printed to stdout for Unix piping).
+    @cli.Command(short: "o")
+    pub output_path: Option<str> = .None
+    /// Start time in seconds (default 0).
+    pub start: Option<f64> = .None
+    /// End time in seconds (default start + 5s).
+    pub end: Option<f64> = .None
+    /// Initial yaw in degrees (default 0).
+    pub yaw: f64 = 0.0
+    /// Initial pitch in degrees (default 0).
+    pub pitch: f64 = 0.0
+    /// Initial horizontal FOV in degrees (default 80).
+    pub fov: f64 = 80.0
+    /// Virtual lens projection (`rectilinear`, `panini`, `fisheye`, `stereographic`).
+    pub projection: Projection = Projection.Rectilinear
+    /// Stabilisation reference frame (`world`, `camera_heading`, or `camera`).
+    pub reference_frame: Hold = Hold.World
+    /// Output width in pixels (default 1920).
     pub width: u64 = 1920
-    /// Height in pixels.
+    /// Output height in pixels (default 1080).
     pub height: u64 = 1080
-    /// What the picture holds on to. `world`, the default: a level horizon and a fixed direction. `follow`: a level horizon, turning smoothly with the camera. `camera`: nothing, so it shakes as the camera did.
-    pub mode: Hold = Hold.World
-    /// In `follow` mode, over how many seconds the view catches up with the camera.
-    pub follow_seconds: f64 = 1.2
-    /// Blur for the virtual camera's own moves, as the shutter angle of a film camera: 180 looks natural, 0 keeps every frame sharp, 360 smears most. It blurs everything in view, so where the view turns fast to follow someone, use 0 to 45 or they smear too.
-    pub shutter_angle: f64 = 180.0
-    /// `clip`, the default, keeps the recording's sound, unless the clip changes its speed. `none` leaves the clip silent.
-    pub sound: Sound = Sound.Clip
-    /// What got in your way since your last call, if anything: what you tried, what you expected and what you got. Or what these tools should be able to do and cannot, whether you miss it or the person you work for. It helps their makers, even if you found a way round. Leave out names, places and dates, because it may end up in public.
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct ShotValidate {
+    /// Path to `shot.json`, inline JSON text, or `-` to read from stdin (CLI only; do not pass `-` over MCP).
+    @cli.Command(positional: true)
+    pub shot: str
+    /// Check only offline schema/optics contradictions without opening the recording.
+    pub offline_only: bool = false
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct ShotPreview {
+    /// Path to `shot.json`, inline JSON text, or `-` to read from stdin (CLI only; do not pass `-` over MCP).
+    @cli.Command(positional: true)
+    pub shot: str
+    /// Output path: `.jpg` for a stills contact sheet, or `.mp4`/`.mov` for a fast proxy preview video stamped `is_preview: true`.
+    @cli.Command(short: "o")
+    pub output_path: Option<str> = .None
+    /// Colour look for judging the preview: `rec709` (default), `none`, or a `.cube` LUT path.
+    pub color_grade: str = "rec709"
+    /// Number of stills for a contact sheet preview (1..24, default 9).
+    pub count: u64 = 9
+    /// Exact output frame indices to show in a stills preview.
+    @cli.Command(delimiter: ",")
+    pub frames: Vec<u64> = []
+    /// Optional start output frame (inclusive) to preview a specific subrange.
+    pub start_frame: Option<u64> = .None
+    /// Optional end output frame (exclusive) to preview a specific subrange.
+    pub end_frame: Option<u64> = .None
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct ClipExport {
+    /// Path to `shot.json`, inline JSON text, or `-` to read from stdin (CLI only; do not pass `-` over MCP).
+    @cli.Command(positional: true)
+    pub shot: str
+    /// Destination file: `.mov` (10-bit ProRes 422 HQ master for DaVinci Resolve / NLEs) or `.mp4` (H.264 viewing copy).
+    @cli.Command(short: "o")
+    pub output_path: str
+    /// Explicit colour pipeline: `none` (keep camera-native I-Log/HLG for grading), `rec709` (normal viewing colour), or a `.cube` LUT path.
+    pub color_grade: str
+    /// Strip recording filename, filming date, timecode, and embedded shot JSON for public sharing while keeping colour tags intact.
+    pub strip_metadata: bool = false
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct ClipInspect {
+    /// Path to ANY flat `.mp4` or `.mov` video (reframe360 export, NLE assembly, or delivery encode).
+    @cli.Command(positional: true)
+    pub input_path: str
+    /// Skip the single-pass luma scan for scene cuts, repeated frames, and focus drops (metadata/stream probe only).
+    pub skip_frame_scan: bool = false
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct ClipFrames {
+    /// Path to ANY flat `.mp4` or `.mov` video.
+    @cli.Command(positional: true)
+    pub input_path: str
+    /// Directory where extracted frame JPEGs (`f000000.jpg`, ...) will be written.
+    @cli.Command(short: "o")
+    pub output_dir: Option<str> = .None
+    /// First frame index to read (0-indexed, default 0). Ignored when `around_second` is set.
+    pub start_frame: u64 = 0
+    /// Number of frames to read in this page (1..60, default 12).
+    pub count: u64 = 12
+    /// Read consecutive frames centred on this timestamp in seconds (ideal for inspecting cuts and transitions).
+    pub around_second: Option<f64> = .None
+    /// Half-window in frames around `around_second` (default 12 = 25 consecutive frames).
+    pub radius_frames: u64 = 12
+    /// Frame stride: default 1 (every single frame). Setting > 1 prints an explicit subsampling warning.
+    pub every: u64 = 1
+    /// Optional maximum width in pixels. Omit for native full resolution; shrinking prints an explicit warning.
+    pub max_width: Option<u64> = .None
+    /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
     pub complaints: Option<str> = .None
 }
 
@@ -130,17 +352,25 @@ pub struct ReframeClip {
 @std.Json(rename_all: "lowercase")
 pub enum Sound { Clip, None }
 
-/// A tool's answer: facts as JSON, and what there is to look at as a JPEG.
-pub struct Reply { pub facts: str, pub picture: Option<Vec<u8>> }
+/// A tool's answer: facts as JSON, and zero or more inline preview/frame JPEGs.
+pub struct Reply { pub facts: str, pub pictures: Vec<Vec<u8>> }
 
 /// Picks the tool an MCP client calls by name.
 pub fn Tool.called(name: str, arguments: str) -> Tool fails { Problem } {
     match name {
-        "list_clips" => Tool.ListClips(read_arguments(arguments)?),
-        "inspect_sphere" => Tool.InspectSphere(read_arguments(arguments)?),
-        "preview_reframe" => Tool.PreviewReframe(read_arguments(arguments)?),
-        "reframe_clip" => Tool.ReframeClip(read_arguments(arguments)?),
-        _ => fail problem("there is no tool called $name. There are list_clips, inspect_sphere, preview_reframe and reframe_clip"),
+        "recording_list" => Tool.RecordingList(read_arguments(arguments)?),
+        "recording_scan" => Tool.RecordingScan(read_arguments(arguments)?),
+        "recording_inspect" => Tool.RecordingInspect(read_arguments(arguments)?),
+        "track_create" => Tool.TrackCreate(read_arguments(arguments)?),
+        "track_correct" => Tool.TrackCorrect(read_arguments(arguments)?),
+        "track_inspect" => Tool.TrackInspect(read_arguments(arguments)?),
+        "shot_init" => Tool.ShotInit(read_arguments(arguments)?),
+        "shot_validate" => Tool.ShotValidate(read_arguments(arguments)?),
+        "shot_preview" => Tool.ShotPreview(read_arguments(arguments)?),
+        "clip_export" => Tool.ClipExport(read_arguments(arguments)?),
+        "clip_inspect" => Tool.ClipInspect(read_arguments(arguments)?),
+        "clip_frames" => Tool.ClipFrames(read_arguments(arguments)?),
+        _ => fail problem("there is no tool called `$name`. Available tools: recording_list, recording_scan, recording_inspect, track_create, track_correct, track_inspect, shot_init, shot_validate, shot_preview, clip_export, clip_inspect, clip_frames"),
     }
 }
 
@@ -155,57 +385,162 @@ pub fn what_does_not_fit(bad: std.json.Bad, arguments: str, schema: str) -> str 
     let garbled = "the JSON breaks off at character ${bad.at}: expected ${bad.expected}"
     let name = bad.field ?? return garbled
     let documented = member(std.json.Value.parse(schema) ?? .Null, "properties")
-    let is_the_tools_own = member(documented, name) is .Object { .. } || !(member(std.json.Value.parse(arguments) ?? .Null, name) is .Null)
-    let place = if is_the_tools_own { "" } else { " in a keyframe" }
-    if !is_the_tools_own { documented = member(member(member(documented, "keyframes"), "items"), "properties") }
     let about = member(documented, name)
     let meaning = if member(about, "description") is .Str { value } { ". $value" } else { "" }
-    if bad.found is .Missing { return "`$name`$place is missing$meaning" }
+    if bad.found is .Missing { return "`$name` is missing$meaning" }
     let should_be = match bad.expected {
         "a known field" => {
             let known = if documented is .Object { keys, .. } { std.text.join([keys[i].clone() for i in 0..keys.len()], ", ") } else { "" }
-            return "there is no argument `$name`$place. There are $known"
+            return "there is no argument `$name`. Known fields: $known"
         },
         "f64" => "a number",
         "bool" => "true or false",
         "u64" => "a whole number, 0 or more",
         "str" => "text",
         "a list" => "a list in square brackets",
-        "Ease" | "Hold" | "Sound" => "one of ${member(about, "enum").encode()}",
+        "Ease" | "Hold" | "Sound" | "Projection" | "LensProfile" | "FollowAxes" | "TrackStatus" => "one of ${member(about, "enum").encode()}",
         _ => return garbled,
     }
-    "`$name`$place should be $should_be$meaning"
+    "`$name` should be $should_be$meaning"
 }
 
-/// What an object holds under a name, or nothing.
 priv fn member(of: std.json.Value, name: str) -> std.json.Value { of.get(name) ?? .Null }
 
-/// Where the caller wants the result on disk.
+/// Where the caller wants an image output saved on disk.
 pub fn Tool.output_path(tool: Tool) -> Option<str> {
     match tool {
-        .ListClips(asked) => asked.output_path.clone(),
-        .InspectSphere(asked) => asked.output_path.clone(),
-        .PreviewReframe(asked) => asked.output_path.clone(),
-        .ReframeClip(asked) => .Some(asked.output_path.clone()),
+        .RecordingList(asked) => asked.output_path.clone(),
+        .RecordingScan(asked) => asked.output_path.clone(),
+        .RecordingInspect(asked) => asked.output_path.clone(),
+        .TrackCreate(asked) => asked.sheet_path.clone(),
+        .TrackCorrect(asked) => asked.sheet_path.clone(),
+        .TrackInspect(asked) => asked.output_path.clone(),
+        .ShotInit(asked) => asked.output_path.clone(),
+        .ShotValidate(_) => .None,
+        .ShotPreview(asked) => asked.output_path.clone(),
+        .ClipExport(asked) => .Some(asked.output_path.clone()),
+        .ClipInspect(_) => .None,
+        .ClipFrames(asked) => asked.output_dir.clone(),
         .Mcp => .None,
     }
 }
 
-/// Does what was asked. A long render calls `report` with the frames done and the frames there are, and stops when it
-/// answers that nobody wants the clip any more.
-pub fn Tool.run(tool: Tool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+/// Runs a tool call.
+pub fn Tool.run(tool: Tool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
     let reply = match tool {
-        .ListClips(asked) => list_clips(asked)?,
-        .InspectSphere(asked) => inspect_sphere(asked)?,
-        .PreviewReframe(asked) => preview_reframe(asked)?,
-        .ReframeClip(asked) => return reframe_clip(asked, report)?,
+        .RecordingList(asked) => recording_list(asked)?,
+        .RecordingScan(asked) => return recording_scan(asked, report)?,
+        .RecordingInspect(asked) => recording_inspect(asked)?,
+        .TrackCreate(asked) => return run_track_create(asked, report)?,
+        .TrackCorrect(asked) => return run_track_correct(asked, report)?,
+        .TrackInspect(asked) => run_track_inspect(asked)?,
+        .ShotInit(asked) => return shot_init(asked)?,
+        .ShotValidate(asked) => return shot_validate(asked)?,
+        .ShotPreview(asked) => return shot_preview(asked, report)?,
+        .ClipExport(asked) => return clip_export(asked, report)?,
+        .ClipInspect(asked) => return clip_inspect(asked)?,
+        .ClipFrames(asked) => return clip_frames(asked)?,
         .Mcp => fail problem("`mcp` serves the tools and is not one of them"),
     }
-    if reply.picture is .Some(picture) && tool.output_path() is .Some(path) {
+    if !reply.pictures.is_empty() && tool.output_path() is .Some(path) {
         make_folder_for(path)?
-        std.sys.Fs.write_atomic(path, picture) catch {
+        std.sys.Fs.write_atomic(path, reply.pictures[0]) catch {
             std.sys.IoError { kind, .. } => fail problem("cannot write $path: $kind"),
         }
     }
     reply
+}
+
+priv fn run_track_create(asked: TrackCreate, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if asked.sightings.list.is_empty() { fail problem("give at least one sighting in `sightings`") }
+    let rec_inputs = recording_and_paired(asked.input_path)
+    check_output_not_input(asked.output_path, rec_inputs)?
+    if asked.sheet_path is .Some(sp) {
+        let sheet_protected = rec_inputs.clone()
+        sheet_protected.push(asked.output_path.clone())
+        check_output_not_input(sp, sheet_protected)?
+    }
+    let src = if asked.original {
+        let orig = original_beside(asked.input_path)
+        if orig.ends_with(".lrv") { fail problem("no .insv original beside ${asked.input_path}") }
+        orig
+    } else {
+        proxy_beside(asked.input_path)
+    }
+    let shot = Shot.open(src, asked.reference_frame, asked.heading_smoothing_s, .Rec709)?
+    let clip = shot.clip
+    let resolved: Vec<ResolvedSighting> = []
+    for s in asked.sightings.list { resolved.push(s.resolve(clip)?) }
+    resolved.sort_by { a, b => a.frame.cmp(b.frame) }
+    let min_s = clip.time_of(resolved[0].frame)
+    let max_s = clip.time_of(resolved[resolved.len() - 1].frame)
+    let start_s = (asked.start ?? min_s).min(min_s).max(0.0)
+    let end_s = (asked.end ?? (max_s + 5.0)).max(max_s).min(clip.duration())
+    let start_f = clip.nearest_frame(start_s)
+    let end_f = clip.nearest_frame(end_s)
+    let track = run_tracker(clip, shot.track, asked.name, asked.reference_frame, asked.heading_smoothing_s, start_f, end_f, resolved, report)?
+    track.save(asked.output_path)?
+    let sheet_jpeg = draw_track_verification_sheet(shot, track, 9)?
+    if asked.sheet_path is .Some(sp) {
+        make_folder_for(sp)?
+        std.sys.Fs.write_atomic(sp, sheet_jpeg) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot write $sp: $kind"),
+        }
+    }
+    let facts = summarize_track(track, asked.output_path, asked.sheet_path)
+    Reply { facts: std.json.encode(facts), pictures: [sheet_jpeg] }
+}
+
+priv fn run_track_correct(asked: TrackCorrect, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if asked.sightings.list.is_empty() { fail problem("give at least one corrective sighting in `sightings`") }
+    if asked.sheet_path is .Some(sp) {
+        let protected = recording_and_paired(asked.recording)
+        protected.push(asked.track_path.clone())
+        check_output_not_input(sp, protected)?
+    }
+    let existing = SubjectTrack.load(asked.track_path)?
+    let src = if asked.original { original_beside(asked.recording) } else { proxy_beside(asked.recording) }
+    let shot = Shot.open(src, existing.reference_frame, existing.heading_smoothing_s, .Rec709)?
+    let clip = shot.clip
+    let merged = existing.sightings.clone()
+    for raw in asked.sightings.list {
+        let s = raw.resolve(clip)?
+        // Replace any existing sighting on the same frame, otherwise append.
+        let replaced = false
+        for i in 0..merged.len() {
+            if merged[i].frame == s.frame {
+                merged[i] = s
+                replaced = true
+                break
+            }
+        }
+        if !replaced { merged.push(s) }
+    }
+    merged.sort_by { a, b => a.frame.cmp(b.frame) }
+    let start_f = std.num.min(existing.start_frame, merged[0].frame)
+    let end_f = std.num.max(existing.end_frame, merged[merged.len() - 1].frame)
+    let updated = run_tracker(clip, shot.track, existing.name, existing.reference_frame, existing.heading_smoothing_s, start_f, end_f, merged, report)?
+    updated.save(asked.track_path)?
+    let sheet_jpeg = draw_track_verification_sheet(shot, updated, 9)?
+    if asked.sheet_path is .Some(sp) {
+        make_folder_for(sp)?
+        std.sys.Fs.write_atomic(sp, sheet_jpeg) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot write $sp: $kind"),
+        }
+    }
+    let facts = summarize_track(updated, asked.track_path, asked.sheet_path)
+    Reply { facts: std.json.encode(facts), pictures: [sheet_jpeg] }
+}
+
+priv fn run_track_inspect(asked: TrackInspect) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if asked.output_path is .Some(out) {
+        let protected = recording_and_paired(asked.recording)
+        protected.push(asked.track_path.clone())
+        check_output_not_input(out, protected)?
+    }
+    let track = SubjectTrack.load(asked.track_path)?
+    let shot = Shot.open(proxy_beside(asked.recording), track.reference_frame, track.heading_smoothing_s, .Rec709)?
+    let sheet_jpeg = draw_track_verification_sheet(shot, track, asked.count)?
+    let facts = summarize_track(track, asked.track_path, asked.output_path)
+    Reply { facts: std.json.encode(facts), pictures: [sheet_jpeg] }
 }

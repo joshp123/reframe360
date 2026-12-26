@@ -5,19 +5,24 @@ pub struct Shot {
     pub clip: Clip
     pub track: OrientationTrack
     pub grade: Option<Grade>
+    pub lens_profile: LensProfile = LensProfile.Auto
 }
 
 /// Reads a clip and works out how the camera was held.
 pub fn Shot.open(path: str, hold: Hold, follow_seconds: f64, grading: Grading) -> Shot needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
-    if hold is .Follow && !(follow_seconds > 0.0) { fail problem("`follow_seconds` should be more than 0") }
+    Shot.open_with_options(path, hold, follow_seconds, HorizonOffset {}, .Auto, grading)?
+}
+
+pub fn Shot.open_with_options(path: str, hold: Hold, follow_seconds: f64, horizon_offset: HorizonOffset, lens_profile: LensProfile, grading: Grading) -> Shot needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if hold is .CameraHeading && !(follow_seconds > 0.0) { fail problem("`heading_smoothing_s` should be more than 0") }
     let clip = Clip.open(path)?
-    let track = OrientationTrack.solve(clip.recording, hold, follow_seconds)
+    let track = OrientationTrack.solve_with_offset(clip.recording, hold, follow_seconds, horizon_offset)
     let grade: Option<Grade> = match grading {
         .Look { path: table } => .Some(Grade.from_cube(table)?),
         .Rec709 => if clip.colour is .ILog { .Some(Grade.i_log()) } else { .None },
         .None => .None,
     }
-    Shot { clip, track, grade }
+    Shot { clip, track, grade, lens_profile }
 }
 
 /// Between two views the picture may move about this many pixels before the steps would show.
@@ -70,6 +75,256 @@ pub fn Shot.aim(shot: Shot, path: CameraPath, time: f64, frame: u64) -> Aim {
     aim
 }
 
+/// Where the virtual camera looks for a `ResolvedShot` at continuous output frame `out_frame`,
+/// compensated for `camera_heading` heading drift between `source_frame` and `source_time_s`.
+pub fn Shot.aim_resolved(shot: Shot, resolved: ResolvedShot, out_frame: f64, source_frame: u64) -> Aim {
+    let aim = resolved.aim_at(out_frame)
+    let recorded_at = shot.clip.exposed_at(0, source_frame)
+    let later = resolved.source_time_at(out_frame) - shot.clip.time_of(source_frame)
+    aim.yaw += degrees(shot.track.held_heading(recorded_at + later) - shot.track.held_heading(recorded_at))
+    aim
+}
+
+/// Planned rendering work for one output frame of a `ResolvedShot`.
+pub enum OutputFramePlan {
+    /// Standard adaptive 1..64 sub-sample virtual shutter blur (used for 1x, speed-up, freeze, and anchor frames).
+    Normal { exposures: Vec<Exposure> }
+    /// Slow-motion / frame-rate-upsampled optical-flow interpolation between `frame_a` and `frame_b`,
+    /// both rendered through the identical adaptive virtual-camera shutter `views` so virtual motion blur
+    /// stays smooth and continuous across anchor and interpolated frames alike.
+    SlowMo { frame_a: u64, frame_b: u64, phase: f64, views: Vec<View> }
+}
+
+/// Computes adaptive 1..64 virtual-camera shutter views across `[opens, closes]` clamped to `[0, max_f]`.
+priv fn virtual_shutter_views(shot: Shot, resolved: ResolvedShot, opens: f64, closes: f64, open_frames: f64, max_f: f64, source_frame: u64, width: u64, height: u64) -> Vec<View> {
+    if open_frames <= 1.0e-6 {
+        let mid = ((opens + closes) * 0.5).clamp(0.0, max_f)
+        return [View.through_camera(shot.aim_resolved(resolved, mid, source_frame), width, height)]
+    }
+    let first_view = View.through_camera(shot.aim_resolved(resolved, opens.clamp(0.0, max_f), source_frame), width, height)
+    let last_view = View.through_camera(shot.aim_resolved(resolved, closes.clamp(0.0, max_f), source_frame), width, height)
+    let furthest: f64 = 0.0
+    for (across, down) in [(0.5f64, 0.5f64), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let x = across * (width - 1).to_f64()
+        let y = down * (height - 1).to_f64()
+        furthest = furthest.max(angle_between(first_view.direction(x, y), last_view.direction(x, y)))
+    }
+    let count = (furthest * first_view.pixels_per_degree() / PIXELS_PER_VIEW).ceil().clamp(1.0, MOST_VIEWS)
+    let views: Vec<View> = []
+    for s in 0..count.to_u64() {
+        let f_sub = (opens + (s.to_f64() + 0.5) / count * open_frames).clamp(0.0, max_f)
+        views.push(View.through_camera(shot.aim_resolved(resolved, f_sub, source_frame), width, height))
+    }
+    views
+}
+
+/// Plans all exposures / slow-mo pairs for `[start_frame, end_frame)` of `resolved`.
+pub fn Shot.plan_resolved(shot: Shot, resolved: ResolvedShot, start_frame: u64, end_frame: u64, width: u64, height: u64, use_vfi: bool) -> Vec<OutputFramePlan> {
+    let clip = shot.clip
+    let is_1x = resolved.is_constant_realtime(clip)
+    let base_src_frame = clip.nearest_frame(resolved.source_time_at(0.0))
+    let src_fps = clip.frame_rate.per_second()
+    let out_fps = resolved.frame_rate.per_second().max(1.0)
+    let max_f = (resolved.spec.duration_frames - 1).to_f64().max(0.0)
+    let plans: Vec<OutputFramePlan> = Vec.with_capacity(end_frame - start_frame)
+    for out_i in start_frame..end_frame {
+        let out_f = out_i.to_f64()
+        let speed = resolved.playback_speed_at(out_f)
+        let src_t = resolved.source_time_at(out_f)
+        let shutter = resolved.shutter_angle_at(out_f)
+        let open_frames = shutter / 360.0
+        let opens = out_f - 0.5 * open_frames
+        let closes = out_f + 0.5 * open_frames
+
+        // Trigger optical-flow interpolation whenever consecutive output frames advance less than 1 source frame
+        // (including slight retiming like 0.994x, < 1x slow motion, and frame-rate upsampling such as 25 -> 50 fps).
+        let src_step = speed * src_fps / out_fps
+        let needs_interp = !is_1x && src_step > 0.001 && src_step < 1.0 - 1.0e-6
+        if use_vfi && needs_interp {
+            let pos = (src_t * src_fps).clamp(0.0, (clip.frame_count - 1).to_f64())
+            let fa = std.num.min(pos.floor().to_u64(), clip.frame_count - 1)
+            let fb = std.num.min(fa + 1, clip.frame_count - 1)
+            let phase = (pos - fa.to_f64()).clamp(0.0, 1.0)
+            if fa != fb && phase > 0.02 && phase < 0.98 {
+                let views = virtual_shutter_views(shot, resolved, opens, closes, open_frames, max_f, fa, width, height)
+                plans.push(.SlowMo { frame_a: fa, frame_b: fb, phase, views })
+                continue
+            }
+        }
+        // Adaptive 1..64 sub-sample virtual shutter blur (zero 8-sample regression!).
+        let frames_passed = ((resolved.source_time_at(closes) - resolved.source_time_at(opens)) * src_fps).floor().max(0.0)
+        // Lock 1:1 consecutive source frames on constant 1x shots to eliminate fractional-start stutter.
+        let shown = if is_1x {
+            std.num.min(base_src_frame + out_i, clip.frame_count - 1)
+        } else {
+            clip.nearest_frame(src_t)
+        }
+        let first_view = View.through_camera(shot.aim_resolved(resolved, opens.clamp(0.0, max_f), shown), width, height)
+        let last_view = View.through_camera(shot.aim_resolved(resolved, closes.clamp(0.0, max_f), shown), width, height)
+        let furthest: f64 = 0.0
+        for (across, down) in [(0.5f64, 0.5f64), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let x = across * (width - 1).to_f64()
+            let y = down * (height - 1).to_f64()
+            furthest = furthest.max(angle_between(first_view.direction(x, y), last_view.direction(x, y)))
+        }
+        let count = if open_frames <= 1.0e-6 {
+            1.0
+        } else {
+            (furthest * first_view.pixels_per_degree() / PIXELS_PER_VIEW).ceil().max(frames_passed).clamp(1.0, MOST_VIEWS)
+        }
+        let exposures: Vec<Exposure> = []
+        for s in 0..count.to_u64() {
+            let f_sub = (opens + (s.to_f64() + 0.5) / count * open_frames).clamp(0.0, max_f)
+            let frame = if frames_passed >= 1.0 { clip.nearest_frame(resolved.source_time_at(f_sub)) } else { shown }
+            let view = View.through_camera(shot.aim_resolved(resolved, f_sub, frame), width, height)
+            if !exposures.is_empty() && exposures[exposures.len() - 1].frame == frame {
+                exposures[exposures.len() - 1].views.push(view)
+            } else {
+                exposures.push(Exposure { frame, views: [view] })
+            }
+        }
+        plans.push(.Normal { exposures })
+    }
+    plans
+}
+
+/// Renders `[start_frame, end_frame)` of `resolved` to `output` using adaptive virtual blur and
+/// 16-bit optical-flow interpolation on `< 1x` slow-motion or frame-rate-upsampled frames. Returns `(interpolated_count, vfi_warning)`.
+pub fn Shot.render_resolved(shot: Shot, resolved: ResolvedShot, start_frame: u64, end_frame: u64, width: u64, height: u64, output: str, labels: Labels, with_sound: bool, report: u64 -> bool) -> (u64, Option<str>) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let needs_interp = resolved.needs_interpolation(shot.clip.frame_rate.per_second())
+    let vfi_path: Option<str> = if needs_interp { find_interpolator_path() } else { .None }
+    let vfi_warning: Option<str> = if needs_interp && vfi_path is .None {
+        .Some("This shot includes slow motion (< 1x) or frame-rate upsampling, but no frame interpolator binary (reframe360-vfi / REFRAME360_INTERPOLATOR) was found; in-between frames will repeat source frames.")
+    } else {
+        .None
+    }
+    let plans = shot.plan_resolved(resolved, start_frame, end_frame, width, height, vfi_path is .Some(_))
+    // Determine finest pixels_per_degree across all planned frames.
+    let best_ppd: f64 = 0.0
+    let wanted_frames: Vec<u64> = []
+    let slow_count: u64 = 0
+    for plan in plans {
+        match plan {
+            .Normal { exposures } => {
+                for ex in exposures {
+                    best_ppd = best_ppd.max(ex.views[0].pixels_per_degree())
+                    if wanted_frames.is_empty() || ex.frame > wanted_frames[wanted_frames.len() - 1] { wanted_frames.push(ex.frame) }
+                }
+            },
+            .SlowMo { frame_a, frame_b, views, .. } => {
+                slow_count += 1
+                for v in views { best_ppd = best_ppd.max(v.pixels_per_degree()) }
+                if wanted_frames.is_empty() || frame_a > wanted_frames[wanted_frames.len() - 1] { wanted_frames.push(frame_a) }
+                if wanted_frames.is_empty() || frame_b > wanted_frames[wanted_frames.len() - 1] { wanted_frames.push(frame_b) }
+            },
+        }
+    }
+    let lens_px = shot.clip.decode_size(best_ppd)
+    // Slice resolved if previewing a subrange `[start_frame, end_frame)` for audio sync.
+    let writer = VideoWriter.create_for_shot(output, width, height, labels, shot.clip, resolved, with_sound && start_frame == 0 && end_frame == resolved.spec.duration_frames)?
+    let reader = FrameReader.open(shot.clip, wanted_frames, lens_px) catch {
+        e => {
+            let _ = VideoWriter.discard(move writer)
+            fail e
+        },
+    }
+    let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
+    let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
+    let light = Light.dark(width, height)
+    let rgb_out = blank_picture(width, height)
+    let rgb_a = blank_picture(width, height)
+    let rgb_b = blank_picture(width, height)
+    // Cache the two most recent decoded source frames (`cached_a`, `cached_b`) so consecutive slow-mo frames
+    // sharing `(frame_a, frame_b)` NEVER re-read or re-decode the same 8K source frame!
+    let buf_cur = std.bytes.Bytes.new()
+    let cur_num: i64 = -1
+    let buf_next = std.bytes.Bytes.new()
+    let next_num: i64 = -1
+
+    let run_result = try {
+        let vfi_opt: Option<VfiClient> = if slow_count > 0 && vfi_path is .Some(vp) { .Some(VfiClient.open(vp, width, height)?) } else { .None }
+        let loop_res = try {
+            for idx in 0..plans.len() {
+                match plans[idx] {
+                    .Normal { exposures } => {
+                        for ex in exposures {
+                            let f = ex.frame
+                            if f.to_i64() != cur_num {
+                                if f.to_i64() == next_num {
+                                    std.mem.swap(mut buf_cur, mut buf_next)
+                                    cur_num = next_num
+                                    next_num = -1
+                                } else {
+                                    reader.read(f, mut buf_cur)?
+                                    cur_num = f.to_i64()
+                                }
+                                stitcher.match_lenses(LensPictures { bytes: buf_cur.view_of(), lens_px }, settle_frames)
+                            }
+                            let recorded = LensPictures { bytes: buf_cur.view_of(), lens_px }
+                            stitcher.expose(recorded, ex.views, shot.clip.pose(shot.track, f), shot.grade, 1, mut light)
+                        }
+                        light.develop(mut rgb_out.slice_mut(0, rgb_out.len()))
+                        writer.add(rgb_out.view_of())?
+                    },
+                    .SlowMo { frame_a, frame_b, phase, views } => {
+                        // Ensure `buf_cur` holds `frame_a` and `buf_next` holds `frame_b`.
+                        if cur_num != frame_a.to_i64() {
+                            if next_num == frame_a.to_i64() {
+                                std.mem.swap(mut buf_cur, mut buf_next)
+                                cur_num = next_num
+                                next_num = -1
+                            } else {
+                                reader.read(frame_a, mut buf_cur)?
+                                cur_num = frame_a.to_i64()
+                            }
+                            stitcher.match_lenses(LensPictures { bytes: buf_cur.view_of(), lens_px }, settle_frames)
+                        }
+                        if next_num != frame_b.to_i64() {
+                            reader.read(frame_b, mut buf_next)?
+                            next_num = frame_b.to_i64()
+                        }
+                        // Render frame_a with adaptive virtual shutter views
+                        let rec_a = LensPictures { bytes: buf_cur.view_of(), lens_px }
+                        stitcher.expose(rec_a, views, shot.clip.pose(shot.track, frame_a), shot.grade, 1, mut light)
+                        light.develop(mut rgb_a.slice_mut(0, rgb_a.len()))
+                        // Render frame_b with the exact same virtual shutter views
+                        let rec_b = LensPictures { bytes: buf_next.view_of(), lens_px }
+                        stitcher.expose(rec_b, views, shot.clip.pose(shot.track, frame_b), shot.grade, 1, mut light)
+                        light.develop(mut rgb_b.slice_mut(0, rgb_b.len()))
+                        match move vfi_opt {
+                            .Some(client) => {
+                                let res = try client.interpolate(phase, rgb_a.view_of(), rgb_b.view_of(), mut rgb_out)
+                                vfi_opt = .Some(move client)
+                                res?
+                                writer.add(rgb_out.view_of())?
+                            },
+                            .None => {
+                                vfi_opt = .None
+                                writer.add(rgb_a.view_of())?
+                            },
+                        }
+                    },
+                }
+                if !report(idx + 1) { fail problem("the render was stopped, because nobody is waiting for it any more") }
+            }
+        }
+        match move vfi_opt {
+            .Some(client) => VfiClient.close(move client),
+            .None => (),
+        }
+        loop_res?
+    }
+    FrameReader.close(move reader)
+    match run_result {
+        .Err(e) => {
+            if VideoWriter.discard(move writer) is .Some(reason) { fail problem("cannot write $output: $reason") }
+            fail e
+        },
+        .Ok(_) => VideoWriter.finish(move writer)?,
+    }
+    (slow_count, vfi_warning)
+}
+
 /// How many pictures a move makes.
 pub fn Shot.length(shot: Shot, path: CameraPath) -> u64 { (path.seconds() * shot.clip.frame_rate.per_second()).round().to_u64() }
 
@@ -115,7 +370,7 @@ priv fn Shot.read_and_draw(shot: Shot, pictures: [Vec<Exposure>], lens_px: u64, 
 
 /// While one exposure is drawn, the picture before it is written and the next frame is read.
 priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mutex<Light>, move finished: std.bytes.Bytes, lens_px: u64, mut reader: FrameReader, mut writer: VideoWriter, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
-    let stitcher = Stitcher.new(shot.clip.lenses(lens_px))
+    let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
     let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
     let frame = std.bytes.Bytes.new()
     let next_frame = std.bytes.Bytes.new()
@@ -166,7 +421,7 @@ pub fn Shot.stills(shot: Shot, pictures: [Exposure], width: u64, height: u64) ->
     let finest: f64 = 0.0
     for picture in pictures { finest = finest.max(picture.views[0].pixels_per_degree()) }
     let lens_px = shot.clip.decode_size(finest)
-    let stitcher = Stitcher.new(shot.clip.lenses(lens_px))
+    let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
     let light = Light.dark(width * 2, height * 2)
     let stills: Vec<Vec<u8>> = []
     for frame in read_single_frames(shot.clip, [picture.frame for picture in pictures], lens_px)? {

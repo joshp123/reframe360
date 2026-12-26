@@ -9,6 +9,56 @@ pub struct Swing { r#from: f64, to: f64, most_degrees_per_second: f64 }
 priv const SWING: f64 = 90.0
 priv const MOST_SWINGS: u64 = 12
 
+/// A source frame with significant physical motion blur baked into the raw sensor exposure
+/// (high gyro angular rate while the shutter was open).
+@derive(std.Json)
+pub struct BlurSpike {
+    pub source_frame: u64
+    pub source_time_s: f64
+    pub peak_gyro_deg_per_s: f64
+    pub exposure_ms: f64
+    pub blur_deg: f64
+    pub estimated_blur_px: f64
+}
+
+/// Threshold in degrees of camera rotation during a single frame's exposure above which physical
+/// motion blur is clearly visible (~18 px at 1080p / 90 deg FOV).
+priv const BLUR_SPIKE_DEG: f64 = 1.5
+priv const MOST_BLUR_SPIKES: u64 = 24
+
+/// Finds raw frames in `[start_s, end_s]` where camera rotation during the shutter exposure exceeds
+/// `BLUR_SPIKE_DEG` (e.g. selfie-stick footsteps or whip flicks).
+pub fn raw_blur_spikes(clip: Clip, start_s: f64, end_s: f64, target_width: u64, target_fov_deg: f64) -> Vec<BlurSpike> {
+    let first = clip.nearest_frame(start_s)
+    let last = clip.nearest_frame(end_s)
+    let px_per_deg = target_width.to_f64() / target_fov_deg.max(10.0)
+    let spikes: Vec<BlurSpike> = []
+    for frame in first..=last {
+        let exposure_s = clip.exposure_seconds(frame)
+        if exposure_s <= 0.0 { continue }
+        let mid = clip.exposed_at(0, frame)
+        let half = exposure_s * 0.5
+        let peak_dps = clip.recording.peak_gyro_deg_per_s(mid - half, mid + half)
+        let blur_deg = peak_dps * exposure_s
+        if blur_deg >= BLUR_SPIKE_DEG {
+            spikes.push(BlurSpike {
+                source_frame: frame
+                source_time_s: hundredths(clip.time_of(frame))
+                peak_gyro_deg_per_s: peak_dps.round()
+                exposure_ms: hundredths(exposure_s * 1000.0)
+                blur_deg: hundredths(blur_deg)
+                estimated_blur_px: (blur_deg * px_per_deg).round()
+            })
+        }
+    }
+    while spikes.len() > MOST_BLUR_SPIKES {
+        let mildest: u64 = 0
+        for i in 1..spikes.len() { if spikes[i].blur_deg < spikes[mildest].blur_deg { mildest = i } }
+        let _ = try spikes.remove(mildest)
+    }
+    spikes
+}
+
 /// The fastest swings between two moments of a clip, in the order they happen. Fast stretches less than half a second
 /// apart are one swing.
 pub fn swings(clip: Clip, start: f64, end: f64) -> Vec<Swing> {

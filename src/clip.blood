@@ -109,12 +109,24 @@ pub fn Clip.decode_size(clip: Clip, pixels_per_degree: f64) -> u64 {
     size
 }
 
+/// Exposure duration in seconds of a source frame (front lens).
+pub fn Clip.exposure_seconds(clip: Clip, frame: u64) -> f64 {
+    let exposures = clip.recording.frame_exposures[0].view_of()
+    if exposures.is_empty() { return 1.0 / 120.0 }
+    exposures[std.num.min(frame, exposures.len() - 1)]
+}
+
 /// The lenses, for pictures decoded at `lens_px`. A picture made smaller shifts every pixel's centre a little.
 pub fn Clip.lenses(clip: Clip, lens_px: u64) -> [FisheyeLens; 2] {
+    clip.lenses_with_profile(lens_px, .Auto)
+}
+
+pub fn Clip.lenses_with_profile(clip: Clip, lens_px: u64, profile: LensProfile) -> [FisheyeLens; 2] {
     let window_side = clip.recording.window_side
+    let cover = clip.recording.cover_scale_for(profile)
     let lenses = [
-        FisheyeLens.from_calibration(clip.recording.calibration[0], window_side, lens_px.to_f64(), clip.recording.cover_scale, false),
-        FisheyeLens.from_calibration(clip.recording.calibration[1], window_side, lens_px.to_f64(), clip.recording.cover_scale, true),
+        FisheyeLens.from_calibration(clip.recording.calibration[0], window_side, lens_px.to_f64(), cover, false),
+        FisheyeLens.from_calibration(clip.recording.calibration[1], window_side, lens_px.to_f64(), cover, true),
     ]
     let centre_shift = (lens_px.to_f64() / clip.lens_px.to_f64() - 1.0) * 0.5
     for i in 0..2 {

@@ -44,7 +44,7 @@ pub fn derive_argument_type(schema: std.meta.Schema) -> std.meta.DerivePlan {
             quote { $(schema.uses[0])($written, $ending) }
         },
         std.meta.DefShape.Enum { variants, .. } => {
-            let choices = [std.json.encode(std.text.ascii_lower_str(variant.name)) for variant in variants]
+            let choices = [std.json.encode(snake_case(variant.name)) for variant in variants]
             let written = "\"type\":\"string\",\"enum\":[${std.text.join(choices, ",")}]"
             quote { $written }
         },

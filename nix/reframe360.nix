@@ -23,7 +23,7 @@ stdenv.mkDerivation {
   version = lib.head (builtins.match ''.*version: "([^"]+)".*'' (builtins.readFile ../package.blood));
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [ ../src ../package.blood ../package.lock ];
+    fileset = lib.fileset.unions [ ../src ../helpers ../package.blood ../package.lock ];
   };
   nativeBuildInputs = [ blood clang makeWrapper ];
   env = {
@@ -42,6 +42,8 @@ stdenv.mkDerivation {
   checkPhase = "blood test";
   installPhase = ''
     install -D reframe360 $out/bin/reframe360
+    install -D helpers/reframe360-track-edgetam.py $out/share/reframe360/reframe360-track-edgetam.py
+    install -D helpers/reframe360-vfi.swift $out/share/reframe360/reframe360-vfi.swift
     wrapProgram $out/bin/reframe360 \
       --set-default FFMPEG ${lib.getExe' ffmpeg-headless "ffmpeg"} --set-default FFPROBE ${lib.getExe' ffmpeg-headless "ffprobe"}
   '';

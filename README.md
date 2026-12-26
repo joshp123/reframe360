@@ -1,74 +1,93 @@
 # reframe360
 
-Lets an AI agent edit 360° video from Insta360 cameras (X4, X4 Air, X5, X6) over [MCP](https://modelcontextprotocol.io) or the command line, without Insta360 Studio.
+Lets an AI agent inspect, track, stabilise, reframe, and export raw 360° video from Insta360 cameras (X4, X4 Air, X5, X6) over [MCP](https://modelcontextprotocol.io) or the command line, without Insta360 Studio.
 
-Give an agent your raw `.insv` and `.lrv` recordings. It looks around the full sphere, aims and animates a virtual camera, stabilises and levels the horizon, stitches the two lenses, and renders standard `.mov` (10-bit ProRes 422 HQ) or `.mp4` (H.264) clips in the colour you choose: ungraded camera-native, Rec.709, or through a `.cube` LUT. The clips drop straight into DaVinci Resolve, Premiere, Avid, ffmpeg, or another agent workflow for cutting, grading, sound, and titles.
+Give an agent raw `.insv` and `.lrv` recordings. It scouts whole folders with adaptive contact sheets, inspects exact frames with IMU telemetry, tracks subjects across the 360° sphere, authors one editable `shot.json` with independent curves for timing and camera motion, validates optical and framing risks before rendering, and exports 10-bit ProRes 422 HQ (`.mov`) masters or H.264 (`.mp4`) viewing copies with mandatory post-export verification.
 
-## How an agent works with it
+## Scope: reframe360 vs NLE
 
-1. **List what is in the folder.** `list_clips` scans a folder for raw Insta360 recordings (showing each clip's first moment, length, camera, filming time, and colour mode) and reads back the metadata of any finished clips `reframe360` already rendered there.
+- **reframe360** owns everything requiring the full 360° sphere, dual-lens calibration, or camera IMU telemetry: folder/recording scouting, spherical subject tracking, FlowState horizon levelling, Direction Lock, rolling-shutter correction, lens guard / ND filter profiles, decoupled lens projections (`rectilinear`, `panini`, `fisheye`, `stereographic`), over-the-top camera moves, adaptive virtual shutter motion blur, camera-coupled speed ramps/freezes/slow-motion, explicit Log/LUT/Rec.709 export, and full-fidelity flat-clip QC (`clip inspect`, `clip frames`).
+- **DaVinci Resolve (or any NLE)** owns flat-clip finishing: timeline assembly, cuts, transitions, titles, music, audio cleanup, colour grading beyond Log/LUT, grain removal, uniform flat-clip slow-mo / Speed Warp, and delivery encoding.
 
-2. **Look around the sphere.** `inspect_sphere` lays the whole sphere flat with a level horizon and a yaw and pitch grid, so the agent can read off where subjects are. A yellow outline shows a planned framing, red dots mark where the two lenses meet, and `swings` reports when the camera itself was swung fast.
+Deferred features are tracked in [docs/BACKLOG.md](docs/BACKLOG.md).
 
-![The whole sphere at two moments, with a planned framing](docs/sphere.jpg)
+## Commands and MCP Tools
 
-3. **Preview a camera move.** `preview_reframe` renders stills of the move in seconds, always in normal colour so the agent can check framing before rendering.
+The CLI (`reframe360 <noun> <verb>`) and MCP server (`reframe360 mcp`, `snake_case` names) share one compile-time schema generated from `src/tools.blood`:
 
-![Six frames of a camera move](docs/preview.jpg)
+| Group | CLI (`noun verb`) | MCP Tool | Purpose |
+| --- | --- | --- | --- |
+| **Recording** | `recording list <folder>` | `recording_list` | List paired `.insv`/`.lrv` recordings, duration, colour mode, thumbnails, and exported clips with embedded metadata |
+| | `recording scan <path> -o DIR` | `recording_scan` | Fast folder/recording contact sheets; adaptive ~24-page budget and `-25°..+45°` horizon band by default (`--full-sphere`, `--interval`, `--every-nth-frame`, `--yaw/--pitch/--fov` overrides); skips damaged files |
+| | `recording inspect <file>` | `recording_inspect` | Full-sphere yaw/pitch grid + red stitch seam + optional planned `shot.json` outline, or directional crop, plus IMU `swings`, `raw_blur_spikes`, and `low_gravity_trust_ranges` |
+| **Track** | `track create <file>` | `track_create` | Track a subject from spherical angles or a normalised 2D `[x0,y0,x1,y1]` box into a portable `.track.json` with honest `measured`/`interpolated`/`lost` intervals and a verification sheet |
+| | `track correct <track.json>` | `track_correct` | Add or replace sighting(s) on drifted/lost frames and retrack cleanly |
+| | `track inspect <track.json>` | `track_inspect` | Render cropped verification tiles and bounding boxes along a saved track |
+| **Shot** | `shot init <recording-or-clip>` | `shot_init` | Generate an editable starter `shot.json` from a recording or extract the embedded `shot.json` from an existing master clip |
+| | `shot validate <shot.json \| ->` | `shot_validate` | Shift-left pre-flight check: rejects impossible optics (e.g. `200° rectilinear`), reports exact output-frame blur spikes, seam crossings, low-gravity ranges, over-zoom, `keep_in_frame` violations, slow-mo segments, and `cut_handoff` motion |
+| | `shot preview <shot.json \| ->` | `shot_preview` | Render stills (`.jpg`) or a fast proxy video (`.mp4`/`.mov`) stamped `is_preview: true` over the full shot or `--start-frame`/`--end-frame` |
+| **Clip** | `clip export <shot.json \| -> -o OUT` | `clip_export` | Full 8K render to `.mov` (10-bit ProRes 422 HQ) or `.mp4` (H.264) with explicit `--color-grade` (`none`, `rec709`, or `.cube`), optional `--strip-metadata`, speed-matched audio, 16-bit slow-mo VFI, and mandatory post-export verification |
+| | `clip inspect <video>` | `clip_inspect` | Inspect ANY flat `.mp4`/`.mov`: embedded shot metadata, bitrate/bpp warning, audio sync, scene cut frames, repeated/near-identical adjacent frames, and single-frame focus/blur drops |
+| | `clip frames <video> -o DIR` | `clip_frames` | Extract actual frames from ANY flat `.mp4`/`.mov` at native resolution and every single frame (`every: 1`) by default in bounded pages or `--around-second T --radius-frames 12`; warns explicitly if subsampled |
 
-4. **Check a draft, then render.** `reframe_clip` with `draft` produces a small proxy video with sound in a few seconds. Without `draft`, it renders from the full 8K `.insv` recording, keeping the horizon level and the picture steady whatever the camera did. Below, the stick spins at 850° a second: raw on the left, rendered on the right.
+### Composing on the command line
 
-![The same two seconds, spinning as recorded and still as rendered](docs/spin.gif)
+```sh
+# 1. Discover material across a shoot folder (adaptive ~24 pages, horizon band)
+reframe360 recording scan DCIM/Camera01 -o sheets
 
-Every finished render requires an explicit `grade` (`none` for camera-native ungraded footage, `rec709` for normal colour, or the path to a `.cube` LUT), so an agent never silently bakes in a grade you did not ask for.
+# 2. Inspect exact moments with grid, stitch seam, and IMU blur spikes
+reframe360 recording inspect VID_..._006.insv -t 799,800.8,802 -o inspect.jpg
 
-Every finished clip also stores a JSON note in its metadata recording its colour, source file, filming time, dimensions, codec, camera settings, and keyframes (the filming time is in the standard `creation_time` field as well, and in `.mov` files in a timecode track, so that editors can sort by it). Calling `list_clips` on your output folder reads those notes back, so editors and agents avoid colour-space mistakes and can return to the original recording for another angle.
+# 3. Create, validate, preview, and export one editable shot
+reframe360 shot init VID_..._006.insv --start 799 --end 802.1 --yaw 58 -o sign.shot.json
+reframe360 shot validate sign.shot.json
+reframe360 shot preview sign.shot.json -o preview.mp4
+reframe360 clip export sign.shot.json -o sign_master.mov --color-grade none
 
-Automatic subject tracking (following a person through the sphere) is planned for the next release.
+# 4. Verify the exported clip (or any NLE assembly) at native resolution
+reframe360 clip inspect sign_master.mov
+reframe360 clip frames sign_master.mov --around-second 1.5 --radius-frames 12 -o verify_frames
+```
+
+Unix piping works cleanly (`reframe360 shot init clip.insv | reframe360 shot validate -`): structured JSON goes to stdout, progress and errors go to stderr, and exit codes distinguish success (`0`), runtime errors (`1`), and validation/usage errors (`2`).
+
+### `shot.json` schema
+
+`shot init` writes a starter `shot.json` whose independent curves are keyed by output frame index (`{"frame": 0, "value": ..., "ease": "smooth"|"linear"}`):
+
+- **Timing & optics:** `recording`, `reference_frame` (`world` | `camera_heading` | `camera`), `heading_smoothing_s`, `horizon_offset_deg` (`{pitch_deg, roll_deg}`), `lens_profile` (`auto` | `bare` | `nd` | `guard`), `width`, `height`, `frame_rate` (`{frames, seconds}`), `duration_frames`, `projection` (`rectilinear` | `panini` | `fisheye` | `stereographic`), `sound` (`clip` | `none`).
+- **Independent channels:** `source_time_s` (monotone; equal consecutive values freeze time, `< 1x` slows down with 16-bit VFI, `> 1x` speeds up), `yaw_deg`, `pitch_deg` (unconstrained for over-the-top moves past ±90°), `roll_deg`, `horizontal_fov_deg`, `virtual_shutter_angle_deg`.
+- **Timed subject following (`follow`):** array of `{track, from_frame, to_frame, blend_in_frames, blend_out_frames, axes ("full"|"yaw_only"|"pitch_only"|"vertical_plane"), plane_heading_deg, weight, smoothing_s, screen_x, screen_y, auto_fov}`. Relative `track` paths resolve relative to the `shot.json` folder first.
+- **Framing checks (`keep_in_frame`):** array of `{track, from_frame, to_frame, margin}` verified by `shot validate` before rendering.
 
 ## Install
 
 ### With Nix (Apple Silicon and Linux)
 
-Nix builds from source and bundles its own `ffmpeg`:
+Nix builds from source and bundles `ffmpeg`:
 
 ```sh
 nix run github:joshp123/reframe360 -- --help        # try it
 nix profile install github:joshp123/reframe360      # install it
 ```
 
-The first build takes a minute or two, which is longer than most MCP clients wait, so run it once yourself first. If Nix says flakes are experimental, add `--extra-experimental-features 'nix-command flakes'`.
+### Working from a checkout (`devenv`)
 
-### Prebuilt downloads (macOS and Linux)
-
-Without Nix, install [ffmpeg](https://ffmpeg.org/download.html) 5.1 or newer so that `ffmpeg` and `ffprobe` are on your `PATH` (or set `FFMPEG` and `FFPROBE`).
-
-| Platform | Download | Notes |
-| --- | --- | --- |
-| Mac with Apple Silicon (macOS 14.4+) | `macos-arm64` | Tested on Apple Silicon |
-| Mac with Intel (macOS 14.4+) | `macos-x86_64` | Built on Apple Silicon and tested in emulation only; open an issue if it fails to start on real hardware |
-| Linux x86_64 | `linux-x86_64` | |
-| Linux arm64 | `linux-arm64` | |
-
-Windows has no prebuilt download yet.
-
-Download and unpack the archive for your platform (replace `macos-arm64` as needed):
+In a clone of this repository, [devenv](https://devenv.sh) provides a `reframe360` command that builds directly from your checkout (including the macOS 16-bit VideoToolbox slow-motion helper `reframe360-vfi` when `swiftc` is present) and points `REFRAME360_COMPLAINTS` at local git-ignored `complaints.md`:
 
 ```sh
-curl -L https://github.com/joshp123/reframe360/releases/latest/download/reframe360-macos-arm64.tar.gz | tar -xz
-./reframe360 --help
+devenv shell
+reframe360 --help
 ```
 
 ### Connect to an AI agent (MCP)
 
-In Claude Code:
-
 ```sh
-claude mcp add reframe360 -- nix run github:joshp123/reframe360 -- mcp   # with Nix
-claude mcp add reframe360 -- /path/to/reframe360 mcp                      # with a download
+claude mcp add reframe360 -- nix run github:joshp123/reframe360 -- mcp
 ```
 
-In other MCP clients (Codex, Antigravity, and others):
+Or in any MCP client config:
 
 ```json
 {
@@ -81,108 +100,31 @@ In other MCP clients (Codex, Antigravity, and others):
 }
 ```
 
-Long 4K renders can take several minutes. Raise your client's tool timeout (`tool_timeout_sec` in Codex, `timeoutSeconds` in Antigravity) if it cuts renders short. If a client cancels a call or disconnects, `reframe360` stops rendering promptly.
+An agent skill teaching 360° workflow craft and tool composition lives at [skills/reframe360/SKILL.md](skills/reframe360/SKILL.md).
 
-### Working from a checkout
+## Optional Backends (Swappable)
 
-In a clone of this repository, [devenv](https://devenv.sh) provides a `reframe360` command that always builds from your checkout. Claude Code, Codex, and Antigravity pick up the checked-in MCP configuration once you trust the folder. Run `devenv shell` once yourself first so the initial download and build finishes before an agent connects.
+- **Camera-coupled slow-motion interpolation (`< 1x`):** Uses the bundled macOS VideoToolbox 16-bit half-float helper (`helpers/reframe360-vfi.swift`, also installed to `$out/share/reframe360/reframe360-vfi.swift` by Nix). `devenv` builds it automatically on macOS; Nix package users on macOS 15+ can compile it with `swiftc -O -parse-as-library reframe360-vfi.swift -o reframe360-vfi` and point `REFRAME360_INTERPOLATOR` at it (or plug in any other interpolator on any platform).
+- **3D spherical subject tracking:** Defaults to `helpers/reframe360-track-edgetam.py` (CoreML EdgeTAM; set `REFRAME360_EDGETAM_MODELS` and optionally `REFRAME360_TRACKER_PYTHON`). Swap in any tracker implementing the simple JSON request/response protocol via `REFRAME360_TRACKER`.
 
-### Upgrading from v0.2.0
+## Reporting Problems and Ideas
 
-Version 0.2.0 was a Python prototype installed with `pip` that fails on X4 and X5 recordings (`Expected >=55 MEI tokens`). Use one of the installs above instead.
+Every tool accepts `complaints` (`--complaints` on CLI). When `REFRAME360_COMPLAINTS` is set to a file path, entries append locally. Otherwise the tool returns a pre-filled GitHub issue link with personal paths, filenames, dates, and media stripped out; nothing is sent over the network unless you submit it.
 
-Notable changes since v0.2.0:
+## Supported Cameras
 
-- Start the MCP server with `reframe360 mcp`.
-- `yaw_smooth` is now `follow_seconds`, `no_stab` is `mode: camera`, `aspect` is `width` and `height`, `ease` is `smooth` or `linear`, and `reframe_clip` requires `grade` (`none`, `rec709`, or a `.cube` file).
-- `export_resolve_fusion` was removed because it exported camera moves without video. For DaVinci Resolve, render a `.mov` clip with `grade` set to `none`.
+- **Insta360 X6, X5, X4, X4 Air:** Supported on raw `.insv` originals and `.lrv` proxies, including I-Log, standard Rec.709, bare lenses, ND filters, and lens guards (`--lens-profile auto|bare|nd|guard`).
+- **Dolby Vision (HLG):** Export with `--color-grade none` or a `.cube` LUT for HLG.
+- **X3 and older:** Unsupported.
 
-## Tools
-
-| Tool | What it does |
-| --- | --- |
-| `list_clips` | Lists raw 360° recordings in a folder (with first frame, length, camera, time, and colour) and reads back metadata from clips already rendered by `reframe360` |
-| `inspect_sphere` | Shows the full 360° sphere at chosen moments with a yaw and pitch grid, lens seam markers, optional framing outline, and fast camera swings |
-| `preview_reframe` | Renders a contact sheet of stills for a planned camera move in seconds, in normal colour |
-| `reframe_clip` | Renders a stabilised `.mov` (10-bit ProRes 422 HQ) or `.mp4` (H.264) clip with explicit colour (`none`, `rec709`, or a `.cube` LUT); `draft` makes a quick proxy clip first |
-
-The command line exposes the same tools and arguments as the MCP server. Both take their help text and JSON schemas from the same definitions, and errors explain what went wrong and what to try next. Run `reframe360 <tool> --help` for full options:
+## Building and Testing from Source
 
 ```sh
-reframe360 list-clips DCIM/Camera01 -o clips.jpg
-reframe360 inspect-sphere clip.insv -t 2,4,6 -o sphere.jpg
-reframe360 reframe-clip clip.insv -o shot.mp4 --grade rec709 \
-  --keyframes '[{"t":3.4,"yaw":3,"pitch":-6,"fov":72},{"t":8.6,"yaw":2,"pitch":24,"fov":150}]'
-```
-
-Each keyframe sets where the virtual camera points at recording time `t` (in seconds): `yaw` right, `pitch` above the horizon, `roll` clockwise, and horizontal `fov`, all in degrees. The virtual camera passes through every keyframe exactly and eases smoothly between them (`smooth` or `linear`). Setting `fov` to 200 or more with `pitch` at -90 produces a little planet. Adding `at` (output time in seconds) ramps speed smoothly between keyframes or freezes the recording while the virtual camera keeps moving.
-
-## Reporting problems and ideas
-
-Every tool accepts `complaints` (`--complaints` on the command line) so an agent can report bugs, confusion, or missing features alongside its next call.
-
-By default, nothing is sent over the network. The tool returns a link that opens a pre-filled GitHub issue for you to read, edit, and submit if you wish. When the call involves a recording, the link includes technical diagnostics (lens calibration, clock, motion, camera settings, and seam alignment) and strips out the picture, sound, serial number, places, dates, and folder or file names. The factory calibration identifies your camera uniquely across issues.
-
-Set `REFRAME360_COMPLAINTS` to a file path to append complaints locally instead. `devenv shell` sets it to `complaints.md` in the checkout, which git ignores.
-
-## Supported cameras
-
-| Camera / mode | Status |
-| --- | --- |
-| Insta360 X6 | Tested on 8K originals and proxies, in I-Log and standard colour, with bare lenses and ND64 filters. Lens guards untested |
-| Insta360 X5 | Tested on an 8K motorcycle recording with bare lenses (joined within 0.2°, level until the final two seconds of a hard turn). Dive housing stitching is broken |
-| Insta360 X4 | Tested on a 4K recording with a lens guard. If the camera misses the guard, the seam can be about 1.5° off |
-| Insta360 X4 Air | Tested on an 8K original and its proxy, with bare lenses |
-| Dolby Vision (HLG) | Renders with `grade` set to `none` or a `.cube` LUT made for HLG; built-in HLG-to-Rec.709 conversion is not supported yet. Tested on a relabelled X4 recording |
-| X3 and older | Unsupported |
-
-Long motorcycle rides with heavy vibration and sustained corners can still cause a few degrees of horizon drift. If a recording fails, report it through `complaints` or [open an issue](https://github.com/joshp123/reframe360/issues).
-
-Use the files straight off the camera (`.insv` and `.lrv`). Exported videos drop the lens calibration and gyro data. Keep each `.lrv` proxy beside its `.insv` original: inspecting and drafts read the proxy, and full renders read the `.insv`.
-
-## How it works
-
-- **Lens calibration:** Each file stores factory calibration for both lenses. `reframe360` corrects for ND filters and lens guards when the camera records them.
-- **Seam alignment:** Because the lenses sit 33 mm apart, nearby objects shift across the seam. On every frame, `reframe360` measures the offset around the seam and splits the correction between both lenses.
-- **Stabilisation:** `reframe360` reads the gyro at about 1000 Hz, works out its bias from gravity, and projects each row at the time the sensor exposed it to undo rolling shutter.
-- **Single-pass projection:** Every output pixel samples the raw dual-fisheye recording once, without stitching to an intermediate equirectangular video first.
-- **Motion blur:** When the virtual camera moves, `reframe360` averages each frame across the shutter window set by `shutter_angle` (180° by default, 0 to disable).
-
-## Measured against v0.2.0
-
-Version 0.3 rewrote `reframe360` in [Blood](https://github.com/anomalyco/blood), and the same rendering pipeline powers v0.5. Left is v0.2.0, right is the Blood rewrite, on the same clip, moment, and aim:
-
-![The same frame from v0.2.0 and from this version](docs/old-and-new.jpg)
-
-| Measured on X6 recordings | v0.2.0 | v0.5 |
-| --- | --- | --- |
-| 8K originals | upside down | right way up |
-| Seam offset on distant scenery | 0.22° | 0.07° |
-| Seam offset on objects within ~3 m | 1.08° | 0.09° |
-| Seam offset on distant scenery through ND64 | 4.90° | 0.11° |
-| Seam offset on nearby objects through ND64 | 5.25° | 0.31° |
-| Residual shake during camera swings (worst 5% of frames) | 0.30° | 0.17° |
-| I-Log colour difference from Insta360's LUT (mean 8-bit levels) | 17.0 | 1.4 |
-| Render time for 6 s at 720p from proxy (M4 MacBook Pro) | 43 s | 2.7 s |
-
-At 1080p, 1° is about 20 pixels. Seam figures are medians across ~50 moments from seven clips; near the camera through an ND filter, the worst tenth of frames is still around 2° off. Shake measures frame-to-frame motion change.
-
-## Building from source
-
-`nix build` builds and tests the package. For local development, use [devenv](https://devenv.sh) or install Blood 0.0.23 and Clang 16 or newer:
-
-```sh
-devenv shell      # provides Blood and ffmpeg, and rebuilds `reframe360` on demand
-blood pkg fetch   # fetches Blood dependencies once
+devenv shell
+blood pkg fetch
 blood test
 blood build --lto thin -o reframe360
 ```
-
-After running `blood pkg update`, update `outputHash` in `nix/reframe360.nix` with the hash `nix build` reports.
-
-## Thanks
-
-[Gyroflow's telemetry-parser](https://github.com/AdrianEddy/telemetry-parser) and the format notes in [orbis-reframe](https://github.com/Schabo/orbis-reframe) made the camera files readable (no code from either project is used). The I-Log curve comes from Insta360's white paper.
 
 MIT licensed.
 

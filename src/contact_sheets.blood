@@ -1,0 +1,317 @@
+/// Fast recording/folder discovery scanner (`recording scan`): writes numbered JPEG contact sheets
+/// one page at a time as frames stream in, skipping damaged recordings cleanly.
+///
+/// Adaptive defaults: when neither `interval` nor `every_nth_frame` is given, targets ~24 pages
+/// across the scanned recording or folder (clamped to 0.5 s .. 30 s) and crops to the horizon band
+/// (-25° to +45° pitch) to double horizontal detail along roads, signs, and faces. Pass `full_sphere`
+/// for the full -90°..+90° sphere, or `yaw`/`pitch`/`fov` for regional close-up sheets.
+namespace reframe360
+
+@derive(std.Json)
+priv struct ContactPage {
+    file: str
+    page: u64
+    frames: Vec<u64>
+    seconds: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct ContactRecording {
+    source: str
+    decoded_from: str
+    source_frames: u64
+    frames_per_second: f64
+    interval_used_s: f64
+    pages_available: u64
+    pages: Vec<ContactPage>
+}
+
+@derive(std.Json)
+priv struct ContactIndex {
+    reference_frame: Hold
+    full_sphere: bool
+    yaw: Option<f64>
+    pitch: f64
+    fov: f64
+    per_sheet: u64
+    recordings: Vec<ContactRecording>
+    @std.Json(omit_empty: true)
+    unreadable: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ContactResult {
+    index_path: Option<str>
+    recordings: u64
+    sheets: u64
+    pictures: u64
+    interval_used_s: f64
+    first_source: str
+    first_sheet: ContactPage
+    pages_in_first_recording: u64
+    @std.Json(omit_empty: true)
+    unreadable: Vec<str>
+    note: str
+}
+
+/// Target maximum number of contact sheet pages across an adaptive default scan (~360 tiles at 15/page).
+priv const ADAPTIVE_TARGET_PAGES: f64 = 24.0
+priv const HORIZON_PITCH_MIN: f64 = -25.0
+priv const HORIZON_PITCH_MAX: f64 = 45.0
+
+pub fn sheet_number(number: u64) -> str {
+    let digits = "$number"
+    let zeros = "000000"
+    "${zeros[std.num.min(6, digits.len())..]}$digits"
+}
+
+/// A fractional stride is measured from the first frame, so the rounding error never accumulates.
+pub fn contact_frames(first: u64, past: u64, step: f64) -> Vec<u64> {
+    let frames: Vec<u64> = []
+    while true {
+        let offset = (frames.len().to_f64() * step).floor()
+        if offset >= (past - first).to_f64() { break }
+        frames.push(first + offset.to_u64())
+    }
+    if frames[frames.len() - 1] != past - 1 { frames.push(past - 1) }
+    frames
+}
+
+priv fn save_contact_file(path: str, data: [u8]) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.write_atomic(path, data) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot write $path: $kind"),
+    }
+}
+
+/// Estimates total duration in seconds across all recordings in `paths` by reading only their trailers (instant).
+priv fn estimate_total_seconds(paths: [str], asked: RecordingScan) -> f64 needs { std.sys.Fs } {
+    if paths.len() == 1 && asked.start is .Some(s) && asked.end is .Some(e) && e > s {
+        return e - s
+    }
+    let total: f64 = 0.0
+    for p in paths {
+        if (try Overview.read(proxy_beside(p))).ok() is .Some(ov) {
+            total += ov.seconds.to_f64().max(1.0)
+        }
+    }
+    total.max(1.0)
+}
+
+/// Picks an adaptive sampling interval in seconds so an overview scan lands near `ADAPTIVE_TARGET_PAGES` pages.
+pub fn adaptive_interval_s(total_seconds: f64, per_sheet: u64) -> f64 {
+    let budget_tiles = (ADAPTIVE_TARGET_PAGES * per_sheet.to_f64()).max(1.0)
+    (total_seconds / budget_tiles).clamp(0.5, 30.0)
+}
+
+priv fn RecordingScan.sources(asked: RecordingScan) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    if asked.per_sheet == 0 || asked.per_sheet > 48 { fail problem("choose 1 to 48 pictures per sheet") }
+    if asked.page is .Some(0) { fail problem("page numbers start at 1") }
+    if asked.interval is .Some(_) && asked.every_nth_frame is .Some(_) { fail problem("choose `interval` in seconds or `every_nth_frame`, not both") }
+    if asked.interval is .Some(iv) && !(iv > 0.0) { fail problem("`interval` must be positive") }
+    if asked.every_nth_frame is .Some(0) { fail problem("`every_nth_frame` must be at least 1") }
+    if asked.yaw is .None && (asked.pitch != 0.0 || asked.fov != 100.0) { fail problem("give `yaw` as well to select a directional view, for example --yaw 0") }
+    if asked.pitch.abs() > 90.0 || asked.fov < 5.0 || asked.fov > 340.0 { fail problem("pitch must be from -90 to 90 and fov from 5 to 340 degrees") }
+    let videos: Vec<str> = []
+    let paths: Vec<str> = if is_recording(asked.input_path) {
+        [asked.input_path.clone()]
+    } else if asked.input_path.ends_with(".mp4") || asked.input_path.ends_with(".mov") {
+        fail problem("${asked.input_path} is a flat video, not a raw .insv/.lrv 360 recording. Use `clip inspect` or `clip frames` on flat videos, or pass a folder of .insv/.lrv recordings")
+    } else {
+        if asked.output_path is .None { fail problem("set `output_path` (e.g. -o sheets) to an empty folder to scan a folder of recordings, or pass one recording to view a single page") }
+        if asked.start is .Some(_) || asked.end is .Some(_) || asked.page is .Some(_) { fail problem("pass a single recording when specifying `start`, `end`, or `page`") }
+        recordings_in(asked.input_path, mut videos)?
+    }
+    if paths.is_empty() { fail problem("no .insv or .lrv recordings in ${asked.input_path}") }
+    paths
+}
+
+priv fn RecordingScan.frames_with_default(asked: RecordingScan, clip: Clip, default_interval_s: f64) -> (Vec<u64>, f64, f64) fails { Problem } {
+    let start = asked.start ?? 0.0
+    let end = asked.end ?? clip.duration()
+    if !(start >= 0.0 && start < end && end <= clip.duration() + 0.05) {
+        fail problem("choose start and end between 0 and ${hundredths(clip.duration())} seconds, with start before end")
+    }
+    let rate = clip.frame_rate.per_second()
+    let first = (start * rate - 1.0e-8).ceil().max(0.0).to_u64()
+    let past = std.num.min(clip.frame_count, (end * rate - 1.0e-8).ceil().max(0.0).to_u64())
+    if first >= past { fail problem("choose a time range containing at least one frame") }
+    let (step, used_s) = match (asked.every_nth_frame, asked.interval) {
+        (.Some(n), _) => (n.to_f64(), n.to_f64() / rate),
+        (.None, .Some(iv)) => ((iv * rate).max(1.0), iv),
+        (.None, .None) => ((default_interval_s * rate).max(1.0), default_interval_s),
+    }
+    (contact_frames(first, past, step), step, used_s)
+}
+
+priv fn RecordingScan.decoder_input(asked: RecordingScan, path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !asked.original { return proxy_beside(path) }
+    let original = original_beside(path)
+    if original.ends_with(".lrv") { fail problem("no .insv original beside $path. Give the .insv or omit `original` to scan the proxy") }
+    original
+}
+
+pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let paths = asked.sources()?
+    let default_interval_s = adaptive_interval_s(estimate_total_seconds(paths, asked), asked.per_sheet)
+    let index_path: Option<str> = .None
+    if asked.output_path is .Some(dir) {
+        let path = std.path.join(dir, "index.json")
+        make_folder_for(path)?
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { kind, .. } => fail problem("choose a folder for the JPEG sheets: $kind"),
+        }
+        if !entries.is_empty() { fail problem("choose an empty folder for the sheets so they cannot be mixed with older pictures: $dir") }
+        index_path = .Some(path)
+    }
+    let index = ContactIndex {
+        reference_frame: asked.reference_frame, full_sphere: asked.full_sphere
+        yaw: asked.yaw, pitch: asked.pitch, fov: asked.fov, per_sheet: asked.per_sheet, recordings: []
+    }
+    let picture: Option<Vec<u8>> = .None
+    let pages: u64 = 0
+    let pictures: u64 = 0
+    let used_interval_s = default_interval_s
+    for i in 0..paths.len() {
+        let shot = try {
+            Shot.open(asked.decoder_input(paths[i])?, asked.reference_frame, 1.2, .Rec709)?
+        } catch {
+            error => {
+                if is_recording(asked.input_path) { fail error }
+                index.unreadable.push("${paths[i]}: ${error.explained()}")
+                continue
+            },
+        }
+        let clip = shot.clip
+        let (all, step, iv_s) = asked.frames_with_default(clip, default_interval_s)?
+        used_interval_s = iv_s
+        let count = (all.len() + asked.per_sheet - 1) / asked.per_sheet
+        let page = asked.page ?? 1
+        if page > count { fail problem("there are $count pages in this range. Choose 1 to $count") }
+        let start = (page - 1) * asked.per_sheet
+        let stop = if asked.page is .Some(_) || asked.output_path is .None { std.num.min(start + asked.per_sheet, all.len()) } else { all.len() }
+        let frames = all[start..stop]
+        let recording = ContactRecording {
+            source: paths[i].clone(), decoded_from: clip.path.clone(), source_frames: clip.frame_count
+            frames_per_second: hundredths(clip.frame_rate.per_second()), interval_used_s: hundredths(iv_s)
+            pages_available: count, pages: []
+        }
+        let sheet = if asked.yaw is .Some(_) {
+            Sheet.new(asked.per_sheet, 1, 16, 9)
+        } else if asked.full_sphere {
+            Sheet.new(asked.per_sheet, 1, 2, 1)
+        } else {
+            // Horizon band (-25..+45 deg = 70 deg vertical across 360 deg horizontal -> ~5:1, laid out cleanly at 7:2).
+            Sheet.new(asked.per_sheet, 1, 7, 2)
+        }
+        let view = if asked.yaw is .Some(yaw) {
+            let proj = if asked.fov <= 115.0 { Projection.Rectilinear } else if asked.fov <= 165.0 { Projection.Panini } else { Projection.Stereographic }
+            View.through_camera(Aim { yaw, pitch: asked.pitch, roll: 0.0, fov: asked.fov, projection: proj }, sheet.tile_width, sheet.tile_height)
+        } else if asked.full_sphere {
+            View.Sphere { width: sheet.tile_width.to_f64(), height: sheet.tile_height.to_f64(), center_yaw_deg: asked.center_yaw }
+        } else {
+            View.HorizonBand { width: sheet.tile_width.to_f64(), height: sheet.tile_height.to_f64(), pitch_min_deg: HORIZON_PITCH_MIN, pitch_max_deg: HORIZON_PITCH_MAX, center_yaw_deg: asked.center_yaw }
+        }
+        let lens_px = clip.decode_size(view.pixels_per_degree())
+        let tile_label = if paths.len() == 1 { short_recording_label(paths[i]) } else { "${i + 1}" }
+        let scan = SheetScan { source_number: i + 1, tile_label, first_page: page, lens_px, view, width: sheet.tile_width, height: sheet.tile_height }
+        let read_error: Option<Problem> = .None
+        if step >= 5.0 * clip.frame_rate.per_second() {
+            let batch = std.num.max(1, 24_000_000 / lens_pictures_bytes(lens_px))
+            let at: u64 = 0
+            while at < frames.len() {
+                let stop = std.num.min(at + batch, frames.len())
+                let stills = shot.stills([Exposure { frame, views: [view] } for frame in frames[at..stop]], scan.width, scan.height) catch {
+                    error => {
+                        read_error = .Some(error)
+                        break
+                    },
+                }
+                for still in stills {
+                    scan.put(asked, clip, frames, at, still, mut sheet, mut recording.pages, mut picture)?
+                    at += 1
+                    if !report(at, frames.len()) { fail problem("recording scan cancelled") }
+                }
+            }
+        } else {
+            let reader = FrameReader.scan(clip, frames, lens_px, step)?
+            let result = try shot.draw_sheets(asked, scan, frames, move sheet, mut reader, mut recording.pages, mut picture, report)
+            FrameReader.close(move reader)
+            read_error = result?
+        }
+        if read_error is .Some(error) {
+            if is_recording(asked.input_path) { fail error }
+            index.unreadable.push("${paths[i]}: stopped after ${recording.pages.len()} pages. ${error.explained()}")
+            if recording.pages.is_empty() { continue }
+        }
+        pages += recording.pages.len()
+        for saved in recording.pages { pictures += saved.frames.len() }
+        index.recordings.push(recording)
+    }
+    if index_path is .Some(path) { save_contact_file(path, std.json.encode(index))? }
+    if index.recordings.is_empty() { fail problem("could not read any recordings: ${std.text.join(index.unreadable, "\n")}") }
+    let first = index.recordings[0]
+    let facts = ContactResult {
+        index_path, recordings: index.recordings.len(), sheets: pages, pictures
+        interval_used_s: hundredths(used_interval_s)
+        unreadable: index.unreadable.clone()
+        first_source: first.source.clone(), first_sheet: first.pages[0].clone(), pages_in_first_recording: first.pages_available
+        note: "Sampled every ${hundredths(used_interval_s)}s across ${index.recordings.len()} recording(s); brief events shorter than ${hundredths(used_interval_s)}s can fall between tiles — re-scan interesting windows with `--interval 4` or `--interval 0.5` or `--every-nth-frame 1`. For moving/vehicle footage, `--reference-frame camera-heading` keeps forward direction consistent, and `--center-yaw 180` puts the rear-mounted forward direction in the middle of each tile. Overview scans crop to -25..+45 pitch by default; pass `--full-sphere` for overhead/ground."
+    }
+    Reply { facts: std.json.encode(facts), pictures: match picture { .Some(p) => [p], .None => [] } }
+}
+
+priv struct SheetScan { source_number: u64, tile_label: str, first_page: u64, lens_px: u64, view: View, width: u64, height: u64 }
+
+priv fn short_recording_label(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    let parts = name.split("_")
+    if parts.len() == 5 {
+        let last = parts[4].split(".")[0]
+        return "$last"
+    }
+    name.split(".")[0].clone()
+}
+
+priv fn Shot.draw_sheets(shot: Shot, asked: RecordingScan, scan: SheetScan, frames: [u64], move sheet: Sheet, mut reader: FrameReader, mut pages: Vec<ContactPage>, mut picture: Option<Vec<u8>>, report: (u64, u64) -> bool) -> Option<Problem> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let stitcher = Stitcher.new(shot.clip.lenses(scan.lens_px))
+    let light = Light.dark(scan.width, scan.height)
+    let rgb = blank_picture(scan.width, scan.height)
+    let buffer = std.bytes.Bytes.new()
+    for i in 0..frames.len() {
+        let frame = frames[i]
+        reader.read(frame, mut buffer) catch { error => return .Some(error) }
+        let lenses = LensPictures { bytes: buffer.view_of(), lens_px: scan.lens_px }
+        stitcher.match_lenses(lenses, 1.0)
+        stitcher.expose(lenses, [scan.view], shot.clip.pose(shot.track, frame), shot.grade, 1, mut light)
+        light.develop(mut rgb.slice_mut(0, rgb.len()))
+        scan.put(asked, shot.clip, frames, i, rgb.view_of(), mut sheet, mut pages, mut picture)?
+        if !report(i + 1, frames.len()) { fail problem("recording scan cancelled") }
+    }
+    .None
+}
+
+priv fn SheetScan.put(scan: SheetScan, asked: RecordingScan, clip: Clip, frames: [u64], i: u64, rgb: [u8], mut sheet: Sheet, mut pages: Vec<ContactPage>, mut picture: Option<Vec<u8>>) needs { std.sys.Fs } fails { Problem } {
+    let tile = i % asked.per_sheet
+    let frame = frames[i]
+    sheet.put(tile, rgb, "${scan.tile_label}   ${hundredths(clip.time_of(frame))}s   f$frame")
+    if tile + 1 < asked.per_sheet && i + 1 < frames.len() { return }
+    let page = scan.first_page + pages.len()
+    let file = "${sheet_number(scan.source_number)}-${sheet_number(page)}.jpg"
+    let finished = Sheet.new(asked.per_sheet, 1, scan.width, scan.height)
+    std.mem.swap(mut sheet, mut finished)
+    let jpeg = Canvas.jpeg(finished.canvas)?
+    if asked.output_path is .Some(dir) { save_contact_file(std.path.join(dir, file), jpeg)? }
+    if picture is .None { picture = .Some(jpeg) }
+    let shown = frames[i - tile..i + 1]
+    pages.push(ContactPage { file, page, frames: shown.to_vec(), seconds: [hundredths(clip.time_of(n)) for n in shown] })
+}
+
+test "contact sheets include the last picture and sample at 2 fps without drifting on 25 fps footage" {
+    let frames = contact_frames(0, 100, 12.5)
+    assert std.json.encode(frames) == "[0,12,25,37,50,62,75,87,99]"
+    assert std.json.encode(contact_frames(19, 20, 12.5)) == "[19]"
+    assert std.json.encode(contact_frames(90, 94, 1.0)) == "[90,91,92,93]"
+    // Adaptive interval stays bounded for short clips (0.5s) and 3-hour trips (30s).
+    assert adaptive_interval_s(60.0, 15) == 0.5
+    assert adaptive_interval_s(10944.0, 15) == 30.0
+}

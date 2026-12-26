@@ -1,0 +1,599 @@
+/// Flat-clip quality inspection (`clip inspect`), native-resolution every-frame reading (`clip frames`),
+/// and mandatory post-export verification for `clip export`.
+///
+/// Works on ANY `.mp4` or `.mov` file — whether exported by `reframe360`, assembled in DaVinci Resolve,
+/// or transcoded by another tool.
+namespace reframe360
+
+@derive(std.Json)
+priv struct QcProbeReport {
+    streams: Vec<QcStream> = []
+    format: QcFormat = QcFormat {}
+}
+
+@derive(std.Json)
+priv struct QcFormat {
+    duration: str = ""
+    bit_rate: str = ""
+    size: str = ""
+}
+
+@derive(std.Json)
+priv struct QcStream {
+    codec_type: str = ""
+    codec_name: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    r_frame_rate: str = ""
+    nb_frames: str = ""
+    nb_read_frames: str = ""
+    duration: str = ""
+    bit_rate: str = ""
+    pix_fmt: str = ""
+    color_range: str = ""
+    color_space: str = ""
+    color_primaries: str = ""
+    color_transfer: str = ""
+    sample_rate: str = ""
+    channels: u64 = 0
+}
+
+@derive(std.Json)
+pub struct ExportVerification {
+    pub verified: bool
+    pub frame_count: u64
+    pub width: u64
+    pub height: u64
+    pub frames_per_second: f64
+    pub video_duration_s: f64
+    pub has_audio: bool
+    @std.Json(omit_empty: true)
+    pub audio_duration_s: Option<f64>
+    pub codec: str
+    pub pix_fmt: str
+    pub bitrate_mbps: f64
+    pub bits_per_pixel: f64
+    pub color_primaries: str
+    pub color_transfer: str
+    pub color_space: str
+    pub repeated_edge_frames: bool
+    pub unexpected_repeated_frames: u64
+}
+
+/// Probes any flat video file with exact counted video frames and audio duration.
+priv fn probe_flat_video(path: str, count_frames: bool) -> QcProbeReport needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let args: Vec<str> = ["-v", "error"]
+    if count_frames { args.push("-count_frames") }
+    args.append_move([
+        "-of", "json",
+        "-show_entries",
+        "stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,nb_read_frames,duration,bit_rate,pix_fmt,color_range,color_space,color_primaries,color_transfer,sample_rate,channels:format=duration,bit_rate,size",
+        path.clone(),
+    ])
+    let printed = run_tool(ffprobe_path(), move args)?
+    std.json.decode(printed.results) catch {
+        std.json.Bad { .. } => fail fault("ffprobe gave no readable answer about $path"),
+    }
+}
+
+/// Scans all consecutive frames of an exported video and counts unintentional repeated/near-identical frames
+/// (MAD < 0.35/255) on frames where `allowed_repeats[i]` is `false`. Returns `(repeated_edge, unexpected_count, first_bad_frame)`.
+priv fn check_unexpected_repeated_frames(path: str, total_frames: u64, allowed_repeats: [bool]) -> (bool, u64, Option<u64>) needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    if total_frames < 2 { return (false, 0, .None) }
+    let all_allowed = true
+    for i in 1..std.num.min(total_frames, allowed_repeats.len()) {
+        if !allowed_repeats[i] { all_allowed = false; break }
+    }
+    if all_allowed { return (false, 0, .None) }
+    let w: u64 = 160
+    let h: u64 = 90
+    let frame_bytes = w * h
+    let args: Vec<str> = [
+        ffmpeg_path(), "-nostdin", "-v", "error", "-i", path.clone(),
+        "-vf", "scale=$w:$h:flags=area,format=gray", "-f", "rawvideo", "-",
+    ]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_stdout_raw(raw_command(args), options) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
+    }
+    let prev: Vec<u8> = []
+    let cur = std.bytes.Bytes.new()
+    let read_ahead = std.bytes.Bytes.new()
+    let idx: u64 = 0
+    let repeated_edge = false
+    let unexpected: u64 = 0
+    let first_bad: Option<u64> = .None
+    while true {
+        cur.clear()
+        cur.push_bytes(read_ahead.view_of())
+        let eof = false
+        while cur.len() < frame_bytes {
+            let got = std.sys.ReadPipeChild.read_some(mut child, mut cur) catch { _ => 0 }
+            if got == 0 { eof = true; break }
+        }
+        if eof && cur.len() < frame_bytes { break }
+        read_ahead.clear()
+        read_ahead.push_bytes(cur.view_range(frame_bytes, cur.len()))
+        cur.truncate(frame_bytes)
+        let frame_slice = cur.view_of()
+        if idx > 0 {
+            let allowed = if idx < allowed_repeats.len() { allowed_repeats[idx] } else { false }
+            if !allowed && frame_mad(prev, frame_slice) < 0.35 {
+                unexpected += 1
+                if first_bad is .None { first_bad = .Some(idx) }
+                if idx == 1 || idx == total_frames - 1 { repeated_edge = true }
+            }
+        }
+        prev = frame_slice.to_vec()
+        idx += 1
+    }
+    let exit = std.sys.ReadPipeChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => fail problem("ffmpeg repeat-frame verification failed: $kind"),
+    }
+    if !(exit is .Code(0)) { fail fault("ffmpeg repeat-frame verification failed on $path") }
+    (repeated_edge, unexpected, first_bad)
+}
+
+priv fn frame_mad(a: [u8], b: [u8]) -> f64 {
+    let sum: u64 = 0
+    for i in 0..a.len() { sum += (a[i].to_i64() - b[i].to_i64()).abs().to_u64() }
+    sum.to_f64() / std.num.max(a.len(), 1).to_f64()
+}
+
+/// Verifies an exported video against every requested invariant. Refuses to report success on mismatch.
+pub fn verify_exported_clip(path: str, expected_frames: u64, expected_width: u64, expected_height: u64, expected_fps: f64, expect_audio: bool, expected_trc: str, allowed_repeats: [bool]) -> ExportVerification needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let report = probe_flat_video(path, true)?
+    let video_opt: Option<QcStream> = .None
+    let audio_opt: Option<QcStream> = .None
+    for s in report.streams {
+        if s.codec_type == "video" && video_opt is .None { video_opt = .Some(s.clone()) }
+        if s.codec_type == "audio" && audio_opt is .None { audio_opt = .Some(s.clone()) }
+    }
+    let video = video_opt ?? fail fault("post-export verification failed: $path contains no video stream")
+    let actual_frames = std.num.parse_u64(video.nb_read_frames) ?? (std.num.parse_u64(video.nb_frames) ?? 0)
+    let fps = match parse_frame_rate(video.r_frame_rate) { .Some(r) => r.per_second(), .None => expected_fps }
+    let vid_dur = std.num.parse_f64(video.duration) ?? (std.num.parse_f64(report.format.duration) ?? (actual_frames.to_f64() / fps.max(1.0)))
+    let bps = std.num.parse_f64(video.bit_rate) ?? (std.num.parse_f64(report.format.bit_rate) ?? 0.0)
+    let bpp = if video.width > 0 && video.height > 0 && fps > 0.0 { bps / ((video.width * video.height).to_f64() * fps) } else { 0.0 }
+
+    let errors: Vec<str> = []
+    if actual_frames != expected_frames {
+        errors.push("encoded frame count is $actual_frames, expected $expected_frames")
+    }
+    if video.width != expected_width || video.height != expected_height {
+        errors.push("encoded size is ${video.width}x${video.height}, expected ${expected_width}x${expected_height}")
+    }
+    let audio_dur: Option<f64> = match audio_opt {
+        .Some(a) => .Some(std.num.parse_f64(a.duration) ?? vid_dur),
+        .None => .None,
+    }
+    if expect_audio {
+        match audio_dur {
+            .None => errors.push("expected an audio stream, but none was written"),
+            .Some(ad) => {
+                if (ad - vid_dur).abs() > 0.12 {
+                    errors.push("audio duration (${hundredths(ad)} s) does not match video duration (${hundredths(vid_dur)} s)")
+                }
+            },
+        }
+    }
+    if !expected_trc.is_empty() && !video.color_transfer.is_empty() && video.color_transfer != expected_trc {
+        errors.push("colour transfer tag is `${video.color_transfer}`, expected `$expected_trc`")
+    }
+    let (repeated_edge, unexpected_repeats, first_bad) = check_unexpected_repeated_frames(path, actual_frames, allowed_repeats)?
+    if unexpected_repeats > 0 {
+        errors.push("$unexpected_repeats unexpected repeated/near-identical frame(s) detected (first at frame ${first_bad ?? 0})")
+    }
+    if !errors.is_empty() {
+        fail fault("post-export verification failed for $path: ${std.text.join(errors, "; ")}")
+    }
+    ExportVerification {
+        verified: true
+        frame_count: actual_frames
+        width: video.width
+        height: video.height
+        frames_per_second: hundredths(fps)
+        video_duration_s: hundredths(vid_dur)
+        has_audio: audio_opt is .Some(_)
+        audio_duration_s: match audio_dur { .Some(d) => .Some(hundredths(d)), .None => .None }
+        codec: video.codec_name
+        pix_fmt: video.pix_fmt
+        bitrate_mbps: hundredths(bps / 1_000_000.0)
+        bits_per_pixel: (bpp * 1000.0).round() / 1000.0
+        color_primaries: video.color_primaries
+        color_transfer: video.color_transfer
+        color_space: video.color_space
+        repeated_edge_frames: repeated_edge
+        unexpected_repeated_frames: unexpected_repeats
+    }
+}
+
+/// One detected cut, repeated frame, or focus drop from `clip inspect`.
+@derive(std.Json)
+pub struct FrameEvent {
+    pub frame: u64
+    pub time_s: f64
+    pub metric: f64
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct ClipInspectFacts {
+    pub path: str
+    pub codec: str
+    pub pix_fmt: str
+    pub width: u64
+    pub height: u64
+    pub frames_per_second: f64
+    pub frame_count: u64
+    pub video_duration_s: f64
+    pub has_audio: bool
+    @std.Json(omit_empty: true)
+    pub audio_duration_s: Option<f64>
+    @std.Json(omit_empty: true)
+    pub audio_sync_delta_s: Option<f64>
+    pub bitrate_mbps: f64
+    pub bits_per_pixel: f64
+    pub color_primaries: str
+    pub color_transfer: str
+    pub color_space: str
+    @std.Json(omit_empty: true)
+    pub embedded_note: Option<ClipNote>
+    pub scene_cuts: Vec<FrameEvent>
+    pub repeated_frames: Vec<FrameEvent>
+    pub focus_drops: Vec<FrameEvent>
+    pub warnings: Vec<str>
+}
+
+/// Scans the luma plane of a flat video at 320px width in a single fast ffmpeg pass to detect
+/// exact scene cuts, near-identical repeated frames, and sudden single-frame focus/blur drops.
+priv fn scan_luma_metrics(path: str, fps: f64) -> (Vec<FrameEvent>, Vec<FrameEvent>, Vec<FrameEvent>) needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let w: u64 = 320
+    let h: u64 = 180
+    let frame_bytes = w * h
+    let args: Vec<str> = [
+        ffmpeg_path(), "-nostdin", "-v", "error", "-i", path.clone(),
+        "-vf", "scale=$w:$h:flags=area,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-",
+    ]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_stdout_raw(raw_command(args), options) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
+    }
+    let mads: Vec<f64> = []
+    let sharps: Vec<f64> = []
+    let prev: Vec<u8> = []
+    let cur = std.bytes.Bytes.new()
+    let ahead = std.bytes.Bytes.new()
+    while true {
+        cur.clear()
+        cur.push_bytes(ahead.view_of())
+        let eof = false
+        while cur.len() < frame_bytes {
+            let got = std.sys.ReadPipeChild.read_some(mut child, mut cur) catch { _ => 0 }
+            if got == 0 { eof = true; break }
+        }
+        if cur.len() < frame_bytes { break }
+        ahead.clear()
+        ahead.push_bytes(cur.view_range(frame_bytes, cur.len()))
+        cur.truncate(frame_bytes)
+        let bytes = cur.view_of()
+        // Laplacian sharpness energy on interior pixels (every 2nd pixel for speed).
+        let lap_sum: u64 = 0
+        let lap_cnt: u64 = 0
+        let y: u64 = 2
+        while y + 2 < h {
+            let row = y * w
+            let x: u64 = 2
+            while x + 2 < w {
+                let idx = row + x
+                let c = bytes[idx].to_i64() * 4
+                let n = bytes[idx - 1].to_i64() + bytes[idx + 1].to_i64() + bytes[idx - w].to_i64() + bytes[idx + w].to_i64()
+                lap_sum += (c - n).abs().to_u64()
+                lap_cnt += 1
+                x += 2
+            }
+            y += 2
+        }
+        sharps.push(lap_sum.to_f64() / std.num.max(lap_cnt, 1).to_f64())
+        // Frame-to-frame mean absolute difference against previous frame.
+        if prev.is_empty() {
+            mads.push(999.0)
+        } else {
+            let diff_sum: u64 = 0
+            let cnt: u64 = 0
+            let i: u64 = 0
+            while i < frame_bytes {
+                diff_sum += (bytes[i].to_i64() - prev[i].to_i64()).abs().to_u64()
+                cnt += 1
+                i += 2
+            }
+            mads.push(diff_sum.to_f64() / std.num.max(cnt, 1).to_f64())
+        }
+        prev = bytes.to_vec()
+        if eof && ahead.len() < frame_bytes { break }
+    }
+    let exit = std.sys.ReadPipeChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => fail problem("ffmpeg luma scan failed on $path: $kind"),
+    }
+    if !(exit is .Code(0)) {
+        fail problem("ffmpeg failed while scanning frames of $path (corrupt or unreadable video)")
+    }
+    if sharps.is_empty() {
+        fail problem("ffmpeg decoded 0 video frames from $path")
+    }
+
+    let cuts: Vec<FrameEvent> = []
+    let repeats: Vec<FrameEvent> = []
+    let drops: Vec<FrameEvent> = []
+    let n = sharps.len()
+    for i in 1..n {
+        let t = hundredths(i.to_f64() / fps.max(1.0))
+        // Repeated / near-identical adjacent frame (MAD < 0.35 out of 255).
+        if mads[i] < 0.35 && repeats.len() < 40 {
+            repeats.push(FrameEvent { frame: i, time_s: t, metric: hundredths(mads[i]), detail: "near-identical to frame ${i - 1} (MAD ${hundredths(mads[i])}/255)" })
+        }
+        // Scene cut: large jump vs local window average.
+        let win_sum: f64 = 0.0
+        let win_cnt: f64 = 0.0
+        for off in -4..=4i64 {
+            if off == 0 { continue }
+            let j = i.to_i64() + off
+            if j >= 1 && j < n.to_i64() {
+                win_sum += mads[j.to_u64()]
+                win_cnt += 1.0
+            }
+        }
+        let local_avg = (win_sum / win_cnt.max(1.0)).max(2.0)
+        if mads[i] > 26.0 && mads[i] > 2.8 * local_avg && cuts.len() < 40 {
+            cuts.push(FrameEvent { frame: i, time_s: t, metric: hundredths(mads[i]), detail: "scene cut (MAD ${hundredths(mads[i])} vs local ${hundredths(local_avg)})" })
+        }
+    }
+    // Isolated focus/sharpness drops (e.g. 1-2 frame raw stick-flick motion blur).
+    for i in 2..n {
+        if i + 2 >= n { break }
+        // Ignore frames immediately adjacent to a scene cut.
+        if mads[i] > 26.0 || mads[i + 1] > 26.0 { continue }
+        let baseline = (sharps[i - 2] + sharps[i + 2]) * 0.5
+        if baseline > 6.0 && sharps[i] < baseline * 0.62 && drops.len() < 30 {
+            let ratio = sharps[i] / baseline
+            drops.push(FrameEvent {
+                frame: i
+                time_s: hundredths(i.to_f64() / fps.max(1.0))
+                metric: hundredths(ratio)
+                detail: "sharpness dropped to ${(ratio * 100.0).round().to_u64()}% of neighbouring frames (possible camera shake / motion blur)"
+            })
+        }
+    }
+    (cuts, repeats, drops)
+}
+
+/// `clip inspect`: inspects any `.mp4` or `.mov` for metadata, bitrate, audio sync, cuts, repeated frames, and blur drops.
+pub fn clip_inspect(asked: ClipInspect) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if !(std.sys.Fs.exists(asked.input_path) ?? false) {
+        fail problem("cannot open ${asked.input_path}: file not found")
+    }
+    let report = probe_flat_video(asked.input_path, true)?
+    let video_opt: Option<QcStream> = .None
+    let audio_opt: Option<QcStream> = .None
+    for s in report.streams {
+        if s.codec_type == "video" && video_opt is .None { video_opt = .Some(s.clone()) }
+        if s.codec_type == "audio" && audio_opt is .None { audio_opt = .Some(s.clone()) }
+    }
+    let video = video_opt ?? fail problem("${asked.input_path} has no video stream")
+    let fps = match parse_frame_rate(video.r_frame_rate) { .Some(r) => r.per_second(), .None => 25.0 }
+    let frame_count = std.num.parse_u64(video.nb_read_frames) ?? (std.num.parse_u64(video.nb_frames) ?? 0)
+    let vid_dur = std.num.parse_f64(video.duration) ?? (std.num.parse_f64(report.format.duration) ?? (frame_count.to_f64() / fps.max(1.0)))
+    let audio_dur: Option<f64> = match audio_opt {
+        .Some(a) => .Some(std.num.parse_f64(a.duration) ?? vid_dur),
+        .None => .None,
+    }
+    let sync_delta: Option<f64> = match audio_dur { .Some(ad) => .Some(hundredths(ad - vid_dur)), .None => .None }
+    let bps = std.num.parse_f64(video.bit_rate) ?? (std.num.parse_f64(report.format.bit_rate) ?? 0.0)
+    let bpp = if video.width > 0 && video.height > 0 && fps > 0.0 { bps / ((video.width * video.height).to_f64() * fps) } else { 0.0 }
+    let embedded = ClipNote.in_file(asked.input_path)
+    let (cuts, repeats, drops): (Vec<FrameEvent>, Vec<FrameEvent>, Vec<FrameEvent>) = if asked.skip_frame_scan { ([], [], []) } else { scan_luma_metrics(asked.input_path, fps)? }
+
+    let warnings: Vec<str> = []
+    if video.codec_name == "h264" && bpp > 0.0 && bpp < 0.12 {
+        warnings.push("low H.264 bitrate (${hundredths(bps / 1_000_000.0)} Mbps, ${(bpp * 1000.0).round() / 1000.0} bpp < 0.12 bpp): fine textures and motion will show compression mush")
+    }
+    if sync_delta is .Some(d) && d.abs() > 0.08 {
+        warnings.push("audio/video duration mismatch of ${d}s (video ${hundredths(vid_dur)}s vs audio ${hundredths(audio_dur ?? 0.0)}s)")
+    }
+    if !repeats.is_empty() {
+        warnings.push("${repeats.len()} repeated/near-identical adjacent frame(s) found (first at frame ${repeats[0].frame}, ${repeats[0].time_s}s) — inspect with `clip frames --around-second ${repeats[0].time_s}`")
+    }
+    if !drops.is_empty() {
+        warnings.push("${drops.len()} sudden single-frame focus/sharpness drop(s) found (first at frame ${drops[0].frame}, ${drops[0].time_s}s) — inspect with `clip frames --around-second ${drops[0].time_s}`")
+    }
+    if !cuts.is_empty() {
+        warnings.push("${cuts.len()} scene cut(s) detected — verify every transition at native resolution with `clip frames --around-second <t>`")
+    }
+    let facts = ClipInspectFacts {
+        path: asked.input_path.clone()
+        codec: video.codec_name
+        pix_fmt: video.pix_fmt
+        width: video.width
+        height: video.height
+        frames_per_second: hundredths(fps)
+        frame_count
+        video_duration_s: hundredths(vid_dur)
+        has_audio: audio_opt is .Some(_)
+        audio_duration_s: match audio_dur { .Some(d) => .Some(hundredths(d)), .None => .None }
+        audio_sync_delta_s: sync_delta
+        bitrate_mbps: hundredths(bps / 1_000_000.0)
+        bits_per_pixel: (bpp * 1000.0).round() / 1000.0
+        color_primaries: video.color_primaries
+        color_transfer: video.color_transfer
+        color_space: video.color_space
+        embedded_note: embedded
+        scene_cuts: cuts
+        repeated_frames: repeats
+        focus_drops: drops
+        warnings
+    }
+    Reply { facts: std.json.encode(facts), pictures: [] }
+}
+
+@derive(std.Json)
+pub struct ExtractedFrameInfo {
+    pub frame: u64
+    pub time_s: f64
+    pub file: str
+}
+
+@derive(std.Json)
+pub struct ClipFramesFacts {
+    pub input_path: str
+    pub native_width: u64
+    pub native_height: u64
+    pub output_width: u64
+    pub output_height: u64
+    pub frames_per_second: f64
+    pub total_frames: u64
+    pub start_frame: u64
+    pub every: u64
+    pub returned_frames: u64
+    @std.Json(omit_empty: true)
+    pub next_start_frame: Option<u64>
+    pub frames: Vec<ExtractedFrameInfo>
+    @std.Json(omit_empty: true)
+    pub subsampling_warning: Option<str>
+}
+
+/// `clip frames`: reads actual encoded frames from ANY `.mp4` or `.mov` at native resolution and every single frame (`every = 1`) by default.
+pub fn clip_frames(asked: ClipFrames) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    if !(std.sys.Fs.exists(asked.input_path) ?? false) {
+        fail problem("cannot open ${asked.input_path}: file not found")
+    }
+    if asked.every == 0 { fail problem("`every` must be at least 1 (default 1 = every single frame)") }
+    if asked.count == 0 || asked.count > 60 { fail problem("`count` must be from 1 to 60 frames per page") }
+    if asked.max_width is .Some(mw) && mw < 64 { fail problem("`max_width` must be at least 64 pixels") }
+
+    let report = probe_flat_video(asked.input_path, true)?
+    let video_opt: Option<QcStream> = .None
+    for s in report.streams {
+        if s.codec_type == "video" { video_opt = .Some(s.clone()); break }
+    }
+    let video = video_opt ?? fail problem("${asked.input_path} has no video stream")
+    let fps = match parse_frame_rate(video.r_frame_rate) { .Some(r) => r.per_second(), .None => 25.0 }
+    let total_frames = std.num.parse_u64(video.nb_read_frames) ?? (std.num.parse_u64(video.nb_frames) ?? 0)
+    if total_frames == 0 { fail problem("${asked.input_path} has no video frames") }
+
+    let (start_frame, mut_want_count) = if asked.around_second is .Some(sec) {
+        let center = (sec.max(0.0) * fps).round().to_u64()
+        let radius = asked.radius_frames
+        let s = if center > radius { center - radius } else { 0 }
+        let e = std.num.min(center + radius + 1, total_frames)
+        (s, std.num.min(e - s, 60))
+    } else {
+        (asked.start_frame, asked.count)
+    }
+    // When returning inline images without `output_dir`, NEVER claim more frames than we actually attach!
+    // Up to 32 inline images per call covers default `around_second` (radius 12 = 25 frames) in one lossless page.
+    let want_count = if asked.output_dir is .None {
+        if asked.around_second is .Some(_) && mut_want_count > 32 {
+            fail problem("`around_second` with `radius_frames: ${asked.radius_frames}` asks for $mut_want_count inline frames (max 32 inline without `output_dir`). Pass `output_dir` or set `radius_frames <= 15` so no frames around the timestamp are silently dropped")
+        }
+        std.num.min(mut_want_count, 32)
+    } else {
+        mut_want_count
+    }
+    if start_frame >= total_frames {
+        fail problem("`start_frame` ($start_frame) is past the last frame (${total_frames - 1})")
+    }
+
+    let wanted: Vec<u64> = []
+    let f = start_frame
+    while f < total_frames && wanted.len() < want_count {
+        wanted.push(f)
+        f += asked.every
+    }
+    let next_start_frame: Option<u64> = if f < total_frames { .Some(f) } else { .None }
+
+    let out_w = match asked.max_width { .Some(mw) => std.num.min(mw, video.width) / 2 * 2, .None => video.width }
+    let out_h = if out_w == video.width { video.height } else { std.num.max(video.height * out_w / video.width / 2 * 2, 2) }
+
+    let warnings: Vec<str> = []
+    if asked.every > 1 { warnings.push("every=${asked.every} skips frames") }
+    if out_w < video.width { warnings.push("max_width=${out_w} shrinks native ${video.width}x${video.height}") }
+    let subsampling_warning: Option<str> = if warnings.is_empty() {
+        .None
+    } else {
+        let msg = "WARNING: subsampling active (${std.text.join(warnings, ", ")}). Sampling fewer than every frame or below native resolution hides 1-2 frame camera shakes, repeated cut-edge frames, optical-flow ghosting, and compression mush. Omit `every` and `max_width` for full-fidelity inspection."
+        std.sys.Stdio.eprintln("reframe360: $msg")
+        .Some(msg)
+    }
+
+    // Build exact frame selection filter.
+    let select_expr = std.text.join(["eq(n,$n)" for n in wanted], "+")
+    let vf = "select='$select_expr'"
+    if out_w < video.width { vf.push(",scale=$out_w:$out_h:flags=lanczos") }
+
+    let (extracted, pictures) = match asked.output_dir {
+        .Some(dir) => {
+            make_folder_for(std.path.join(dir, "x"))?
+            extract_frames_in_dir(asked.input_path, vf, dir, wanted, fps, true)?
+        },
+        .None => {
+            let tmp = std.r#test.TempDir.with_prefix("reframe360-frames-") catch {
+                std.sys.IoError { kind, .. } => fail problem("cannot create temp directory for frames: $kind"),
+            }
+            let p = tmp.path()
+            let res = try extract_frames_in_dir(asked.input_path, vf, p, wanted, fps, false)
+            let _ = try tmp.close()
+            match res { .Ok(v) => v, .Err(e) => fail e }
+        },
+    }
+
+    let facts = ClipFramesFacts {
+        input_path: asked.input_path.clone()
+        native_width: video.width
+        native_height: video.height
+        output_width: out_w
+        output_height: out_h
+        frames_per_second: hundredths(fps)
+        total_frames
+        start_frame
+        every: asked.every
+        returned_frames: extracted.len()
+        next_start_frame
+        frames: extracted
+        subsampling_warning
+    }
+    Reply { facts: std.json.encode(facts), pictures }
+}
+
+priv fn extract_frames_in_dir(input_path: str, vf: str, out_dir: str, wanted: Vec<u64>, fps: f64, keep_on_disk: bool) -> (Vec<ExtractedFrameInfo>, Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    let start_frame = if wanted.is_empty() { 0 } else { wanted[0] }
+    let tag = "${std.os.current_pid()}_${start_frame}"
+    let pattern = std.path.join(out_dir, "seq_${tag}_%06d.jpg")
+    run_tool(ffmpeg_path(), [
+        "-nostdin", "-v", "error", "-y", "-i", input_path.clone(),
+        "-vf", vf.clone(), "-fps_mode", "vfr", "-q:v", "2", pattern,
+    ])?
+
+    // Rename sequential outputs to exact source frame numbers (`f000740.jpg`).
+    // In inline mode (`!keep_on_disk`), attach EVERY extracted frame so `pictures.len() == extracted.len()` always.
+    let extracted: Vec<ExtractedFrameInfo> = []
+    let pictures: Vec<Vec<u8>> = []
+    for i in 0..wanted.len() {
+        let seq_name = std.path.join(out_dir, "seq_${tag}_${sheet_number(i + 1)}.jpg")
+        let final_name = std.path.join(out_dir, "f${sheet_number(wanted[i])}.jpg")
+        std.sys.Fs.rename(seq_name, final_name) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot write extracted frame $final_name: $kind"),
+        }
+        if !keep_on_disk || pictures.len() < 32 {
+            let b = std.sys.Fs.read_regular_bounded(final_name, 1 << 25) catch {
+                std.sys.IoError { kind, .. } => fail problem("cannot read extracted frame $final_name: $kind"),
+            }
+            pictures.push(b.view_of().to_vec())
+        }
+        extracted.push(ExtractedFrameInfo {
+            frame: wanted[i]
+            time_s: hundredths(wanted[i].to_f64() / fps.max(1.0))
+            file: if keep_on_disk { final_name } else { "inline_image_${i + 1}" }
+        })
+    }
+    (extracted, pictures)
+}
