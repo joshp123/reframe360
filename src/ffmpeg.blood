@@ -40,6 +40,13 @@ priv fn last_line(text: str) -> str {
     if lines.len() == 0 { "it gave no reason" } else { lines[lines.len() - 1].clone() }
 }
 
+/// Share the CPUs with stitching and encoding. Proxies and batches of stills can
+/// already have several FFmpeg processes running at once.
+pub fn decode_filter_threads(track_per_lens: bool, frames: u64, scanning: bool, cpus: u64) -> u64 {
+    if !track_per_lens || frames < 2 || scanning { return 1 }
+    std.num.min(6, std.num.max(1, cpus / 2))
+}
+
 /// The command that prints some frames, in order, each as the bytes of a `LensPictures`. Seeking to half a frame before the
 /// first cannot land on its neighbour.
 priv fn decode_command(clip: Clip, frames: [u64], lens_px: u64) -> std.sys.RawCommand needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
@@ -48,7 +55,11 @@ priv fn decode_command(clip: Clip, frames: [u64], lens_px: u64) -> std.sys.RawCo
 
 priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, scanning: bool) -> std.sys.RawCommand needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let on_video_hardware = (clip.track_per_lens || scanning) && std.os.target() is .MacOs
-    let args: Vec<str> = [ffmpeg_path(), "-nostdin", "-v", "error", "-filter_complex_threads", "1"]
+    let filter_threads = if std.os.target() is .Windows {
+        let cpus = std.num.parse_u64(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "") ?? 1
+        decode_filter_threads(clip.track_per_lens, frames.len(), scanning, cpus)
+    } else { 1u64 }
+    let args: Vec<str> = [ffmpeg_path(), "-nostdin", "-v", "error", "-filter_complex_threads", "$filter_threads"]
     // The hardware decodes one picture at a time. More threads would only each hold on to one, 14 for each lens.
     if on_video_hardware { args.append_move(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld", "-threads", "1"]) }
     let first = frames[0]
