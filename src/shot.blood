@@ -139,7 +139,7 @@ pub fn Shot.plan_resolved(shot: Shot, resolved: ResolvedShot, start_frame: u64, 
         // Trigger optical-flow interpolation whenever consecutive output frames advance less than 1 source frame
         // (including slight retiming like 0.994x, < 1x slow motion, and frame-rate upsampling such as 25 -> 50 fps).
         let src_step = speed * src_fps / out_fps
-        let needs_interp = !is_1x && src_step > 0.001 && src_step < 1.0 - 1.0e-6
+        let needs_interp = !is_1x && src_step > 0.001 && src_step < 0.999
         if use_vfi && needs_interp {
             let pos = (src_t * src_fps).clamp(0.0, (clip.frame_count - 1).to_f64())
             let fa = std.num.min(pos.floor().to_u64(), clip.frame_count - 1)

@@ -71,11 +71,42 @@ priv fn handed_over(wanted: [u64]) -> Vec<u64> {
     if wanted.len() <= MOST_LISTED { wanted.to_vec() } else { [frame for frame in wanted[0]..=wanted[wanted.len() - 1]] }
 }
 
+/// Coalesces sorted non-negative frame offsets into `eq`/`between` terms and combines them as a
+/// balanced binary tree so FFmpeg's `av_expr_parse` recursion depth stays O(log N) instead of
+/// overflowing its ~100-level stack limit on long speed ramps.
+pub fn frame_select_expr(offsets: [u64]) -> str {
+    if offsets.is_empty() { return "0" }
+    let terms: Vec<str> = []
+    let i: u64 = 0
+    while i < offsets.len() {
+        let start = offsets[i]
+        let end = start
+        while i + 1 < offsets.len() && offsets[i + 1] <= end + 1 {
+            i += 1
+            if offsets[i] > end { end = offsets[i] }
+        }
+        if start == end {
+            terms.push("eq(n,$start)")
+        } else {
+            terms.push("between(n,$start,$end)")
+        }
+        i += 1
+    }
+    balanced_sum(terms.view_of())
+}
+
+priv fn balanced_sum(terms: [str]) -> str {
+    if terms.len() == 1 { return terms[0].clone() }
+    let mid = terms.len() / 2
+    "(${balanced_sum(terms[0..mid])}+${balanced_sum(terms[mid..terms.len()])})"
+}
+
 /// The filter that lets only these frames through.
 priv fn chosen_frames(frames: [u64]) -> str {
     let first = frames[0]
     if frames[frames.len() - 1] - first + 1 == frames.len() { return "null" }
-    "select='${std.text.join(["eq(n,${frame - first})" for frame in frames], "+")}'"
+    let offsets = [frame - first for frame in frames]
+    "select='${frame_select_expr(offsets.view_of())}'"
 }
 
 priv fn raw_command(args: [str]) -> std.sys.RawCommand { std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(arg)) for arg in args]) }
@@ -146,7 +177,13 @@ priv fn FrameReader.next(mut reader: FrameReader, mut frame: std.bytes.Bytes) ne
         let got = std.sys.ReadPipeChild.read_some(mut reader.ffmpeg, mut frame) catch {
             std.sys.IoError { kind, .. } => fail problem("reading frames from ffmpeg failed: $kind"),
         }
-        if got == 0 { fail problem("the recording breaks off: nothing could be read at ${hundredths(reader.coming[reader.done].to_f64() * reader.frame_seconds)} s") }
+        if got == 0 {
+            let at_s = hundredths(reader.coming[reader.done].to_f64() * reader.frame_seconds)
+            if reader.done == 0 {
+                fail problem("ffmpeg returned no frames at $at_s s (see ffmpeg error output above)")
+            }
+            fail problem("the recording breaks off: nothing could be read at $at_s s")
+        }
     }
     reader.read_ahead.clear()
     reader.read_ahead.push_bytes(frame.view_range(reader.frame_bytes, frame.len()))

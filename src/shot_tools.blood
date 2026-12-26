@@ -358,13 +358,13 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
         }
         prev_dir = dir
         let view = View.through_camera(aim, resolved.spec.width, resolved.spec.height)
-        // Seam crossing: camera centre ray within 12° of the dual-lens stitch plane (z = 0 in camera frame).
-        let cam_ray = shot.track.at(clip.exposed_at(0, sf)).inverse().apply(dir)
-        seam_flags.push(cam_ray.z.abs() < 0.208)
+        // Seam crossing: check the whole visible frame (5x3 grid) against the dual-lens stitch plane (z = 0 in camera frame).
+        let inv_rot = shot.track.at(clip.exposed_at(0, sf)).inverse()
+        seam_flags.push(frame_crosses_seam(view, resolved.spec.width, resolved.spec.height, inv_rot))
         zoom_flags.push(view.pixels_per_degree() > native_ppd * 1.15)
         let play_spd = resolved.playback_speed_at(fi)
         let src_step = play_spd * clip.frame_rate.per_second() / resolved.frame_rate.per_second().max(1.0)
-        slow_flags.push(src_step > 0.001 && src_step < 1.0 - 1.0e-6)
+        slow_flags.push(src_step > 0.001 && src_step < 0.999)
 
         // Raw gyro-spike motion blur on this source frame.
         let exp_s = clip.exposure_seconds(sf)
@@ -389,7 +389,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
     }
 
     let min_sharp_fov = (resolved.spec.width.to_f64() / (native_ppd * 1.15)).ceil().to_u64()
-    let seam_crossings = pack_ranges(seam_flags, resolved, "camera centre crosses dual-lens stitch seam (near-camera objects may show parallax)")
+    let seam_crossings = pack_ranges(seam_flags, resolved, "dual-lens stitch seam crosses visible frame (near-camera objects or straight lines may bend)")
     let over_zoom_ranges = pack_ranges(zoom_flags, resolved, "requested FOV exceeds native 8K sensor detail (widen horizontal_fov_deg to at least ~${min_sharp_fov} deg for native sharpness)")
     let slow_motion_ranges = pack_ranges(slow_flags, resolved, "slow-motion segment (< 1x playback speed)")
     let low_grav = shot.track.low_gravity_trust_ranges(clip, src_start, src_end)
@@ -476,6 +476,22 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
     }
 }
 
+priv fn frame_crosses_seam(view: View, width: u64, height: u64, inv_rot: Quat) -> bool {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let has_pos = false
+    let has_neg = false
+    for u in [0.08f64, 0.29, 0.5, 0.71, 0.92] {
+        for v in [0.12f64, 0.5, 0.88] {
+            let z = inv_rot.apply(view.direction(u * w, v * h)).z
+            if z.abs() < 0.105 { return true }
+            if z > 0.0 { has_pos = true } else { has_neg = true }
+            if has_pos && has_neg { return true }
+        }
+    }
+    false
+}
+
 priv fn pack_ranges(flags: [bool], resolved: ResolvedShot, detail: str) -> Vec<OutputRange> {
     let out: Vec<OutputRange> = []
     let i: u64 = 0
@@ -559,7 +575,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
         let (pw, ph) = preview_size(resolved.spec.width, resolved.spec.height)
         let colour = FinishedColour.of(shot.clip.colour, grading)
         let embedded_preview = resolved.spec.clone()
-        embedded_preview.recording = std.path.file_name(source) ?? source.clone()
+        embedded_preview.recording = std.path.file_name(resolved.spec.recording) ?? resolved.spec.recording.clone()
         for i in 0..embedded_preview.follow.len() {
             embedded_preview.follow[i].track = std.path.file_name(embedded_preview.follow[i].track) ?? embedded_preview.follow[i].track.clone()
         }
@@ -750,7 +766,7 @@ pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs
             let spd = resolved.playback_speed_at(i.to_f64() - 0.5)
             let src_step = spd * src_fps / out_fps
             let is_freeze = spd < 0.05
-            let is_vfi_fallback = vfi_missing && src_step > 0.001 && src_step < 1.0 - 1.0e-6
+            let is_vfi_fallback = vfi_missing && src_step > 0.001 && src_step < 0.999
             allowed_repeats.push(is_freeze || is_vfi_fallback)
         }
     }

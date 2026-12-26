@@ -164,3 +164,125 @@ test "needs_interpolation detects both slow motion and 25->50 fps upsampling" {
         assert !resolved.needs_interpolation(50.0)
     }
 }
+
+test "frame_select_expr coalesces runs and balances binary tree depth below FFmpeg's 100-level parser limit" {
+    assert frame_select_expr([0, 1, 2, 3, 10, 11, 20]) == "(between(n,0,3)+(between(n,10,11)+eq(n,20)))"
+    let sparse: Vec<u64> = [i * 3 for i in 0..500u64]
+    let expr = frame_select_expr(sparse.view_of())
+    let depth: i64 = 0
+    let max_depth: i64 = 0
+    for b in std.bytes.of_str(expr) {
+        if b == 40u8 { depth += 1; if depth > max_depth { max_depth = depth } }
+        if b == 41u8 { depth -= 1 }
+    }
+    assert depth == 0 && max_depth <= 12
+}
+
+test "nested enum decode errors list actual valid values instead of null" {
+    let bad_json = "{\"recording\":\"a.insv\",\"duration_frames\":25,\"source_time_s\":[{\"frame\":0,\"value\":0}],\"yaw_deg\":[{\"frame\":0,\"value\":0,\"ease\":\"cubic\"}]}"
+    let res = try std.json.decode<ShotSpec>(bad_json)
+    match res {
+        .Ok(_) => assert false,
+        .Err(bad) => {
+            let msg = what_does_not_fit(bad, bad_json, "{${ArgumentType.schema_members<ShotSpec>()}}")
+            assert !msg.contains("null") && msg.contains("smooth") && msg.contains("linear")
+        },
+    }
+}
+
+test "29.97 fps rounded 1x source_time_s does not falsely trigger slow-motion interpolation" {
+    // 300 frames at 30000/1001 fps is 10.01 s; rounding to 10.0099 yields 0.99999x playback speed.
+    let spec = ShotSpec {
+        recording: "test.insv"
+        duration_frames: 300
+        frame_rate: .Some(FrameRateSpec { frames: 30000, seconds: 1001 })
+        source_time_s: [
+            ScalarKey { frame: 0.0, value: 10.0, ease: .Linear },
+            ScalarKey { frame: 300.0, value: 20.0099, ease: .Linear },
+        ]
+    }
+    provide { std.sys.MemFs } {
+        let resolved = ResolvedShot.compile(spec, FrameRate { frames: 30000, seconds: 1001 })?
+        assert !resolved.needs_interpolation(30000.0 / 1001.0)
+    }
+}
+
+test "yaw_only follow ignores screen_y and pitch_only follow ignores screen_x" {
+    let samples: Vec<TrackSample> = [
+        TrackSample { frame: 0, time_s: 0.0, yaw_deg: 40.0, pitch_deg: 25.0, width_deg: 10.0, height_deg: 15.0, status: .Measured },
+        TrackSample { frame: 25, time_s: 1.0, yaw_deg: 40.0, pitch_deg: 25.0, width_deg: 10.0, height_deg: 15.0, status: .Measured },
+    ]
+    let track = SubjectTrack {
+        recording: "test.insv"
+        name: "subj"
+        backend: "test"
+        reference_frame: .World
+        frame_rate: FrameRateSpec { frames: 25, seconds: 1 }
+        start_frame: 0
+        end_frame: 25
+        sightings: []
+        samples
+    }
+    provide { std.sys.MemFs } {
+        track.save("t.track.json")?
+        let spec_y = ShotSpec {
+            recording: "test.insv"
+            duration_frames: 25
+            frame_rate: .Some(FrameRateSpec { frames: 25, seconds: 1 })
+            source_time_s: [ScalarKey { frame: 0.0, value: 0.0 }, ScalarKey { frame: 25.0, value: 1.0 }]
+            yaw_deg: [ScalarKey { frame: 0.0, value: 0.0 }]
+            pitch_deg: [ScalarKey { frame: 0.0, value: 5.0 }]
+            follow: [FollowInterval { track: "t.track.json", from_frame: 0.0, to_frame: 25.0, axes: .YawOnly, screen_x: 0.0, screen_y: 0.25, smoothing_s: 0.0 }]
+        }
+        let ry = ResolvedShot.compile(spec_y, FrameRate { frames: 25, seconds: 1 })?
+        assert close_enough(ry.aim_at(12.0).pitch, 5.0, 0.01)
+        assert close_enough(ry.aim_at(12.0).yaw, 40.0, 0.1)
+
+        let spec_p = spec_y.clone()
+        spec_p.follow = [FollowInterval { track: "t.track.json", from_frame: 0.0, to_frame: 25.0, axes: .PitchOnly, screen_x: 0.25, screen_y: 0.0, smoothing_s: 0.0 }]
+        let rp = ResolvedShot.compile(spec_p, FrameRate { frames: 25, seconds: 1 })?
+        assert close_enough(rp.aim_at(12.0).yaw, 0.0, 0.01)
+        assert close_enough(rp.aim_at(12.0).pitch, 25.0, 0.1)
+    }
+}
+
+test "SubjectTrack.status_ranges collapses stride-2 cadence while preserving multi-frame gaps and lost frames" {
+    let samples: Vec<TrackSample> = [
+        TrackSample { frame: 0, time_s: 0.0, yaw_deg: 0.0, pitch_deg: 0.0, width_deg: 10.0, height_deg: 10.0, status: .Measured },
+        TrackSample { frame: 1, time_s: 0.04, yaw_deg: 0.0, pitch_deg: 0.0, width_deg: 10.0, height_deg: 10.0, status: .Interpolated },
+        TrackSample { frame: 2, time_s: 0.08, yaw_deg: 0.0, pitch_deg: 0.0, width_deg: 10.0, height_deg: 10.0, status: .Measured },
+        TrackSample { frame: 3, time_s: 0.12, yaw_deg: 0.0, pitch_deg: 0.0, width_deg: 10.0, height_deg: 10.0, status: .Interpolated },
+        TrackSample { frame: 4, time_s: 0.16, yaw_deg: 0.0, pitch_deg: 0.0, width_deg: 10.0, height_deg: 10.0, status: .Interpolated },
+        TrackSample { frame: 5, time_s: 0.20, yaw_deg: 0.0, pitch_deg: 0.0, width_deg: 10.0, height_deg: 10.0, status: .Measured },
+        TrackSample { frame: 6, time_s: 0.24, yaw_deg: 0.0, pitch_deg: 0.0, width_deg: 10.0, height_deg: 10.0, status: .Lost },
+    ]
+    let track = SubjectTrack {
+        recording: "test.insv"
+        name: "subj"
+        backend: "test"
+        reference_frame: .World
+        frame_rate: FrameRateSpec { frames: 25, seconds: 1 }
+        start_frame: 0
+        end_frame: 6
+        sightings: []
+        samples
+    }
+    let m = track.status_ranges(.Measured)
+    let interp = track.status_ranges(.Interpolated)
+    let lost = track.status_ranges(.Lost)
+    assert m.len() == 2 && m[0].from_frame == 0 && m[0].to_frame == 2 && m[1].from_frame == 5 && m[1].to_frame == 5
+    assert interp.len() == 1 && interp[0].from_frame == 3 && interp[0].to_frame == 4
+    assert lost.len() == 1 && lost[0].from_frame == 6 && lost[0].to_frame == 6
+}
+
+test "frame_crosses_seam catches off-centre dual-lens stitch seams that miss the centre ray" {
+    // Identity camera rotation: stitch plane is z = 0 (yaw = +/-90 deg).
+    // Aiming at yaw = 55 deg with 90 deg horizontal FOV spans yaw ~10..100 deg, so the seam at 90 deg cuts the right edge
+    // even though the centre ray (yaw 55 deg, z = cos(55 deg) = 0.57) is well away from z = 0.
+    let off_centre = View.through_camera(Aim { yaw: 55.0, pitch: 0.0, roll: 0.0, fov: 90.0, projection: .Rectilinear }, 1920, 1080)
+    assert frame_crosses_seam(off_centre, 1920, 1080, NO_ROTATION)
+
+    // Aiming straight ahead (yaw = 0 deg) with 75 deg horizontal FOV stays strictly inside the front lens (yaw -37.5..+37.5).
+    let clean = View.through_camera(Aim { yaw: 0.0, pitch: 0.0, roll: 0.0, fov: 75.0, projection: .Rectilinear }, 1920, 1080)
+    assert !frame_crosses_seam(clean, 1920, 1080, NO_ROTATION)
+}

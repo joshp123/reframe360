@@ -134,7 +134,7 @@ pub struct ShotSpec {
     pub follow: Vec<FollowInterval> = []
     /// Framing inclusion checks evaluated by `shot validate` to catch cropped heads or cut-off landmarks.
     pub keep_in_frame: Vec<KeepInFrame> = []
-    /// `clip` keeps and speed-matches the recording's audio; `none` writes silence.
+    /// `clip` keeps and speed-matches the recording's audio; `none` omits the audio stream.
     pub sound: Sound = Sound.Clip
 }
 
@@ -342,7 +342,7 @@ pub fn ResolvedShot.needs_interpolation(resolved: ResolvedShot, source_fps: f64)
     for i in 0..resolved.spec.duration_frames {
         let fi = i.to_f64()
         let src_step = resolved.playback_speed_at(fi) * source_fps / out_fps
-        if src_step > 0.001 && src_step < 1.0 - 1.0e-6 {
+        if src_step > 0.001 && src_step < 0.999 {
             let pos = resolved.source_time_at(fi) * source_fps
             let frac = pos - pos.floor()
             if frac > 0.02 && frac < 0.98 { return true }
@@ -414,9 +414,9 @@ pub fn ResolvedShot.aim_at(resolved: ResolvedShot, frame: f64) -> Aim {
                 (nearest_whole_turn_deg(heading, yaw), elev)
             },
         }
-        // Apply screen placement offsets (positive screen_x places subject right of centre -> camera aims left).
-        let aimed_yaw = target_yaw - loaded.interval.screen_x * eff_fov
-        let aimed_pitch = target_pitch + loaded.interval.screen_y * vfov
+        // Apply screen placement offsets only on axes actually controlled by this follow interval.
+        let aimed_yaw = if loaded.interval.axes is .PitchOnly { target_yaw } else { target_yaw - loaded.interval.screen_x * eff_fov }
+        let aimed_pitch = if loaded.interval.axes is .YawOnly { target_pitch } else { target_pitch + loaded.interval.screen_y * vfov }
         yaw = yaw + (aimed_yaw - yaw) * w
         pitch = pitch + (aimed_pitch - pitch) * w
         fov = eff_fov

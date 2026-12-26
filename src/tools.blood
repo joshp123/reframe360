@@ -398,7 +398,13 @@ pub fn what_does_not_fit(bad: std.json.Bad, arguments: str, schema: str) -> str 
         "u64" => "a whole number, 0 or more",
         "str" => "text",
         "a list" => "a list in square brackets",
-        "Ease" | "Hold" | "Sound" | "Projection" | "LensProfile" | "FollowAxes" | "TrackStatus" => "one of ${member(about, "enum").encode()}",
+        "Ease" => "one of [\"smooth\", \"linear\"]",
+        "Hold" => "one of [\"world\", \"camera_heading\", \"camera\"]",
+        "Sound" => "one of [\"clip\", \"none\"]",
+        "Projection" => "one of [\"rectilinear\", \"panini\", \"fisheye\", \"stereographic\"]",
+        "LensProfile" => "one of [\"auto\", \"bare\", \"nd\", \"guard\"]",
+        "FollowAxes" => "one of [\"full\", \"yaw_only\", \"pitch_only\", \"vertical_plane\"]",
+        "TrackStatus" => "one of [\"measured\", \"interpolated\", \"lost\"]",
         _ => return garbled,
     }
     "`$name` should be $should_be$meaning"

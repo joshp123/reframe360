@@ -525,8 +525,8 @@ pub fn clip_frames(asked: ClipFrames) -> Reply needs { std.sys.Fs, std.sys.Proce
         .Some(msg)
     }
 
-    // Build exact frame selection filter.
-    let select_expr = std.text.join(["eq(n,$n)" for n in wanted], "+")
+    // Build exact frame selection filter (coalesced balanced tree so >100 frames never overflows FFmpeg).
+    let select_expr = frame_select_expr(wanted.view_of())
     let vf = "select='$select_expr'"
     if out_w < video.width { vf.push(",scale=$out_w:$out_h:flags=lanczos") }
 
