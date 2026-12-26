@@ -11,3 +11,14 @@ test "pipeline lookahead follows shutter exposures, freezes and the final frame"
     assert next_source_frame(pictures, 1, 0) == 7
     assert next_source_frame(pictures, 2, 0) == 7
 }
+
+test "the final picture starts with its first exposure and never reads past its last" {
+    let pictures: Vec<Vec<Exposure>> = [
+        [Exposure { frame: 9, views: [] }],
+        [Exposure { frame: 12, views: [] }, Exposure { frame: 13, views: [] }, Exposure { frame: 15, views: [] }],
+    ]
+    assert next_source_frame(pictures, 0, 0) == 12
+    assert next_source_frame(pictures, 1, 0) == 13
+    assert next_source_frame(pictures, 1, 1) == 15
+    assert next_source_frame(pictures, 1, 2) == 15
+}
