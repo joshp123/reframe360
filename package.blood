@@ -1,6 +1,6 @@
 Package {
     name: "reframe360"
-    version: "0.6.1"
+    version: "0.6.2"
     entry: "reframe360.main"
     toolchain: "0.0.23"
     // For `poll`, which tells whether an agent has gone away in the middle of a render.

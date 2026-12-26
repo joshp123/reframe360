@@ -1,7 +1,7 @@
 /// `reframe360 <noun> <verb> ...` (or `<noun>-<verb> ...`) runs one tool; `reframe360 mcp` serves them all to an agent.
 namespace reframe360
 
-pub const VERSION: str = "0.6.1"
+pub const VERSION: str = "0.6.2"
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     std.sys.Process.ignore_sigpipe()
