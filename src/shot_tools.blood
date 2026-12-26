@@ -5,17 +5,17 @@ namespace reframe360
 /// referring to the same file always resolve identically.
 priv fn canonical_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if (try std.sys.Fs.resolve(path)).ok() is .Some(real) { return real }
-    let parent = std.path.parent(path) ?? ""
-    let leaf = std.path.file_name(path) ?? ""
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    let leaf = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
     if !leaf.is_empty() {
         let dir_to_resolve = if parent.is_empty() { "." } else { parent }
         if (try std.sys.Fs.resolve(dir_to_resolve)).ok() is .Some(real_dir) {
-            return std.path.normalize(std.path.join(real_dir, leaf))
+            return std.path.normalize_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), real_dir, leaf))
         }
     }
-    if path.starts_with("/") { return std.path.normalize(path) }
+    if std.path.is_abs_in(std.path.host_flavor(), path) { return std.path.normalize_in(std.path.host_flavor(), path) }
     let cwd = std.sys.Env.var("PWD") ?? "."
-    std.path.normalize(std.path.join(cwd, path))
+    std.path.normalize_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), cwd, path))
 }
 
 /// Checks that a destination file path will not overwrite any input file (resolving relative and symlinked paths)
@@ -28,7 +28,8 @@ pub fn check_output_not_input(output_path: str, inputs: [str]) needs { std.sys.F
     let out_norm = canonical_path(output_path)
     for inp in inputs {
         if inp.trim().is_empty() || inp == "-" || inp.starts_with("{") { continue }
-        if canonical_path(inp) == out_norm {
+        let source = canonical_path(inp)
+        if source == out_norm || (std.os.target() is .Windows && std.text.ascii_lower_str(source) == std.text.ascii_lower_str(out_norm)) {
             fail problem("refusing to overwrite input file `$inp` with output `$output_path`. Choose a different output path")
         }
     }
@@ -54,7 +55,7 @@ pub fn shot_referenced_inputs(shot_arg: str, spec: ShotSpec, color_grade: str) -
 /// Normalises an Insta360 recording filename so an original (`VID_..._00_006.insv`) and its proxy
 /// (`LRV_..._01_006.lrv`) match as the same recording while different recordings fail cleanly.
 pub fn recording_identity(path: str) -> str {
-    let name = std.path.file_name(path) ?? path.clone()
+    let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
     let parts = name.split("_")
     if parts.len() == 5 {
         let num = parts[4].split(".")[0]
@@ -78,21 +79,21 @@ pub fn shot_init(asked: ShotInit) -> Reply needs { std.sys.Fs, std.sys.Process, 
                 let embedded = mut_spec.clone()
                 if asked.recording is .Some(rec) {
                     embedded.recording = rec.clone()
-                } else if (try std.path.parent(asked.input_path)).ok() is .Some(dir) && !dir.is_empty() {
-                    let beside = std.path.join(dir, embedded.recording)
+                } else if (try std.path.parent_in(std.path.host_flavor(), asked.input_path)).ok() is .Some(dir) && !dir.is_empty() {
+                    let beside = std.path.join_in(std.path.host_flavor(), dir, embedded.recording)
                     if std.sys.Fs.exists(beside) ?? false { embedded.recording = beside }
                 }
                 let json = std.json.format_pretty(std.json.encode(embedded)) ?? std.json.encode(embedded)
                 if asked.output_path is .Some(out) {
                     let protected = shot_referenced_inputs(asked.input_path, embedded, "")
-                    if (try std.path.parent(asked.input_path)).ok() is .Some(dir) && !dir.is_empty() {
+                    if (try std.path.parent_in(std.path.host_flavor(), asked.input_path)).ok() is .Some(dir) && !dir.is_empty() {
                         for f in embedded.follow {
-                            protected.push(std.path.join(dir, f.track))
-                            if (try std.path.file_name(f.track)).ok() is .Some(bn) { protected.push(std.path.join(dir, bn)) }
+                            protected.push(std.path.join_in(std.path.host_flavor(), dir, f.track))
+                            if (try std.path.file_name_in(std.path.host_flavor(), f.track)).ok() is .Some(bn) { protected.push(std.path.join_in(std.path.host_flavor(), dir, bn)) }
                         }
                         for k in embedded.keep_in_frame {
-                            protected.push(std.path.join(dir, k.track))
-                            if (try std.path.file_name(k.track)).ok() is .Some(bn) { protected.push(std.path.join(dir, bn)) }
+                            protected.push(std.path.join_in(std.path.host_flavor(), dir, k.track))
+                            if (try std.path.file_name_in(std.path.host_flavor(), k.track)).ok() is .Some(bn) { protected.push(std.path.join_in(std.path.host_flavor(), dir, bn)) }
                         }
                     }
                     check_output_not_input(out, protected)?
@@ -171,7 +172,7 @@ pub fn shot_init(asked: ShotInit) -> Reply needs { std.sys.Fs, std.sys.Process, 
     Reply { facts: json, pictures: [] }
 }
 
-priv fn probe_legacy_rate(path: str) -> FrameRate needs { std.sys.Process, std.sys.Env } {
+priv fn probe_legacy_rate(path: str) -> FrameRate needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let report = probe_flat_video(path, false) ?? return FrameRate { frames: 25, seconds: 1 }
     for s in report.streams {
         if s.codec_type == "video" {
@@ -296,7 +297,7 @@ priv fn edge_motion(resolved: ResolvedShot, f0: f64, f1: f64) -> EdgeMotionState
 }
 
 /// Computes shift-left validation diagnostics for a `ShotSpec` without rendering video.
-pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidationFacts needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidationFacts needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let clip = shot.clip
     let n = resolved.spec.duration_frames
     let src_start = resolved.source_time_at(0.0)
@@ -315,7 +316,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
     let track_lost_ranges: Vec<OutputRange> = []
     for loaded in resolved.follows {
         if recording_identity(loaded.track.recording) != shot_rec_id {
-            fail problem("follow track `${loaded.track.name}` belongs to recording `${loaded.track.recording}`, which does not match shot recording `${std.path.file_name(clip.path) ?? clip.path}`")
+            fail problem("follow track `${loaded.track.name}` belongs to recording `${loaded.track.recording}`, which does not match shot recording `${std.path.file_name_in(std.path.host_flavor(), clip.path) ?? clip.path}`")
         }
         if loaded.track.reference_frame != resolved.spec.reference_frame {
             fail problem("follow track `${loaded.track.name}` was created with `reference_frame: ${loaded.track.reference_frame}`, but the shot uses `${resolved.spec.reference_frame}` — retrack or match `reference_frame`")
@@ -399,7 +400,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
     for k in resolved.spec.keep_in_frame {
         let track = SubjectTrack.load(k.track)?
         if recording_identity(track.recording) != shot_rec_id {
-            fail problem("keep_in_frame track `${track.name}` belongs to recording `${track.recording}`, which does not match shot recording `${std.path.file_name(clip.path) ?? clip.path}`")
+            fail problem("keep_in_frame track `${track.name}` belongs to recording `${track.recording}`, which does not match shot recording `${std.path.file_name_in(std.path.host_flavor(), clip.path) ?? clip.path}`")
         }
         if track.reference_frame != resolved.spec.reference_frame {
             fail problem("keep_in_frame track `${track.name}` uses `reference_frame: ${track.reference_frame}`, which does not match shot `reference_frame: ${resolved.spec.reference_frame}`")
@@ -547,6 +548,20 @@ priv fn preview_size(width: u64, height: u64) -> (u64, u64) {
     (std.num.max(width * PREVIEW_MAX_SIDE / longest / 2 * 2, 16), std.num.max(height * PREVIEW_MAX_SIDE / longest / 2 * 2, 16))
 }
 
+/// A shared clip carries file names, never the folders holding the recording or its tracks.
+priv fn portable_shot(spec: ShotSpec, recording: str) -> ShotSpec {
+    let saved = spec.clone()
+    saved.recording = portable_name(recording)
+    for i in 0..saved.follow.len() { saved.follow[i].track = portable_name(saved.follow[i].track) }
+    for i in 0..saved.keep_in_frame.len() { saved.keep_in_frame[i].track = portable_name(saved.keep_in_frame[i].track) }
+    saved
+}
+
+/// Metadata can travel between systems, so strip both slash styles on every host.
+pub fn portable_name(path: str) -> str {
+    std.path.file_name_in(.Windows, path) ?? ""
+}
+
 /// `shot preview`: renders either a stills contact sheet (default / `.jpg`) or a fast proxy preview video (`.mp4`/`.mov`),
 /// always using the exact same `ResolvedShot` as `clip export` and explicitly stamping `is_preview: true`.
 pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
@@ -574,14 +589,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
         let out_path = asked.output_path.clone().get() ?? ""
         let (pw, ph) = preview_size(resolved.spec.width, resolved.spec.height)
         let colour = FinishedColour.of(shot.clip.colour, grading)
-        let embedded_preview = resolved.spec.clone()
-        embedded_preview.recording = std.path.file_name(resolved.spec.recording) ?? resolved.spec.recording.clone()
-        for i in 0..embedded_preview.follow.len() {
-            embedded_preview.follow[i].track = std.path.file_name(embedded_preview.follow[i].track) ?? embedded_preview.follow[i].track.clone()
-        }
-        for i in 0..embedded_preview.keep_in_frame.len() {
-            embedded_preview.keep_in_frame[i].track = std.path.file_name(embedded_preview.keep_in_frame[i].track) ?? embedded_preview.keep_in_frame[i].track.clone()
-        }
+        let embedded_preview = portable_shot(resolved.spec, resolved.spec.recording)
         let note = ClipNote {
             made_with: "reframe360 $VERSION"
             colour: colour.said.clone()
@@ -707,14 +715,7 @@ pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs
         .None
     } else {
         // Keep embedded shot metadata portable (basenames only, no absolute personal paths).
-        let embedded_spec = resolved.spec.clone()
-        embedded_spec.recording = std.path.file_name(rendered_from) ?? rendered_from.clone()
-        for i in 0..embedded_spec.follow.len() {
-            embedded_spec.follow[i].track = std.path.file_name(embedded_spec.follow[i].track) ?? embedded_spec.follow[i].track.clone()
-        }
-        for i in 0..embedded_spec.keep_in_frame.len() {
-            embedded_spec.keep_in_frame[i].track = std.path.file_name(embedded_spec.keep_in_frame[i].track) ?? embedded_spec.keep_in_frame[i].track.clone()
-        }
+        let embedded_spec = portable_shot(resolved.spec, rendered_from)
         let note = ClipNote {
             made_with: "reframe360 $VERSION"
             colour: colour.said.clone()

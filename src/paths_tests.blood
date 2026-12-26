@@ -1,0 +1,59 @@
+namespace reframe360
+
+test "a recording and its proxy are paired using the host path separators" {
+    provide { std.sys.MemFs } {
+        let folder = std.path.join_in(std.path.host_flavor(), "camera files", "day 1")
+        let original = std.path.join_in(std.path.host_flavor(), folder, "VID_20260101_120000_00_001.insv")
+        let proxy = std.path.join_in(std.path.host_flavor(), folder, "LRV_20260101_120000_01_001.lrv")
+        make_folder_for(original)?
+        assert std.sys.Fs.exists(folder)?
+        std.sys.Fs.write(proxy, [])?
+        assert original_beside(proxy) == proxy
+        std.sys.Fs.write(original, [])?
+        assert original_beside(proxy) == original
+        assert proxy_beside(original) == proxy
+    }
+}
+
+test "a colour label only includes the LUT file name" {
+    let lut = std.path.join_in(std.path.host_flavor(), "private folder", "look.cube")
+    let colour = FinishedColour.of(.Rec709, .Look { path: lut })
+    assert colour.said == "Rec.709 put through look.cube"
+}
+
+test "footage and track folders never travel in an embedded shot" {
+    let source = "D:\\Camera files\\Day one\\clip.insv"
+    let spec = ShotSpec {
+        recording: source.clone()
+        duration_frames: 25
+        source_time_s: [ScalarKey { frame: 0.0, value: 0.0 }, ScalarKey { frame: 25.0, value: 1.0 }]
+        follow: [FollowInterval { track: "\\\\studio\\share\\Private\\car.track.json", from_frame: 0.0, to_frame: 24.0 }]
+        keep_in_frame: [KeepInFrame { track: "D:/Private/marker.track.json", from_frame: 0.0, to_frame: 24.0 }]
+    }
+    let saved = portable_shot(spec, source)
+    assert saved.recording == "clip.insv"
+    assert saved.follow[0].track == "car.track.json"
+    assert saved.keep_in_frame[0].track == "marker.track.json"
+    assert spec.recording == source
+}
+
+test "relative recordings and tracks resolve beside the shot, including on Windows" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let root = "shot folder"
+        let shot = std.path.join_in(std.path.host_flavor(), root, "take.json")
+        let camera = std.path.join_in(std.path.host_flavor(), root, "source.insv")
+        let track = std.path.join_in(std.path.host_flavor(), root, "bus.track.json")
+        make_folder_for(shot)?
+        std.sys.Fs.write(camera, [])?
+        std.sys.Fs.write(track, [])?
+        std.sys.Fs.write_atomic(shot, std.json.encode(ShotSpec {
+            recording: "source.insv"
+            duration_frames: 25
+            source_time_s: []
+            follow: [FollowInterval { track: "bus.track.json", from_frame: 0.0, to_frame: 24.0 }]
+        }))?
+        let loaded = load_shot_spec(shot)?
+        assert loaded.recording == camera
+        assert loaded.follow[0].track == track
+    }
+}

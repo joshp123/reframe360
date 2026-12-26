@@ -49,7 +49,7 @@ pub struct TrackSummaryFacts {
 }
 
 /// Locates the tracker runner script and Python interpreter (including when launched via PATH).
-priv fn find_tracker_command() -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+priv fn find_tracker_command() -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
     let python = std.sys.Env.var("REFRAME360_TRACKER_PYTHON") ?? "python3"
     if std.sys.Env.var("REFRAME360_TRACKER") is .Some(custom) && !custom.trim().is_empty() {
         if !(std.sys.Fs.exists(custom) ?? false) {
@@ -60,12 +60,12 @@ priv fn find_tracker_command() -> (str, Vec<str>) needs { std.sys.Env, std.sys.F
     }
     let script_candidates: Vec<str> = []
     if resolve_executable_dir() is .Some(dir) {
-        script_candidates.push(std.path.join(dir, "reframe360-track-edgetam.py"))
-        script_candidates.push(std.path.join(dir, "../helpers/reframe360-track-edgetam.py"))
-        script_candidates.push(std.path.join(dir, "../share/reframe360/reframe360-track-edgetam.py"))
+        script_candidates.push(std.path.join_in(std.path.host_flavor(), dir, "reframe360-track-edgetam.py"))
+        script_candidates.push(std.path.join_in(std.path.host_flavor(), dir, "../helpers/reframe360-track-edgetam.py"))
+        script_candidates.push(std.path.join_in(std.path.host_flavor(), dir, "../share/reframe360/reframe360-track-edgetam.py"))
     }
     if std.sys.Env.var("DEVENV_ROOT") is .Some(root) {
-        script_candidates.push(std.path.join(root, "helpers/reframe360-track-edgetam.py"))
+        script_candidates.push(std.path.join_in(std.path.host_flavor(), root, "helpers/reframe360-track-edgetam.py"))
     }
     script_candidates.push("helpers/reframe360-track-edgetam.py")
     let script = ""
@@ -117,7 +117,7 @@ priv fn run_tracker(clip: Clip, track_ref: OrientationTrack, name: str, referenc
                 let canvas = Canvas.new(eq_w, eq_h)
                 canvas.place(rgb.view_of(), eq_w, 0, 0)
                 let jpg = Canvas.jpeg(canvas)?
-                let jpg_path = std.path.join(tmp_dir, "f${sheet_number(i)}.jpg")
+                let jpg_path = std.path.join_in(std.path.host_flavor(), tmp_dir, "f${sheet_number(i)}.jpg")
                 std.sys.Fs.write_atomic(jpg_path, jpg) catch {
                     std.sys.IoError { kind, .. } => fail problem("cannot write temporary tracking frame: $kind"),
                 }
@@ -128,8 +128,8 @@ priv fn run_tracker(clip: Clip, track_ref: OrientationTrack, name: str, referenc
         FrameReader.close(move reader)
         write_err?
 
-        let req_path = std.path.join(tmp_dir, "request.json")
-        let resp_path = std.path.join(tmp_dir, "response.json")
+        let req_path = std.path.join_in(std.path.host_flavor(), tmp_dir, "request.json")
+        let resp_path = std.path.join_in(std.path.host_flavor(), tmp_dir, "response.json")
         let req = TrackerRequest { frame_width: eq_w, frame_height: eq_h, frames: frame_refs, sightings: sightings.clone() }
         std.sys.Fs.write_atomic(req_path, std.json.encode(req)) catch {
             std.sys.IoError { kind, .. } => fail problem("cannot write tracker request: $kind"),
@@ -148,7 +148,7 @@ priv fn run_tracker(clip: Clip, track_ref: OrientationTrack, name: str, referenc
         SubjectTrack {
             version: 1
             name: name.clone()
-            recording: std.path.file_name(clip.path) ?? clip.path.clone()
+            recording: portable_name(clip.path)
             reference_frame
             heading_smoothing_s
             frame_rate: FrameRateSpec { frames: clip.frame_rate.frames, seconds: clip.frame_rate.seconds }
@@ -165,7 +165,7 @@ priv fn run_tracker(clip: Clip, track_ref: OrientationTrack, name: str, referenc
 
 /// Draws a verification contact sheet showing cropped views centred on the tracked subject with its
 /// bounding box drawn in yellow (measured), white (interpolated), or red (lost).
-pub fn draw_track_verification_sheet(shot: Shot, track: SubjectTrack, max_tiles: u64) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
+pub fn draw_track_verification_sheet(shot: Shot, track: SubjectTrack, max_tiles: u64) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let n = track.samples.len()
     let tiles = std.num.min(std.num.max(max_tiles, 1), std.num.min(n, 16))
     let indices: Vec<u64> = if tiles == 1 {

@@ -21,6 +21,8 @@ pub struct Complaint {
     paths: Vec<str>
 }
 
+priv fn has_separator(text: str) -> bool { text.contains("/") || text.contains("\\") }
+
 priv fn names_a_file(text: str) -> bool {
     [".insv", ".lrv", ".mov", ".mp4", ".cube", ".jpg", ".jpeg", ".png", ".json", ".gpx", ".txt", ".log"].any({ ending => text.contains(ending) })
 }
@@ -40,7 +42,7 @@ pub fn Complaint.in_call(tool: str, arguments: str) -> Option<Complaint> {
             continue
         }
         as_made.push("$key: ${values[i].encode()}")
-        if ["folder", "input_path", "output_path", "output_dir", "sheet_path", "shot", "track_path", "track", "recording"].any({ known => known == key }) || text.contains("/") || names_a_file(text) {
+        if ["folder", "input_path", "output_path", "output_dir", "sheet_path", "shot", "track_path", "track", "recording"].any({ known => known == key }) || has_separator(text) || names_a_file(text) {
             in_public.push("$key: [path]")
             paths.push(text)
         } else if key == "name" && !text.is_empty() {
@@ -84,7 +86,7 @@ pub fn Complaint.in_command(words: [str]) -> Option<Complaint> {
             let flag = "${word[..eq]}"
             let val = "${word[eq + 1..]}"
             let is_path_flag = ["--output-path", "--output-dir", "--sheet-path", "--shot", "--track-path", "--track", "--recording", "--color-grade", "-o"].any({ k => k == flag })
-            if is_path_flag || val.contains("/") || names_a_file(val) {
+            if is_path_flag || has_separator(val) || names_a_file(val) {
                 in_public.push("$flag=[path]")
                 paths.push(val)
             } else {
@@ -93,7 +95,7 @@ pub fn Complaint.in_command(words: [str]) -> Option<Complaint> {
         } else if prev_flag == "--name" {
             in_public.push("[name]")
             paths.push(word)
-        } else if !word.starts_with("-") && !is_an_options_value || word.contains("/") || names_a_file(word) {
+        } else if !word.starts_with("-") && !is_an_options_value || has_separator(word) || names_a_file(word) {
             in_public.push("[path]")
             paths.push(word)
         } else {
@@ -136,23 +138,25 @@ pub fn Complaint.issue_link(complaint: Complaint, failure: Option<str>, report: 
 
 /// Takes out what a text gives away about files, directories (including ones with spaces), and filming dates.
 pub fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let told = text.clone()
-    let folders = [std.sys.Env.var(own) ?? "" for own in ["PWD", "HOME"]]
+    // Strip whole paths before replacing any matching folder names inside them.
+    let told = scrub_windows_paths(text)
+    let folders = [std.sys.Env.var(own) ?? "" for own in ["PWD", "HOME", "USERPROFILE"]]
     for path in complaint.paths {
         if path.trim().is_empty() { continue }
-        if !path.contains("/") && !names_a_file(path) {
+        if !has_separator(path) && !names_a_file(path) {
             if path.len() >= 3 { told = told.replace(path, "[name]") }
             continue
         }
         for found in [path.clone(), proxy_beside(path), original_beside(path)] {
             told = told.replace(found, "[path]")
-            if names_a_file(found) { told = told.replace(std.path.file_name(found) ?? found.clone(), "[file]") }
+            let name = portable_name(found)
+            if names_a_file(name) { told = told.replace(name, "[file]") }
         }
-        let folder = std.path.parent(path) ?? ""
+        let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
         while folder.len() > 3 {
             folders.push(folder.clone())
             if folder.starts_with("./") && folder.len() > 5 { folders.push("${folder[2..]}") }
-            folder = std.path.parent(folder) ?? ""
+            folder = std.path.parent_in(std.path.host_flavor(), folder) ?? ""
         }
     }
     folders.sort_by { a, b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal } }
@@ -171,7 +175,7 @@ pub fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { s
     // Scrub quoted/backticked segments that contain a path separator or filename (catches relative dirs with spaces).
     told = scrub_delimited_paths(told, '`')
     told = scrub_delimited_paths(told, '"')
-    let pieces = told.split("[path]/")
+    let pieces = told.replace("[path]\\", "[path]/").split("[path]/")
     let shown = "${pieces[0]}"
     for piece in pieces[1..] { shown.push("[path]${piece[end_of_path(piece)..]}") }
     // Scrub standalone filenames, remaining slash-paths (including unquoted relative dirs with spaces like `a/b c/d.json`),
@@ -181,17 +185,17 @@ pub fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { s
     let wi: u64 = 0
     while wi < raw_words.len() {
         let w = raw_words[wi]
-        let is_path_tok = (w.contains("/") && !w.starts_with("http")) || names_a_file(w)
+        let is_path_tok = (has_separator(w) && !w.starts_with("http")) || names_a_file(w)
         if is_path_tok {
             // Merge any subsequent path-like span (up to 4 space-separated tokens) belonging to the same path.
             let last_path = wi
             let look = wi + 1
             while look < raw_words.len() && look <= last_path + 4 {
                 let lw = raw_words[look]
-                if (lw.contains("/") && !lw.starts_with("http")) || names_a_file(lw) { last_path = look }
+                if (has_separator(lw) && !lw.starts_with("http")) || names_a_file(lw) { last_path = look }
                 look += 1
             }
-            words.push(if last_path > wi || w.contains("/") { "[path]" } else { "[file]" })
+            words.push(if last_path > wi || has_separator(w) { "[path]" } else { "[file]" })
             wi = last_path + 1
             continue
         }
@@ -199,6 +203,27 @@ pub fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { s
         wi += 1
     }
     std.text.join(words, " ")
+}
+
+priv fn scrub_windows_paths(text: str) -> str {
+    let b: [u8] = text
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let drive = i + 2 < b.len() && b[i + 1] == ':' && (b[i + 2] == '\\' || b[i + 2] == '/')
+            && (b[i] >= 'A' && b[i] <= 'Z' || b[i] >= 'a' && b[i] <= 'z')
+            && (i + 3 >= b.len() || b[i + 2] != '/' || b[i + 3] != '/')
+        if drive || b[i] == '\\' && b[i + 1] == '\\' {
+            out.push("${text[start..i]}[path]")
+            i += end_of_path("${text[i..]}")
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push("${text[start..]}")
+    out
 }
 
 priv fn scrub_labeled_backticks(text: str, marker: str) -> str {
@@ -250,7 +275,7 @@ priv fn scrub_delimited_paths(text: str, delim: u8) -> str {
             while j < n && bytes[j] != delim && bytes[j] != '\n' { j += 1 }
             if j < n && bytes[j] == delim {
                 let inner = std.text.from_utf8_lossy(bytes[i + 1..j])
-                if inner.contains("/") || names_a_file(inner) {
+                if has_separator(inner) || names_a_file(inner) {
                     out.push(delim)
                     for b in std.bytes.of_str("[path]") { out.push(b) }
                     out.push(delim)

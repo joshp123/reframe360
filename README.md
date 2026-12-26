@@ -67,6 +67,12 @@ Unix piping works cleanly (`reframe360 shot init clip.insv | reframe360 shot val
 
 ## Install
 
+### Windows x64
+
+Download the [Windows ZIP](https://github.com/joshp123/reframe360/releases/latest/download/reframe360-windows-x86_64.zip) and extract it. Keep `reframe360.exe`, `ffmpeg.exe` and `ffprobe.exe` together. No build tools or WSL are needed. For MCP, set the command to the full path of `reframe360.exe` and the arguments to `["mcp"]`.
+
+The ZIP covers scouting, reframing, preview, export and clip inspection. The default tracker and slow-motion interpolator require macOS. See [optional backends](#optional-backends-swappable) for overrides. The [FFmpeg and x264 sources and build script](https://github.com/joshp123/reframe360/releases/latest/download/ffmpeg-windows-source.tar) accompany each Windows release.
+
 ### With Nix (Apple Silicon and Linux)
 
 Nix builds from source and bundles `ffmpeg`:
@@ -130,7 +136,7 @@ blood test
 blood build --lto thin -o reframe360
 ```
 
-MIT licensed.
+MIT licensed. [Contributors](contributors.md).
 
 ---
 

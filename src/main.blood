@@ -1,12 +1,12 @@
 /// `reframe360 <noun> <verb> ...` (or `<noun>-<verb> ...`) runs one tool; `reframe360 mcp` serves them all to an agent.
 namespace reframe360
 
-pub const VERSION: str = "0.6.2"
+pub const VERSION: str = "0.6.3"
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
-    provide { std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.os.Libc, WinInput } {
         try {
             run_command(args)?
         } catch {
@@ -40,7 +40,7 @@ priv fn normalise_args(args: Vec<str>) -> (Vec<str>, Option<str>) {
 
 /// Runs one tool: prints structured JSON facts to stdout and leaves pictures/videos where requested.
 /// Progress and errors go exclusively to stderr so stdout stays cleanly pipeable.
-priv fn run_command(raw_args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+priv fn run_command(raw_args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinInput } fails { std.sys.IoError } {
     let (args, group_help) = normalise_args(raw_args)
     if group_help is .Some(help) {
         std.sys.Stdio.write_out(help)?

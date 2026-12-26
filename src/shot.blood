@@ -355,7 +355,7 @@ priv fn finest(pictures: [Vec<Exposure>]) -> f64 {
     finest
 }
 
-priv fn Shot.read_and_draw(shot: Shot, pictures: [Vec<Exposure>], lens_px: u64, width: u64, height: u64, mut writer: VideoWriter, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn Shot.read_and_draw(shot: Shot, pictures: [Vec<Exposure>], lens_px: u64, width: u64, height: u64, mut writer: VideoWriter, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let frames: Vec<u64> = []
     for exposures in pictures {
         for exposure in exposures { if frames.is_empty() || frames[frames.len() - 1] != exposure.frame { frames.push(exposure.frame) } }
@@ -417,7 +417,7 @@ priv fn develop(light: std.sync.Mutex<Light>, mut picture: std.bytes.Bytes) need
 
 /// Draws stills of some pictures of the shot, as 16-bit red, green, blue. Each is one frame, however many the shutter
 /// would let in.
-pub fn Shot.stills(shot: Shot, pictures: [Exposure], width: u64, height: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { Problem } {
+pub fn Shot.stills(shot: Shot, pictures: [Exposure], width: u64, height: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let finest: f64 = 0.0
     for picture in pictures { finest = finest.max(picture.views[0].pixels_per_degree()) }
     let lens_px = shot.clip.decode_size(finest)

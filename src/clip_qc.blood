@@ -61,7 +61,7 @@ pub struct ExportVerification {
 }
 
 /// Probes any flat video file with exact counted video frames and audio duration.
-priv fn probe_flat_video(path: str, count_frames: bool) -> QcProbeReport needs { std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn probe_flat_video(path: str, count_frames: bool) -> QcProbeReport needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let args: Vec<str> = ["-v", "error"]
     if count_frames { args.push("-count_frames") }
     args.append_move([
@@ -78,7 +78,7 @@ priv fn probe_flat_video(path: str, count_frames: bool) -> QcProbeReport needs {
 
 /// Scans all consecutive frames of an exported video and counts unintentional repeated/near-identical frames
 /// (MAD < 0.35/255) on frames where `allowed_repeats[i]` is `false`. Returns `(repeated_edge, unexpected_count, first_bad_frame)`.
-priv fn check_unexpected_repeated_frames(path: str, total_frames: u64, allowed_repeats: [bool]) -> (bool, u64, Option<u64>) needs { std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn check_unexpected_repeated_frames(path: str, total_frames: u64, allowed_repeats: [bool]) -> (bool, u64, Option<u64>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     if total_frames < 2 { return (false, 0, .None) }
     let all_allowed = true
     for i in 1..std.num.min(total_frames, allowed_repeats.len()) {
@@ -141,7 +141,7 @@ priv fn frame_mad(a: [u8], b: [u8]) -> f64 {
 }
 
 /// Verifies an exported video against every requested invariant. Refuses to report success on mismatch.
-pub fn verify_exported_clip(path: str, expected_frames: u64, expected_width: u64, expected_height: u64, expected_fps: f64, expect_audio: bool, expected_trc: str, allowed_repeats: [bool]) -> ExportVerification needs { std.sys.Process, std.sys.Env } fails { Problem } {
+pub fn verify_exported_clip(path: str, expected_frames: u64, expected_width: u64, expected_height: u64, expected_fps: f64, expect_audio: bool, expected_trc: str, allowed_repeats: [bool]) -> ExportVerification needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let report = probe_flat_video(path, true)?
     let video_opt: Option<QcStream> = .None
     let audio_opt: Option<QcStream> = .None
@@ -247,7 +247,7 @@ pub struct ClipInspectFacts {
 
 /// Scans the luma plane of a flat video at 320px width in a single fast ffmpeg pass to detect
 /// exact scene cuts, near-identical repeated frames, and sudden single-frame focus/blur drops.
-priv fn scan_luma_metrics(path: str, fps: f64) -> (Vec<FrameEvent>, Vec<FrameEvent>, Vec<FrameEvent>) needs { std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn scan_luma_metrics(path: str, fps: f64) -> (Vec<FrameEvent>, Vec<FrameEvent>, Vec<FrameEvent>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let w: u64 = 320
     let h: u64 = 180
     let frame_bytes = w * h
@@ -532,7 +532,7 @@ pub fn clip_frames(asked: ClipFrames) -> Reply needs { std.sys.Fs, std.sys.Proce
 
     let (extracted, pictures) = match asked.output_dir {
         .Some(dir) => {
-            make_folder_for(std.path.join(dir, "x"))?
+            make_folder_for(std.path.join_in(std.path.host_flavor(), dir, "x"))?
             extract_frames_in_dir(asked.input_path, vf, dir, wanted, fps, true)?
         },
         .None => {
@@ -567,7 +567,7 @@ pub fn clip_frames(asked: ClipFrames) -> Reply needs { std.sys.Fs, std.sys.Proce
 priv fn extract_frames_in_dir(input_path: str, vf: str, out_dir: str, wanted: Vec<u64>, fps: f64, keep_on_disk: bool) -> (Vec<ExtractedFrameInfo>, Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     let start_frame = if wanted.is_empty() { 0 } else { wanted[0] }
     let tag = "${std.os.current_pid()}_${start_frame}"
-    let pattern = std.path.join(out_dir, "seq_${tag}_%06d.jpg")
+    let pattern = std.path.join_in(std.path.host_flavor(), out_dir, "seq_${tag}_%06d.jpg")
     run_tool(ffmpeg_path(), [
         "-nostdin", "-v", "error", "-y", "-i", input_path.clone(),
         "-vf", vf.clone(), "-fps_mode", "vfr", "-q:v", "2", pattern,
@@ -578,8 +578,8 @@ priv fn extract_frames_in_dir(input_path: str, vf: str, out_dir: str, wanted: Ve
     let extracted: Vec<ExtractedFrameInfo> = []
     let pictures: Vec<Vec<u8>> = []
     for i in 0..wanted.len() {
-        let seq_name = std.path.join(out_dir, "seq_${tag}_${sheet_number(i + 1)}.jpg")
-        let final_name = std.path.join(out_dir, "f${sheet_number(wanted[i])}.jpg")
+        let seq_name = std.path.join_in(std.path.host_flavor(), out_dir, "seq_${tag}_${sheet_number(i + 1)}.jpg")
+        let final_name = std.path.join_in(std.path.host_flavor(), out_dir, "f${sheet_number(wanted[i])}.jpg")
         std.sys.Fs.rename(seq_name, final_name) catch {
             std.sys.IoError { kind, .. } => fail problem("cannot write extracted frame $final_name: $kind"),
         }

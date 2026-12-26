@@ -28,6 +28,15 @@ test "a failure deep inside a folder does not tell its name" {
     }
 }
 
+test "a Windows folder and its subfolders stay out of public issues" {
+    provide { std.sys.Host } {
+        let complaint = Complaint.in_command(["recording-list", "D:\\Camera files", "--complaints", "It stopped."]).get()?
+        let link = issue_for(complaint, .Some("cannot look in D:\\Camera files\\Family trip\\day two: permission denied"))
+        assert link.contains("permission+denied")
+        for name in ["Camera", "Family", "trip", "day"] { assert !link.contains(name) }
+    }
+}
+
 test "a folder called . leaves the other full stops alone" {
     provide { std.sys.Host } {
         let link = issue_for(Complaint.in_call("list_clips", "{\"folder\":\".\",\"complaints\":\"Version 0.5.0 broke. Twice.\"}").get()?, .None)
@@ -56,5 +65,14 @@ test "complaint links scrub json filenames, dates, track names, --name= syntax, 
         let cli_c = Complaint.in_command(["track-create", "a.insv", "--name=private_label_2025", "--complaints=broke"]).get()?
         let cli_link = issue_for(cli_c, .Some("follow track `private_label_2025` failed"))
         assert !cli_link.contains("private_label")
+    }
+}
+
+test "Windows folders mentioned only in complaint text are also private" {
+    provide { std.sys.Host } {
+        let complaint = Complaint.in_command(["recording-list", "Camera files", "--complaints", "Also E:\\Camera files\\Family trip: failed. See \\\\server\\secret share\\Day two."]).get()?
+        let link = issue_for(complaint, .None)
+        assert link.contains("failed")
+        for name in ["Camera", "Family", "trip", "server", "secret", "Day", "two"] { assert !link.contains(name) }
     }
 }

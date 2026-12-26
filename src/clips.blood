@@ -79,7 +79,7 @@ pub fn recording_list(asked: RecordingList) -> Reply needs { std.sys.Fs, std.sys
             .Some(thumbnail) => thumbnail.drawn(i_log, colour is .ILog, sheet.tile_width, sheet.tile_height),
             .None => [],
         }
-        let name = std.path.file_name(path) ?? path.clone()
+        let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
         let ending = if name.ends_with(".insv") { 5u64 } else { 4 }
         sheet.put(recordings.len(), still, "${name[..name.len() - ending]} ${overview.seconds}s")
         recordings.push(ListedRecording {
@@ -115,7 +115,7 @@ pub fn recordings_in(folder: str, mut videos: Vec<str>) -> Vec<str> needs { std.
     let found: Vec<str> = []
     for entry in entries {
         if entry.name.starts_with(".") { continue }
-        let path = std.path.join(folder, entry.name)
+        let path = std.path.join_in(std.path.host_flavor(), folder, entry.name)
         if entry.kind is .Dir {
             found.append_move(recordings_in(path, mut videos)?)
         } else if entry.name.ends_with(".insv") || entry.name.ends_with(".lrv") && original_beside(path) == path {

@@ -155,7 +155,7 @@ pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply
     let default_interval_s = adaptive_interval_s(estimate_total_seconds(paths, asked), asked.per_sheet)
     let index_path: Option<str> = .None
     if asked.output_path is .Some(dir) {
-        let path = std.path.join(dir, "index.json")
+        let path = std.path.join_in(std.path.host_flavor(), dir, "index.json")
         make_folder_for(path)?
         let entries = std.sys.Fs.list(dir) catch {
             std.sys.IoError { kind, .. } => fail problem("choose a folder for the JPEG sheets: $kind"),
@@ -263,7 +263,7 @@ pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply
 priv struct SheetScan { source_number: u64, tile_label: str, first_page: u64, lens_px: u64, view: View, width: u64, height: u64 }
 
 priv fn short_recording_label(path: str) -> str {
-    let name = std.path.file_name(path) ?? path.clone()
+    let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
     let parts = name.split("_")
     if parts.len() == 5 {
         let last = parts[4].split(".")[0]
@@ -300,7 +300,7 @@ priv fn SheetScan.put(scan: SheetScan, asked: RecordingScan, clip: Clip, frames:
     let finished = Sheet.new(asked.per_sheet, 1, scan.width, scan.height)
     std.mem.swap(mut sheet, mut finished)
     let jpeg = Canvas.jpeg(finished.canvas)?
-    if asked.output_path is .Some(dir) { save_contact_file(std.path.join(dir, file), jpeg)? }
+    if asked.output_path is .Some(dir) { save_contact_file(std.path.join_in(std.path.host_flavor(), dir, file), jpeg)? }
     if picture is .None { picture = .Some(jpeg) }
     let shown = frames[i - tile..i + 1]
     pages.push(ContactPage { file, page, frames: shown.to_vec(), seconds: [hundredths(clip.time_of(n)) for n in shown] })

@@ -11,33 +11,22 @@ pub linear struct VfiClient {
 }
 
 /// Resolves the directory containing the running `reframe360` executable, including when invoked via `PATH`.
-pub fn resolve_executable_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let b = std.os.argv0_bytes() ?? return .None
-    let exe = std.text.from_utf8_lossy(b.view_of())
-    if exe.contains("/") {
-        if (try std.path.parent(exe)).ok() is .Some(dir) && !dir.is_empty() { return .Some(dir) }
-        return .None
-    }
-    let path_env = std.sys.Env.var("PATH") ?? return .None
-    for dir in path_env.split(":") {
-        if dir.is_empty() { continue }
-        let candidate = std.path.join(dir, exe)
-        if std.sys.Fs.exists(candidate) ?? false { return .Some(dir.clone()) }
-    }
-    .None
+pub fn resolve_executable_dir() -> Option<str> needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return .None
+    (try std.path.parent_in(std.path.host_flavor(), exe)).ok()
 }
 
 /// Locates an available frame interpolator binary, if one is installed.
-pub fn find_interpolator_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn find_interpolator_path() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Env.var("REFRAME360_INTERPOLATOR") is .Some(path) && !path.trim().is_empty() {
         if std.sys.Fs.exists(path) ?? false { return .Some(path) }
     }
     if resolve_executable_dir() is .Some(dir) {
-        let sibling = std.path.join(dir, "reframe360-vfi")
+        let sibling = std.path.join_in(std.path.host_flavor(), dir, "reframe360-vfi")
         if std.sys.Fs.exists(sibling) ?? false { return .Some(sibling) }
     }
     if std.sys.Env.var("DEVENV_STATE") is .Some(state) {
-        let candidate = std.path.join(state, "reframe360-vfi")
+        let candidate = std.path.join_in(std.path.host_flavor(), state, "reframe360-vfi")
         if std.sys.Fs.exists(candidate) ?? false { return .Some(candidate) }
     }
     .None

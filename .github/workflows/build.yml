@@ -45,6 +45,92 @@ jobs:
           name: reframe360-${{ matrix.name }}
           path: reframe360-${{ matrix.name }}.tar.gz
 
+  windows:
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    env:
+      BLOOD_CPU: x86-64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          $version = (Select-String -Path package.blood -Pattern 'toolchain: "([^"]+)"').Matches.Groups[1].Value
+          curl.exe -fsSLo install.ps1 "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1"
+          pwsh -File .\install.ps1 -Version $version -InstallRoot "$env:RUNNER_TEMP\Blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\Blood\bin" >> $env:GITHUB_PATH
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: blood build --lto thin -o reframe360.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-cli
+          path: |
+            reframe360.exe
+            LICENSE
+
+  windows-media:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v5
+        id: media
+        with:
+          path: windows-media
+          key: windows-media-${{ hashFiles('.github/windows-ffmpeg.sh') }}
+      - if: steps.media.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64-win32 nasm
+          cp .github/windows-ffmpeg.sh .
+          bash windows-ffmpeg.sh
+          tar -cf windows-media/ffmpeg-windows-source.tar windows-ffmpeg.sh ffmpeg-9.1.tar.xz x264.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-media
+          path: windows-media/
+
+  windows-package:
+    needs: [windows, windows-media]
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: windows-*
+          merge-multiple: true
+          path: package
+      - name: Package and test the download outside the install directory
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Move-Item package\ffmpeg-windows-source.tar .
+          Compress-Archive package\* reframe360-windows-x86_64.zip
+          Expand-Archive reframe360-windows-x86_64.zip 'Windows tools'
+          $env:PATH = "$env:SystemRoot\System32"
+          $exe = '.\Windows tools\reframe360.exe'
+          & $exe --version
+          $reply = '{"jsonrpc":"2.0","id":1,"method":"ping"}' | & $exe mcp | ConvertFrom-Json
+          if ($reply.id -ne 1 -or $null -eq $reply.result) { throw 'MCP ping failed' }
+          & '.\Windows tools\ffmpeg.exe' -v error -f lavfi -i testsrc2=size=128x72:rate=25 -frames:v 5 -c:v libx264 'test clip.mp4'
+          $clip = & $exe clip inspect 'test clip.mp4' | ConvertFrom-Json
+          if ($clip.frame_count -ne 5) { throw 'clip inspect failed' }
+          & $exe clip frames 'test clip.mp4' -o '.\test frames\sample'
+          if ((Get-ChildItem 'test frames\sample\*.jpg').Count -ne 5) { throw 'clip frames failed' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reframe360-windows-x86_64
+          path: |
+            reframe360-windows-x86_64.zip
+            ffmpeg-windows-source.tar
+
   nix:
     strategy:
       fail-fast: false
@@ -54,18 +140,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
-      - run: nix run . -- --version
+      - run: nix build
+      - run: ./result/bin/reframe360 --version
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, nix]
+    needs: [build, nix, windows-package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v7
         with:
+          pattern: reframe360-*
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *.tar.gz
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *.tar.gz reframe360-windows-x86_64.zip ffmpeg-windows-source.tar
         env:
           GH_TOKEN: ${{ github.token }}
