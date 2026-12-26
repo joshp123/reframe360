@@ -112,6 +112,12 @@ Or in any MCP client config:
 
 An agent skill teaching 360° workflow craft and tool composition lives at [skills/reframe360/SKILL.md](skills/reframe360/SKILL.md).
 
+### NVIDIA input decoding
+
+For a compatible NVIDIA GPU and driver, `reframe360 clip export shot.json --decoder nvdec --color-grade none -o master.mov` offloads source video decoding to NVDEC. Use `decoder: "nvdec"` with MCP `clip_export`. The output format remains independent of the decoder. Decoded lens frames return to system memory for stitching. Speed depends on GPU transfer costs, source codec and CPU load.
+
+The default `auto` keeps the existing macOS VideoToolbox path and software decoding elsewhere. If the driver, hardware or FFmpeg build lacks support, retry with `--decoder software` or set `FFMPEG` to a build with NVDEC support.
+
 ## Optional Backends (Swappable)
 
 - **Camera-coupled slow-motion interpolation (`< 1x`):** Uses the bundled macOS VideoToolbox 16-bit half-float helper (`helpers/reframe360-vfi.swift`, also installed to `$out/share/reframe360/reframe360-vfi.swift` by Nix). `devenv` builds it automatically on macOS; Nix package users on macOS 15+ can compile it with `swiftc -O -parse-as-library reframe360-vfi.swift -o reframe360-vfi` and point `REFRAME360_INTERPOLATOR` at it (or plug in any other interpolator on any platform).

@@ -4,6 +4,18 @@ priv fn why_refused(tool: str, arguments: str) -> str {
     match try Tool.called(tool, arguments) { .Ok(_) => "it was not refused", .Err(problem) => problem.explained() }
 }
 
+test "export decode policy keeps platform defaults and supports explicit CPU or NVDEC" {
+    let args = Tool.called("clip_export", "{\"shot\":\"a.json\",\"output_path\":\"a.mov\",\"color_grade\":\"none\"}")?
+    assert args is .ClipExport(a) && a.decoder is .Auto
+    assert VideoDecoder.Auto.backend(true) == "videotoolbox"
+    assert VideoDecoder.Auto.backend(false) == "software"
+    assert VideoDecoder.Software.backend(true) == "software"
+    let nv = Tool.called("clip_export", "{\"shot\":\"a.json\",\"output_path\":\"a.mov\",\"color_grade\":\"none\",\"decoder\":\"nvdec\"}")?
+    assert nv is .ClipExport(b) && b.decoder.backend(false) == "nvdec"
+    let msg = why_refused("clip_export", "{\"shot\":\"a.json\",\"output_path\":\"a.mov\",\"color_grade\":\"none\",\"decoder\":\"unsupported\"}")
+    assert msg.contains("nvdec") && msg.contains("software")
+}
+
 test "clip_export refuses missing color_grade and explains the choices" {
     let said = why_refused("clip_export", "{\"shot\":\"shot.json\",\"output_path\":\"a.mov\"}")
     assert said.starts_with("`color_grade` is missing")

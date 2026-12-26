@@ -678,6 +678,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
 
 @derive(std.Json)
 priv struct ClipExportFacts {
+    decoder: str
     output_path: str
     colour: str
     rendered_from: str
@@ -701,6 +702,7 @@ pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs
     let grading = Grading.named(asked.color_grade)?
     let rendered_from = original_beside(spec.recording)
     let shot = Shot.open_with_options(rendered_from, spec.reference_frame, spec.heading_smoothing_s, spec.horizon_offset_deg, spec.lens_profile, grading)?
+    shot.clip.decoder = asked.decoder
     let resolved = ResolvedShot.compile(spec, shot.clip.frame_rate)?
     if grading is .Rec709 && shot.clip.colour is .Hlg {
         fail fault("$rendered_from was recorded in Dolby Vision HLG, which reframe360 cannot turn into Rec.709 yet. Use `color_grade: none` and convert it in an NLE such as DaVinci Resolve, or supply a .cube LUT for HLG")
@@ -791,6 +793,7 @@ pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs
     }
 
     let facts = ClipExportFacts {
+        decoder: shot.clip.decoder.backend(shot.clip.track_per_lens && std.os.target() is .MacOs)
         output_path: asked.output_path.clone()
         colour: colour.said
         rendered_from: rendered_from.clone()
