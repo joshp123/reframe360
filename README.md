@@ -2,6 +2,10 @@
 
 Lets an AI agent inspect, track, stabilise, reframe, and export raw 360° video from Insta360 cameras (X4, X4 Air, X5, X6) over [MCP](https://modelcontextprotocol.io) or the command line, without Insta360 Studio.
 
+https://github.com/user-attachments/assets/459e4abf-515b-4c0b-a3a0-ab3377f56ac9
+
+[4K on YouTube](https://youtu.be/PTq1A1C49o4)
+
 Give an agent raw `.insv` and `.lrv` recordings. It scouts whole folders with adaptive contact sheets, inspects exact frames with IMU telemetry, tracks subjects across the 360° sphere, authors one editable `shot.json` with independent curves for timing and camera motion, validates optical and framing risks before rendering, and exports 10-bit ProRes 422 HQ (`.mov`) masters or H.264 (`.mp4`) viewing copies with mandatory post-export verification.
 
 ## Scope: reframe360 vs NLE
