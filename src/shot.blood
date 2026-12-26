@@ -228,6 +228,18 @@ pub fn Shot.render_resolved(shot: Shot, resolved: ResolvedShot, start_frame: u64
             fail e
         },
     }
+    // Non-interpolated shots can use the same bounded pipeline as CameraPath.
+    // Move the existing view lists, including repeated frames and shutter subsamples.
+    if slow_count == 0 {
+        let pictures: Vec<Vec<Exposure>> = []
+        for plan in move plans {
+            if plan is .Normal { exposures } { pictures.push(move exposures) }
+        }
+        let queued = std.sync.Mutex.new(move writer)
+        let result = try shot.read_and_draw(pictures, move reader, lens_px, width, height, queued, report)
+        complete_video(std.sync.Mutex.into_inner(move queued), result, output)?
+        return (0, vfi_warning)
+    }
     let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
     let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
     let light = Light.dark(width, height)
@@ -315,13 +327,7 @@ pub fn Shot.render_resolved(shot: Shot, resolved: ResolvedShot, start_frame: u64
         loop_res?
     }
     FrameReader.close(move reader)
-    match run_result {
-        .Err(e) => {
-            if VideoWriter.discard(move writer) is .Some(reason) { fail problem("cannot write $output: $reason") }
-            fail e
-        },
-        .Ok(_) => VideoWriter.finish(move writer)?,
-    }
+    complete_video(move writer, run_result, output)?
     (slow_count, vfi_warning)
 }
 
@@ -337,7 +343,21 @@ pub fn Shot.render(shot: Shot, path: CameraPath, shutter_angle: f64, sound: Soun
     let count = shot.length(path)
     let pictures = [shot.exposures(path, i, shutter_angle, width, height) for i in 0..count]
     let writer = VideoWriter.create(output, width, height, labels, shot.clip, path, sound is .Clip && path.keeps_time(), count)?
-    match try shot.read_and_draw(pictures, shot.clip.decode_size(finest(pictures)), width, height, mut writer, report) {
+    let frames: Vec<u64> = []
+    for exposures in pictures {
+        for exposure in exposures { if frames.is_empty() || frames[frames.len() - 1] != exposure.frame { frames.push(exposure.frame) } }
+    }
+    let queued = std.sync.Mutex.new(move writer)
+    let result = try {
+        let lens_px = shot.clip.decode_size(finest(pictures))
+        let reader = FrameReader.open(shot.clip, frames, lens_px)?
+        shot.read_and_draw(pictures, move reader, lens_px, width, height, queued, report)?
+    }
+    complete_video(std.sync.Mutex.into_inner(move queued), result, output)?
+}
+
+priv fn complete_video(move writer: VideoWriter, move result: Result<(), Problem>, output: str) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    match result {
         .Err(e) => {
             if VideoWriter.discard(move writer) is .Some(reason) { fail problem("cannot write $output: $reason") }
             fail e
@@ -355,21 +375,23 @@ priv fn finest(pictures: [Vec<Exposure>]) -> f64 {
     finest
 }
 
-priv fn Shot.read_and_draw(shot: Shot, pictures: [Vec<Exposure>], lens_px: u64, width: u64, height: u64, mut writer: VideoWriter, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let frames: Vec<u64> = []
-    for exposures in pictures {
-        for exposure in exposures { if frames.is_empty() || frames[frames.len() - 1] != exposure.frame { frames.push(exposure.frame) } }
-    }
-    let reader = FrameReader.open(shot.clip, frames, lens_px)?
+priv fn Shot.read_and_draw(shot: Shot, pictures: [Vec<Exposure>], move reader: FrameReader, lens_px: u64, width: u64, height: u64, writer: std.sync.Mutex<VideoWriter>, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let light = std.sync.Mutex.new(Light.dark(width, height))
-    let drawn = try shot.draw_all(pictures, light, blank_picture(width, height), lens_px, mut reader, mut writer, report)
+    let drawn = try shot.draw_all(pictures, light, blank_picture(width, height), lens_px, mut reader, writer, report)
     let _ = std.sync.Mutex.into_inner(move light)
     FrameReader.close(move reader)
     drawn?
 }
 
+/// Keep the current decoded frame through a freeze and at the end of the shot.
+pub fn next_source_frame(pictures: [Vec<Exposure>], done: u64, part: u64) -> u64 {
+    if part + 1 < pictures[done].len() { return pictures[done][part + 1].frame }
+    if done + 1 < pictures.len() { return pictures[done + 1][0].frame }
+    pictures[done][part].frame
+}
+
 /// While one exposure is drawn, the picture before it is written and the next frame is read.
-priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mutex<Light>, move finished: std.bytes.Bytes, lens_px: u64, mut reader: FrameReader, mut writer: VideoWriter, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
+priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mutex<Light>, move finished: std.bytes.Bytes, lens_px: u64, mut reader: FrameReader, writer: std.sync.Mutex<VideoWriter>, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
     let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
     let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
     let frame = std.bytes.Bytes.new()
@@ -382,14 +404,17 @@ priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mut
     while done < pictures.len() {
         let exposure = pictures[done][part]
         let is_last_part = part + 1 == pictures[done].len()
-        let next = if !is_last_part { pictures[done][part + 1].frame } else if done + 1 < pictures.len() { pictures[done + 1][0].frame } else { exposure.frame }
+        let next = next_source_frame(pictures, done, part)
         if is_new_frame { stitcher.match_lenses(LensPictures { bytes: frame.view_of(), lens_px }, settle_frames) }
         scope {
             let drawing = fork { shot.draw(stitcher, LensPictures { bytes: frame.view_of(), lens_px }, exposure, light) }
-            let written: Result<(), Problem> = if is_finished { try writer.add(finished.view_of()) } else { .Ok(()) }
+            let writing = fork {
+                let result: Result<(), Problem> = if is_finished { write_picture(writer, finished.view_of()) } else { .Ok(()) }
+                result
+            }
             let read: Result<(), Problem> = if next != exposure.frame { try reader.read(next, mut next_frame) } else { .Ok(()) }
             std.tasks.Task.join_ok(move drawing)
-            written?
+            std.tasks.Task.join_ok(move writing)?
             read?
         }
         is_new_frame = next != exposure.frame
@@ -400,10 +425,14 @@ priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mut
             develop(light, mut finished)
             done += 1
             part = 0
+            if !report(done) { fail problem("the render was stopped, because nobody is waiting for it any more") }
         }
-        if !report(done) { fail problem("the render was stopped, because nobody is waiting for it any more") }
     }
-    writer.add(finished.view_of())?
+    write_picture(writer, finished.view_of())?
+}
+
+priv fn write_picture(writer: std.sync.Mutex<VideoWriter>, picture: [u8]) -> Result<(), Problem> needs { std.sys.Process } {
+    writer.with { mut w => try w.add(picture) }
 }
 
 priv fn Shot.draw(shot: Shot, stitcher: Stitcher, recorded: LensPictures, exposure: Exposure, light: std.sync.Mutex<Light>) needs { std.tasks.Tasks } {
