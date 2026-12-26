@@ -86,7 +86,7 @@ pub fn reframe_clip(asked: ReframeClip, report: (u64, u64) -> bool) -> Reply nee
     let note = ClipNote {
         made_with: "reframe360 $VERSION"
         colour: colour.said.clone()
-        recording: std.path.file_name(rendered_from) ?? rendered_from.clone()
+        recording: std.path.file_name_in(std.path.host_flavor(), rendered_from) ?? rendered_from.clone()
         filmed_at: filmed_at.clone()
         codec: if asked.output_path.ends_with(".mov") { "prores" } else { "h264" }
         seconds: hundredths(shot.clip.time_of(count))

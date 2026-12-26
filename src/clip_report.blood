@@ -34,7 +34,7 @@ priv fn copied_field(number: u32) -> Option<(str, FieldKind)> {
 
 /// Facts about a clip, a line for each kind, and about what is reading it.
 pub fn clip_report(path: Option<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let system = match std.os.target() { .MacOs => "macOS", .Linux => "Linux", _ => "another system" }
+    let system = match std.os.target() { .MacOs => "macOS", .Linux => "Linux", .Windows => "Windows", _ => "another system" }
     let report = "reframe360 $VERSION on $system with ffmpeg ${ffmpeg_version()}"
     let clip = path ?? return report
     let described = try {
@@ -48,7 +48,7 @@ pub fn clip_report(path: Option<str>) -> str needs { std.sys.Process, std.sys.En
     "$report\n$described"
 }
 
-priv fn ffmpeg_version() -> str needs { std.sys.Process, std.sys.Env } {
+priv fn ffmpeg_version() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let printed = try run_tool(ffmpeg_path(), ["-version"])
     match printed {
         .Ok(Printed { results, .. }) => {
@@ -151,7 +151,7 @@ priv fn exposure_facts(kind: u8, bytes: [u8], first_frame_us: u64) -> str {
 /// How well the lenses agree where they meet: out of 100 directions with something to compare, in how many both show the
 /// same thing in the same place. Near things never are, so 30 is good. The calibration was misread, or a guard or filter
 /// not noticed, when both agree far better with their pictures made larger or smaller.
-priv fn join_facts(clip: Clip) -> str needs { std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn join_facts(clip: Clip) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let lens_px = clip.lens_px
     while lens_px > 1000 { lens_px /= 2 }
     let moments: u64 = 6

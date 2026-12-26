@@ -41,7 +41,7 @@ priv struct TextContent { r#type: str = "text", text: str }
 @derive(std.Json)
 priv struct ImageContent { r#type: str = "image", data: str, @std.Json(rename: "mimeType") mime_type: str = "image/jpeg" }
 
-pub fn serve_mcp() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+pub fn serve_mcp() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinInput } fails { std.sys.IoError } {
     let received = std.bytes.Bytes.new()
     while true {
         while std.bytes.find_byte_opt(received.view_of(), '\n') is .Some(line_ends) {
@@ -58,7 +58,7 @@ pub fn serve_mcp() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys
 }
 
 /// Empty when the message needs no answer. `received` holds what the client has sent since.
-priv fn answer_message(line: [u8], mut received: std.bytes.Bytes) -> std.bytes.Bytes needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+priv fn answer_message(line: [u8], mut received: std.bytes.Bytes) -> std.bytes.Bytes needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinInput } {
     let answer = std.bytes.Bytes.new()
     let incoming = jsonrpc.parse_incoming_bytes(line) catch {
         jsonrpc.Error { code, message, .. } => {
@@ -81,7 +81,7 @@ priv fn answer_message(line: [u8], mut received: std.bytes.Bytes) -> std.bytes.B
     answer
 }
 
-priv fn answer_request(id: jsonrpc.Id, method: str, params: str, mut received: std.bytes.Bytes) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { jsonrpc.RpcError } {
+priv fn answer_request(id: jsonrpc.Id, method: str, params: str, mut received: std.bytes.Bytes) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinInput } fails { jsonrpc.RpcError } {
     match method {
         "initialize" => {
             let asked: Initialize = std.json.decode(params) ?? Initialize {}
@@ -101,7 +101,7 @@ priv fn answer_request(id: jsonrpc.Id, method: str, params: str, mut received: s
 }
 
 /// A tool that cannot do what was asked still answers, so that the model reads why and can try again.
-priv fn call_tool(id: jsonrpc.Id, call: ToolCall, mut received: std.bytes.Bytes) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+priv fn call_tool(id: jsonrpc.Id, call: ToolCall, mut received: std.bytes.Bytes) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinInput } {
     let answered = try { Tool.called(call.name, call.arguments)?.run({ done, total =>
         report_progress(call.meta.progress_token, done, total)
         is_awaited(id, mut received)
@@ -127,7 +127,7 @@ priv struct Cancelled { @std.Json(rename: "requestId", raw) request_id: str = "n
 
 /// Whether the client still waits for the answer to a request: it has neither gone away nor cancelled it, as clients do
 /// when they give up on a slow tool.
-priv fn is_awaited(id: jsonrpc.Id, mut received: std.bytes.Bytes) -> bool needs { std.sys.Stdio, std.os.Libc } {
+priv fn is_awaited(id: jsonrpc.Id, mut received: std.bytes.Bytes) -> bool needs { std.sys.Stdio, std.os.Libc, WinInput } {
     while has_input() {
         if (std.sys.Stdio.read_in(mut received) ?? 0) == 0 { return false }
     }
@@ -140,10 +140,24 @@ priv fn is_awaited(id: jsonrpc.Id, mut received: std.bytes.Bytes) -> bool needs 
     true
 }
 
+pub shareable extern service WinInput {
+    fn std_handle(which: u32) -> u64 = "GetStdHandle"
+    fn file_type(handle: u64) -> u32 = "GetFileType"
+    fn peek(pipe: u64, buffer: u64, size: u32, read: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe"
+}
+
 /// Whether standard input has something to read, its end included.
-priv fn has_input() -> bool needs { std.os.Libc } {
-    let standard_input = std.os.poll_batch(0, std.os.POLLIN)
-    (std.os.Libc.poll(mut standard_input, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
+priv fn has_input() -> bool needs { std.os.Libc, WinInput } {
+    if std.os.target() is .Windows {
+        let input = WinInput.std_handle(0xfffffff6) // STD_INPUT_HANDLE
+        if WinInput.file_type(input) != 3 { return false } // FILE_TYPE_PIPE
+        let available: u32 = 0
+        // A broken pipe also needs a read so is_awaited sees the disconnect.
+        WinInput.peek(input, 0, 0, 0, mut available, 0) == 0 || available > 0
+    } else {
+        let standard_input = std.os.poll_batch(0, std.os.POLLIN)
+        (std.os.Libc.poll(mut standard_input, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
+    }
 }
 
 /// Clients that sent a token hear about once a second how far a render is.

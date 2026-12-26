@@ -40,7 +40,7 @@ pub fn Complaint.in_call(tool: str, arguments: str) -> Option<Complaint> {
             continue
         }
         as_made.push("$key: ${values[i].encode()}")
-        if ["folder", "input_path", "output_path"].any({ known => known == key }) || text.contains("/") || names_a_file(text) {
+        if ["folder", "input_path", "output_path"].any({ known => known == key }) || text.contains("/") || text.contains("\\") || names_a_file(text) {
             in_public.push("$key: [path]")
             paths.push(text)
         } else {
@@ -72,7 +72,7 @@ pub fn Complaint.in_command(words: [str]) -> Option<Complaint> {
     for i in 1..others.len() {
         let word = others[i].clone()
         let is_an_options_value = i > 1 && others[i - 1].starts_with("-")
-        if !word.starts_with("-") && !is_an_options_value || word.contains("/") || names_a_file(word) {
+        if !word.starts_with("-") && !is_an_options_value || word.contains("/") || word.contains("\\") || names_a_file(word) {
             in_public.push("[path]")
             paths.push(word)
         } else {
@@ -116,23 +116,23 @@ pub fn Complaint.issue_link(complaint: Complaint, failure: Option<str>, report: 
 /// Takes out what a text gives away about files: their names and folders.
 priv fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let told = text.clone()
-    let folders = [std.sys.Env.var(own) ?? "" for own in ["PWD", "HOME"]]
+    let folders = [std.sys.Env.var(own) ?? "" for own in ["PWD", "HOME", "USERPROFILE"]]
     for path in complaint.paths {
         // A folder like `.` or `clips` stands for nobody, and is part of other words.
-        if !path.contains("/") && !names_a_file(path) { continue }
+        if !path.contains("/") && !path.contains("\\") && !names_a_file(path) { continue }
         for found in [path.clone(), proxy_beside(path), original_beside(path)] {
             told = told.replace(found, "[path]")
-            if names_a_file(found) { told = told.replace(std.path.file_name(found) ?? found.clone(), "[file]") }
+            if names_a_file(found) { told = told.replace(std.path.file_name_in(std.path.host_flavor(), found) ?? found.clone(), "[file]") }
         }
-        let folder = std.path.parent(path) ?? ""
+        let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
         while folder.len() > 3 {
             folders.push(folder.clone())
-            folder = std.path.parent(folder) ?? ""
+            folder = std.path.parent_in(std.path.host_flavor(), folder) ?? ""
         }
     }
     folders.sort_by { a, b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal } }
     for folder in folders { if folder.len() > 3 { told = told.replace(folder, "[path]") } }
-    let pieces = told.split("[path]/")
+    let pieces = told.replace("[path]\\", "[path]/").split("[path]/")
     let shown = "${pieces[0]}"
     for piece in pieces[1..] { shown.push("[path]${piece[end_of_path(piece)..]}") }
     std.text.join([if names_a_file(word) { "[file]" } else { word.clone() } for word in shown.split(" ")], " ")

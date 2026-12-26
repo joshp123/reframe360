@@ -1,9 +1,21 @@
 /// Video files in and out, through the ffmpeg on this machine.
 namespace reframe360
 
-pub fn ffmpeg_path() -> str needs { std.sys.Env } { std.sys.Env.var("FFMPEG") ?? "ffmpeg" }
+/// An explicit override wins. A portable Windows installation keeps both tools beside the executable.
+priv fn video_tool(variable: str, name: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(variable) is .Some(path) { return path }
+    if std.os.target() is .Windows {
+        let exe = std.sys.Process.self_path() ?? return name.clone()
+        let folder = std.path.parent_in(.Windows, exe) ?? return name.clone()
+        let local = std.path.join_in(.Windows, folder, "$name.exe")
+        if std.sys.Fs.exists(local) ?? false { return local }
+    }
+    name.clone()
+}
 
-pub fn ffprobe_path() -> str needs { std.sys.Env } { std.sys.Env.var("FFPROBE") ?? "ffprobe" }
+pub fn ffmpeg_path() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } { video_tool("FFMPEG", "ffmpeg") }
+
+pub fn ffprobe_path() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } { video_tool("FFPROBE", "ffprobe") }
 
 /// What a tool printed: its results, and its remarks.
 pub struct Printed { pub results: str, pub remarks: str }
@@ -31,7 +43,7 @@ priv fn last_line(text: str) -> str {
 
 /// The command that prints some frames, in order, each as the bytes of a `LensPictures`. Seeking to half a frame before the
 /// first cannot land on its neighbour.
-priv fn decode_command(clip: Clip, frames: [u64], lens_px: u64) -> std.sys.RawCommand needs { std.sys.Env } {
+priv fn decode_command(clip: Clip, frames: [u64], lens_px: u64) -> std.sys.RawCommand needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let on_video_hardware = clip.track_per_lens && std.os.target() is .MacOs
     let args: Vec<str> = [ffmpeg_path(), "-nostdin", "-v", "error", "-filter_complex_threads", "1"]
     // The hardware decodes one picture at a time. More threads would only each hold on to one, 14 for each lens.
@@ -76,13 +88,13 @@ priv fn chosen_frames(frames: [u64]) -> str {
 priv fn raw_command(args: [str]) -> std.sys.RawCommand { std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(arg)) for arg in args]) }
 
 /// Decodes single frames, a few at a time. An 8K original takes ffmpeg gigabytes, a proxy very little.
-pub fn read_single_frames(clip: Clip, frames: [u64], lens_px: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+pub fn read_single_frames(clip: Clip, frames: [u64], lens_px: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let commands = [decode_command(clip, [frame], lens_px) for frame in frames]
     let times = [clip.time_of(frame) for frame in frames]
     read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, lens_pictures_bytes(lens_px), clip.path, times)?
 }
 
-priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_bytes: u64, path: str, times: [f64]) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_bytes: u64, path: str, times: [f64]) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let done = std.sys.run_bytes_batch(commands, at_once) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
     }
@@ -99,7 +111,7 @@ priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_b
 /// Decodes some frames of a clip, in order, each as the bytes of a `LensPictures`.
 pub linear struct FrameReader { priv ffmpeg: std.sys.ReadPipeChild, priv frame_bytes: u64, priv read_ahead: std.bytes.Bytes, priv coming: Vec<u64>, priv done: u64, priv frame_seconds: f64 }
 
-pub fn FrameReader.open(clip: Clip, wanted: [u64], lens_px: u64) -> FrameReader needs { std.sys.Process, std.sys.Env } fails { Problem } {
+pub fn FrameReader.open(clip: Clip, wanted: [u64], lens_px: u64) -> FrameReader needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
     let coming = handed_over(wanted)
     let ffmpeg = std.sys.spawn_stdout_raw(decode_command(clip, coming, lens_px), options) catch {
@@ -206,7 +218,7 @@ pub fn VideoWriter.finish(move writer: VideoWriter) needs { std.sys.Process, std
 }
 
 pub fn make_folder_for(path: str) needs { std.sys.Fs } fails { Problem } {
-    let folder = std.path.parent(path) ?? ""
+    let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
     if folder.is_empty() { return }
     std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail problem("cannot create the folder $folder: $kind") }
 }

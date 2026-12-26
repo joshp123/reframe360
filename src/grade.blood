@@ -45,7 +45,7 @@ priv const NAMED_REC709: str = ":color_primaries=bt709:color_trc=bt709"
 
 pub fn FinishedColour.of(recorded: RecordedColour, grading: Grading) -> FinishedColour {
     match grading {
-        .Look { path } => FinishedColour { said: "${recorded.name()} put through ${std.path.file_name(path) ?? path}", stream_names: NAMED_REC709 },
+        .Look { path } => FinishedColour { said: "${recorded.name()} put through ${std.path.file_name_in(std.path.host_flavor(), path) ?? path}", stream_names: NAMED_REC709 },
         .Rec709 => FinishedColour {
             said: if recorded is .ILog { "Rec.709, converted from I-Log. Putting an I-Log LUT on it would convert it twice" } else { "Rec.709, as recorded" }
             stream_names: NAMED_REC709

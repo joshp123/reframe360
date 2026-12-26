@@ -1,0 +1,22 @@
+namespace reframe360
+
+test "a recording and its proxy are paired using the host path separators" {
+    provide { std.sys.MemFs } {
+        let folder = std.path.join_in(std.path.host_flavor(), "camera files", "day 1")
+        let original = std.path.join_in(std.path.host_flavor(), folder, "VID_20260101_120000_00_001.insv")
+        let proxy = std.path.join_in(std.path.host_flavor(), folder, "LRV_20260101_120000_01_001.lrv")
+        make_folder_for(original)?
+        assert std.sys.Fs.exists(folder)?
+        std.sys.Fs.write(proxy, [])?
+        assert original_beside(proxy) == proxy
+        std.sys.Fs.write(original, [])?
+        assert original_beside(proxy) == original
+        assert proxy_beside(original) == proxy
+    }
+}
+
+test "a colour label only includes the LUT file name" {
+    let lut = std.path.join_in(std.path.host_flavor(), "private folder", "look.cube")
+    let colour = FinishedColour.of(.Rec709, .Look { path: lut })
+    assert colour.said == "Rec.709 put through look.cube"
+}

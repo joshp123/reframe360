@@ -3,8 +3,8 @@ Package {
     version: "0.5.0"
     entry: "reframe360.main"
     toolchain: "0.0.23"
-    // For `poll`, which tells whether an agent has gone away in the middle of a render.
-    ffi: .Some { value: Ffi { symbols: [] } }
+    // Nonblocking MCP cancellation checks use poll on Unix and stdin's pipe on Windows.
+    ffi: .Some { value: Ffi { symbols: ["GetStdHandle", "GetFileType", "PeekNamedPipe"] } }
     deps: [
         Dep { name: "color", source: .Blood }
         Dep { name: "image", source: .Blood }

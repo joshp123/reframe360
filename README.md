@@ -50,7 +50,7 @@ Without Nix, install [ffmpeg](https://ffmpeg.org/download.html) 5.1 or newer so 
 | Linux x86_64 | `linux-x86_64` | |
 | Linux arm64 | `linux-arm64` | |
 
-Windows has no prebuilt download yet.
+For Windows, [build from source](#windows-x64). There is no prebuilt Windows download yet.
 
 Download and unpack the archive for your platform (replace `macos-arm64` as needed):
 
@@ -58,6 +58,25 @@ Download and unpack the archive for your platform (replace `macos-arm64` as need
 curl -L https://github.com/joshp123/reframe360/releases/latest/download/reframe360-macos-arm64.tar.gz | tar -xz
 ./reframe360 --help
 ```
+
+### Windows x64
+
+From the checkout, run the following in PowerShell 7.3 or later with Git, LLVM (Clang 16+ and lld-link), the Visual Studio C++ build tools and the Windows SDK installed.
+
+```powershell
+.\build-windows.ps1
+.\dist\reframe360.exe --help
+```
+
+The script downloads and verifies Blood 0.0.23 and FFmpeg 9.1, fetches the locked packages, runs the tests and builds the CLI and MCP server. Keep `reframe360.exe`, `ffmpeg.exe` and `ffprobe.exe` together in `dist`. The two FFmpeg tools are located relative to the executable, so the directory can be moved. Explicit `FFMPEG` and `FFPROBE` environment variables take precedence.
+
+```powershell
+$clip = 'D:\Camera files\VID_20260101_120000_00_001.insv'
+.\dist\reframe360.exe inspect-sphere $clip --count 4 -o .\sphere.jpg
+.\dist\reframe360.exe reframe-clip $clip -o .\shot.mp4 --grade none --keyframes '[{"t":0,"yaw":0},{"t":3,"yaw":30}]'
+```
+
+To use MCP on Windows, set the client's command to the absolute path of `dist\reframe360.exe` and its arguments to `["mcp"]`. The checked-in development configuration uses `devenv`.
 
 ### Connect to an AI agent (MCP)
 

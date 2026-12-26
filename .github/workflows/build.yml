@@ -45,6 +45,23 @@ jobs:
           name: reframe360-${{ matrix.name }}
           path: reframe360-${{ matrix.name }}.tar.gz
 
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and test on Windows x64
+        shell: pwsh
+        run: .\build-windows.ps1
+      - name: Check MCP over a Windows pipe
+        shell: pwsh
+        run: |
+          $reply = '{"jsonrpc":"2.0","id":1,"method":"ping"}' | .\dist\reframe360.exe mcp | ConvertFrom-Json
+          if ($reply.id -ne 1 -or $null -eq $reply.result) { throw 'MCP ping failed' }
+
   nix:
     strategy:
       fail-fast: false
