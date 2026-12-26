@@ -19,6 +19,8 @@ jobs:
           - { runner: ubuntu-24.04-arm, name: linux-arm64, build: --lto thin }
     runs-on: ${{ matrix.runner }}
     env:
+      # Pin matches package.blood so newer upstream Blood releases don't reject the checkout.
+      BLOOD_TOOLCHAIN: "0.0.23"
       # The newest Clang on the runner; Apple's own on a Mac.
       BLOOD_CC: ${{ startsWith(matrix.name, 'linux') && 'clang-18' || 'clang' }}
       # Runs on processors older than the runner's.
