@@ -1,6 +1,6 @@
 Package {
     name: "reframe360"
-    version: "0.6.3"
+    version: "0.6.4"
     entry: "reframe360.main"
     toolchain: "0.0.24"
     // Nonblocking MCP cancellation checks use poll on Unix and stdin's pipe on Windows.
