@@ -41,17 +41,17 @@ The CLI (`reframe360 <noun> <verb>`) and MCP server (`reframe360 mcp`, `snake_ca
 reframe360 recording scan DCIM/Camera01 -o sheets
 
 # 2. Inspect exact moments with grid, stitch seam, and IMU blur spikes
-reframe360 recording inspect VID_..._006.insv -t 799,800.8,802 -o inspect.jpg
+reframe360 recording inspect VID_..._001.insv -t 10,12.5,15 -o inspect.jpg
 
 # 3. Create, validate, preview, and export one editable shot
-reframe360 shot init VID_..._006.insv --start 799 --end 802.1 --yaw 58 -o sign.shot.json
-reframe360 shot validate sign.shot.json
-reframe360 shot preview sign.shot.json -o preview.mp4
-reframe360 clip export sign.shot.json -o sign_master.mov --color-grade none
+reframe360 shot init VID_..._001.insv --start 10 --end 14.5 --yaw 0 -o shot.json
+reframe360 shot validate shot.json
+reframe360 shot preview shot.json -o preview.mp4
+reframe360 clip export shot.json -o master.mov --color-grade none
 
 # 4. Verify the exported clip (or any NLE assembly) at native resolution
-reframe360 clip inspect sign_master.mov
-reframe360 clip frames sign_master.mov --around-second 1.5 --radius-frames 12 -o verify_frames
+reframe360 clip inspect master.mov
+reframe360 clip frames master.mov --around-second 1.5 --radius-frames 12 -o verify_frames
 ```
 
 Unix piping works cleanly (`reframe360 shot init clip.insv | reframe360 shot validate -`): structured JSON goes to stdout, progress and errors go to stderr, and exit codes distinguish success (`0`), runtime errors (`1`), and validation/usage errors (`2`).
