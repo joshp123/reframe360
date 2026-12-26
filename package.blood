@@ -2,7 +2,7 @@ Package {
     name: "reframe360"
     version: "0.6.3"
     entry: "reframe360.main"
-    toolchain: "0.0.23"
+    toolchain: "0.0.24"
     // Nonblocking MCP cancellation checks use poll on Unix and stdin's pipe on Windows.
     ffi: .Some { value: Ffi { symbols: ["GetStdHandle", "GetFileType", "PeekNamedPipe"] } }
     deps: [

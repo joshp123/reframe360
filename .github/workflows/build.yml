@@ -29,8 +29,9 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
-          sh install.sh --version 0.0.23
+          version=$(awk -F'"' '/^[[:space:]]*toolchain:/ {print $2}' package.blood)
+          curl -fsSLO "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
+          sh install.sh --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: blood check

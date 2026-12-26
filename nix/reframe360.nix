@@ -7,7 +7,7 @@ let
   bloodPackages = runCommand "reframe360-blood-packages" {
     nativeBuildInputs = [ blood gitMinimal cacert ];
     outputHashMode = "recursive";
-    outputHash = "sha256-Bq55W9f9+hPe/NAaWf7PPpTQAoV0EnJiJYW7U+mgTSk=";
+    outputHash = "sha256-UzUj4w7KgFf1wTgDZPGI7G+uS0q/uWbANFoI8NGw/bs=";
     BLOOD_TOOLCHAIN = "local";
   } ''
     export HOME=$TMPDIR BLOOD_PKG_CACHE=$TMPDIR/cache
