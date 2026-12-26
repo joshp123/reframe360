@@ -76,62 +76,70 @@ priv fn probe_flat_video(path: str, count_frames: bool) -> QcProbeReport needs {
     }
 }
 
-/// Scans all consecutive frames of an exported video and counts unintentional repeated/near-identical frames
-/// (MAD < 0.35/255) on frames where `allowed_repeats[i]` is `false`. Returns `(repeated_edge, unexpected_count, first_bad_frame)`.
-priv fn check_unexpected_repeated_frames(path: str, total_frames: u64, allowed_repeats: [bool]) -> (bool, u64, Option<u64>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    if total_frames < 2 { return (false, 0, .None) }
-    let all_allowed = true
-    for i in 1..std.num.min(total_frames, allowed_repeats.len()) {
-        if !allowed_repeats[i] { all_allowed = false; break }
+/// Count the frames the decoder actually produced, including intentional freezes.
+pub struct ExportScan {
+    pub count: u64 = 0
+    pub unexpected: u64 = 0
+    pub first_bad: Option<u64> = .None
+    pub repeated_edge: bool = false
+}
+
+pub fn ExportScan.observe(mut scan: ExportScan, previous: [u8], current: [u8], allowed: [bool]) {
+    let i = scan.count
+    let repeated = i > 0 && !(i < allowed.len() && allowed[i]) && frame_mad(previous, current) < 0.35
+    if repeated {
+        scan.unexpected += 1
+        if scan.first_bad is .None { scan.first_bad = .Some(i) }
     }
-    if all_allowed { return (false, 0, .None) }
+    // The last edge is only known at EOF.
+    scan.repeated_edge = scan.first_bad is .Some(1) || repeated
+    scan.count += 1
+}
+
+/// Keep one sample per decoded frame. Timestamp-based duplication or dropping would
+/// change both the count and the indices of permitted repeats.
+priv fn scan_export(path: str, allowed_repeats: [bool]) -> ExportScan needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let w: u64 = 160
     let h: u64 = 90
     let frame_bytes = w * h
     let args: Vec<str> = [
-        ffmpeg_path(), "-nostdin", "-v", "error", "-i", path.clone(),
-        "-vf", "scale=$w:$h:flags=area,format=gray", "-f", "rawvideo", "-",
+        ffmpeg_path(), "-nostdin", "-v", "error", "-xerror", "-i", path.clone(), "-map", "0:v:0",
+        "-vf", "scale=$w:$h:flags=area,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-",
     ]
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_stdout_raw(raw_command(args), options) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
     }
-    let prev: Vec<u8> = []
+    let prev = std.bytes.Bytes.new()
     let cur = std.bytes.Bytes.new()
     let read_ahead = std.bytes.Bytes.new()
-    let idx: u64 = 0
-    let repeated_edge = false
-    let unexpected: u64 = 0
-    let first_bad: Option<u64> = .None
+    let scan = ExportScan {}
+    let read_error = false
     while true {
         cur.clear()
         cur.push_bytes(read_ahead.view_of())
-        let eof = false
         while cur.len() < frame_bytes {
-            let got = std.sys.ReadPipeChild.read_some(mut child, mut cur) catch { _ => 0 }
-            if got == 0 { eof = true; break }
+            let got = std.sys.ReadPipeChild.read_some(mut child, mut cur) catch {
+                _ => { read_error = true; break },
+            }
+            if got == 0 { break }
         }
-        if eof && cur.len() < frame_bytes { break }
+        if cur.len() < frame_bytes { break }
         read_ahead.clear()
         read_ahead.push_bytes(cur.view_range(frame_bytes, cur.len()))
         cur.truncate(frame_bytes)
-        let frame_slice = cur.view_of()
-        if idx > 0 {
-            let allowed = if idx < allowed_repeats.len() { allowed_repeats[idx] } else { false }
-            if !allowed && frame_mad(prev, frame_slice) < 0.35 {
-                unexpected += 1
-                if first_bad is .None { first_bad = .Some(idx) }
-                if idx == 1 || idx == total_frames - 1 { repeated_edge = true }
-            }
-        }
-        prev = frame_slice.to_vec()
-        idx += 1
+        scan.observe(prev.view_of(), cur.view_of(), allowed_repeats)
+        std.mem.swap(mut prev, mut cur)
+    }
+    if read_error || cur.len() != 0 {
+        std.sys.ReadPipeChild.abort(move child)
+        fail fault("could not read complete frames while verifying $path. Check the FFmpeg output and retry")
     }
     let exit = std.sys.ReadPipeChild.close(move child) catch {
         std.sys.IoError { kind, .. } => fail problem("ffmpeg repeat-frame verification failed: $kind"),
     }
     if !(exit is .Code(0)) { fail fault("ffmpeg repeat-frame verification failed on $path") }
-    (repeated_edge, unexpected, first_bad)
+    scan
 }
 
 priv fn frame_mad(a: [u8], b: [u8]) -> f64 {
@@ -142,7 +150,7 @@ priv fn frame_mad(a: [u8], b: [u8]) -> f64 {
 
 /// Verifies an exported video against every requested invariant. Refuses to report success on mismatch.
 pub fn verify_exported_clip(path: str, expected_frames: u64, expected_width: u64, expected_height: u64, expected_fps: f64, expect_audio: bool, expected_trc: str, allowed_repeats: [bool]) -> ExportVerification needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let report = probe_flat_video(path, true)?
+    let report = probe_flat_video(path, false)?
     let video_opt: Option<QcStream> = .None
     let audio_opt: Option<QcStream> = .None
     for s in report.streams {
@@ -150,7 +158,8 @@ pub fn verify_exported_clip(path: str, expected_frames: u64, expected_width: u64
         if s.codec_type == "audio" && audio_opt is .None { audio_opt = .Some(s.clone()) }
     }
     let video = video_opt ?? fail fault("post-export verification failed: $path contains no video stream")
-    let actual_frames = std.num.parse_u64(video.nb_read_frames) ?? (std.num.parse_u64(video.nb_frames) ?? 0)
+    let scan = scan_export(path, allowed_repeats)?
+    let actual_frames = scan.count
     let fps = match parse_frame_rate(video.r_frame_rate) { .Some(r) => r.per_second(), .None => expected_fps }
     let vid_dur = std.num.parse_f64(video.duration) ?? (std.num.parse_f64(report.format.duration) ?? (actual_frames.to_f64() / fps.max(1.0)))
     let bps = std.num.parse_f64(video.bit_rate) ?? (std.num.parse_f64(report.format.bit_rate) ?? 0.0)
@@ -180,9 +189,8 @@ pub fn verify_exported_clip(path: str, expected_frames: u64, expected_width: u64
     if !expected_trc.is_empty() && !video.color_transfer.is_empty() && video.color_transfer != expected_trc {
         errors.push("colour transfer tag is `${video.color_transfer}`, expected `$expected_trc`")
     }
-    let (repeated_edge, unexpected_repeats, first_bad) = check_unexpected_repeated_frames(path, actual_frames, allowed_repeats)?
-    if unexpected_repeats > 0 {
-        errors.push("$unexpected_repeats unexpected repeated/near-identical frame(s) detected (first at frame ${first_bad ?? 0})")
+    if scan.unexpected > 0 {
+        errors.push("${scan.unexpected} unexpected repeated/near-identical frame(s) detected (first at frame ${scan.first_bad ?? 0})")
     }
     if !errors.is_empty() {
         fail fault("post-export verification failed for $path: ${std.text.join(errors, "; ")}")
@@ -203,8 +211,8 @@ pub fn verify_exported_clip(path: str, expected_frames: u64, expected_width: u64
         color_primaries: video.color_primaries
         color_transfer: video.color_transfer
         color_space: video.color_space
-        repeated_edge_frames: repeated_edge
-        unexpected_repeated_frames: unexpected_repeats
+        repeated_edge_frames: scan.repeated_edge
+        unexpected_repeated_frames: scan.unexpected
     }
 }
 

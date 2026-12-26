@@ -1,0 +1,27 @@
+namespace reframe360
+
+test "export verification counts a single frame and every frame of a freeze" {
+    let scan = ExportScan {}
+    scan.observe([], [8], [true])
+    assert scan.count == 1 && scan.unexpected == 0
+    scan.observe([8], [8], [true, true, true])
+    scan.observe([8], [8], [true, true, true])
+    assert scan.count == 3 && scan.unexpected == 0 && !scan.repeated_edge
+}
+
+test "repeat indices refer to decoded frames and the last edge follows EOF" {
+    let scan = ExportScan {}
+    scan.observe([], [10], [])
+    scan.observe([10], [50], [])
+    scan.observe([50], [50], [])
+    assert scan.first_bad is .Some(2) && scan.repeated_edge
+    scan.observe([50], [60], [])
+    assert !scan.repeated_edge
+    scan.observe([60], [60], [])
+    assert scan.count == 5 && scan.unexpected == 2 && scan.repeated_edge
+    let first = ExportScan {}
+    first.observe([], [10], [])
+    first.observe([10], [10], [])
+    first.observe([10], [50], [])
+    assert first.first_bad is .Some(1) && first.repeated_edge
+}
