@@ -16,3 +16,45 @@ test "a wrong argument name is answered with the valid fields" {
     let unknown_tool = why_refused("nonexistent_tool", "{}")
     assert unknown_tool.contains("recording_scan") && unknown_tool.contains("clip_frames")
 }
+
+test "MP4 export defaults to software and preview and export both accept NVENC" {
+    let standard = Tool.called("clip_export", "{\"shot\":\"a.json\",\"color_grade\":\"none\",\"output_path\":\"a.mp4\"}")?
+    assert standard is .ClipExport(a) && a.encoder is .Software && a.max_bitrate_mbps is .None
+    let export = Tool.called("clip_export", "{\"shot\":\"a.json\",\"color_grade\":\"none\",\"output_path\":\"a.mp4\",\"encoder\":\"nvenc\",\"max_bitrate_mbps\":120}")?
+    assert export is .ClipExport(b) && b.encoder is .Nvenc && b.max_bitrate_mbps is .Some(120)
+    let preview = Tool.called("shot_preview", "{\"shot\":\"a.json\",\"output_path\":\"b.mp4\",\"encoder\":\"nvenc\"}")?
+    assert preview is .ShotPreview(p) && p.encoder is .Nvenc
+    let said = why_refused("shot_preview", "{\"shot\":\"a.json\",\"encoder\":\"unknown\"}")
+    assert said.contains("nvenc") && said.contains("software")
+}
+
+test "H.264 keeps the software settings and scales NVENC to output size and frame rate" {
+    let software = Mp4Options {}.arguments(1920, 1080, 30.0, true)
+    assert std.text.join(software, " ") == "-c:v libx264 -preset fast -crf 18 -maxrate 21772800 -bufsize 43545600 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart -f mp4"
+    let nvenc = Mp4Options { encoder: .Nvenc }
+    let video = nvenc.arguments(3840, 2160, 30.0, false)
+    assert std.text.join(video, " ") == "-c:v h264_nvenc -preset p6 -tune hq -rc vbr -cq 18 -b:v 0 -maxrate 119439360 -pix_fmt yuv420p -movflags +faststart -f mp4"
+    for encoder in [H264Encoder.Software, H264Encoder.Nvenc] {
+        let custom = Mp4Options { encoder, max_bitrate_mbps: .Some(120) }
+        let args = std.text.join(custom.arguments(1920, 1080, 25.0, true), " ")
+        assert args.contains("-maxrate 120000000")
+        assert args.contains("-bufsize 240000000") == (encoder is .Software)
+    }
+}
+
+test "MP4 options reject other outputs and unsafe buffer sizes" {
+    for path in ["", "sheet.jpg", "master.mov"] {
+        Mp4Options {}.check(path)?
+        assert (try Mp4Options { encoder: .Nvenc }.check(path)) is .Err(_)
+        assert (try Mp4Options { max_bitrate_mbps: .Some(120) }.check(path)) is .Err(_)
+    }
+    for rate in [0u64, 1001] {
+        assert (try Mp4Options { max_bitrate_mbps: .Some(rate) }.check("a.mp4")) is .Err(_)
+    }
+}
+
+test "NVENC failures retain the actionable line even when FFmpeg adds a generic trailer" {
+    let said = encoder_error("[h264_nvenc] Driver does not support the required API\nNothing was written\n")
+    assert said.contains("Driver") && said.contains("--encoder software")
+    assert encoder_error("Opening output\nNo space left on device\n") == "No space left on device"
+}

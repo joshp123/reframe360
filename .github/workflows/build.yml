@@ -92,7 +92,7 @@ jobs:
           sudo apt-get install -y gcc-mingw-w64-x86-64-win32 nasm
           cp .github/windows-ffmpeg.sh .
           bash windows-ffmpeg.sh
-          tar -cf windows-media/ffmpeg-windows-source.tar windows-ffmpeg.sh ffmpeg-9.1.tar.xz x264.tar.gz
+          tar -cf windows-media/ffmpeg-windows-source.tar windows-ffmpeg.sh ffmpeg-9.1.tar.xz x264.tar.gz nv-codec-headers.tar.gz
       - uses: actions/upload-artifact@v7
         with:
           name: windows-media
@@ -120,6 +120,8 @@ jobs:
           & $exe --version
           $reply = '{"jsonrpc":"2.0","id":1,"method":"ping"}' | & $exe mcp | ConvertFrom-Json
           if ($reply.id -ne 1 -or $null -eq $reply.result) { throw 'MCP ping failed' }
+          $encoders = & '.\Windows tools\ffmpeg.exe' -hide_banner -encoders
+          if (-not ($encoders -match '\bh264_nvenc\b')) { throw 'Missing H.264 NVENC encoder' }
           & '.\Windows tools\ffmpeg.exe' -v error -f lavfi -i testsrc2=size=128x72:rate=25 -frames:v 5 -c:v libx264 'test clip.mp4'
           $clip = & $exe clip inspect 'test clip.mp4' | ConvertFrom-Json
           if ($clip.frame_count -ne 5) { throw 'clip inspect failed' }

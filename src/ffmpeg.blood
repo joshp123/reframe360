@@ -222,8 +222,55 @@ pub struct Labels {
 /// appears under its name only once it is complete.
 pub linear struct VideoWriter { priv ffmpeg: std.sys.PipeChild, priv unfinished: str, priv finished: str, priv has_stopped: bool }
 
-/// Without this, water and leaves take three times as much. The loss only shows in stills, side by side.
-priv const MOST_BITS_PER_PIXEL: f64 = 0.35
+/// Encoder settings belong to a single render, keeping shot files portable between machines.
+pub struct Mp4Options {
+    pub encoder: H264Encoder = .Software
+    pub max_bitrate_mbps: Option<u64> = .None
+}
+
+pub fn Mp4Options.check(options: Mp4Options, path: str) fails { Problem } {
+    if !path.ends_with(".mp4") && (options.encoder is .Nvenc || options.max_bitrate_mbps is .Some(_)) {
+        fail problem("NVENC and `max_bitrate_mbps` require an .mp4 output. Choose .mp4 or omit both options")
+    }
+    // FFmpeg stores x264's two-second VBV buffer size in a signed 32-bit integer.
+    if options.max_bitrate_mbps is .Some(mbps) && (mbps == 0 || mbps > 1000) {
+        fail problem("`max_bitrate_mbps` must be a whole number from 1 to 1000, or omit it to scale with resolution and frame rate")
+    }
+}
+
+pub fn H264Encoder.ffmpeg_name(encoder: H264Encoder) -> str {
+    match encoder { .Software => "libx264", .Nvenc => "h264_nvenc" }
+}
+
+pub fn Mp4Options.arguments(options: Mp4Options, width: u64, height: u64, fps: f64, audio: bool) -> Vec<str> {
+    let bits_per_pixel = match options.encoder { .Software => 0.35, .Nvenc => 0.48 }
+    let most_bits = match options.max_bitrate_mbps {
+        .Some(mbps) => mbps.to_f64() * 1.0e6,
+        .None => (width * height).to_f64() * fps * bits_per_pixel,
+    }
+    let args: Vec<str> = ["-c:v", options.encoder.ffmpeg_name()]
+    match options.encoder {
+        .Software => args.append_move(["-preset", "fast", "-crf", "18"]),
+        .Nvenc => args.append_move(["-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "18", "-b:v", "0"]),
+    }
+    args.append_move(["-maxrate", "${most_bits.to_u64()}"])
+    // In NVENC's constant-quality VBR mode FFmpeg keeps maxrate and clears bufsize.
+    if options.encoder is .Software { args.append_move(["-bufsize", "${(2.0 * most_bits).to_u64()}"]) }
+    args.append_move(["-pix_fmt", "yuv420p"])
+    if audio { args.append_move(["-c:a", "aac", "-b:a", "192k"]) }
+    args.append_move(["-movflags", "+faststart", "-f", "mp4"])
+    args
+}
+
+/// Keep the actual driver or encoder error ahead of FFmpeg's generic closing messages.
+pub fn encoder_error(stderr: str) -> str {
+    for line in stderr.lines() {
+        if line.contains("h264_nvenc") {
+            return "$line. Check FFmpeg for h264_nvenc and the NVIDIA driver and GPU, or retry with `--encoder software`"
+        }
+    }
+    last_line(stderr)
+}
 
 /// Builds an FFmpeg `atempo` filter chain for any positive playback speed (chaining `0.5` stages when `< 0.5`
 /// and `2.0` stages when `> 2.0` so pitch-preserving time-stretching stays within ffmpeg's valid bounds).
@@ -327,15 +374,10 @@ priv fn build_audio_filter(clip: Clip, resolved: ResolvedShot) -> str {
 
 /// `.mp4` is H.264 for sharing; `.mov` is 10-bit ProRes 422 HQ for editing and grading.
 /// Supports exact rational frame rates, speed-matched audio, and optional metadata stripping.
-pub fn VideoWriter.create_for_shot(path: str, width: u64, height: u64, labels: Labels, clip: Clip, resolved: ResolvedShot, with_sound: bool) -> VideoWriter needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let fps = resolved.frame_rate.per_second()
-    let most_bits = (width * height).to_f64() * fps * MOST_BITS_PER_PIXEL
+pub fn VideoWriter.create_for_shot(path: str, width: u64, height: u64, labels: Labels, mp4: Mp4Options, clip: Clip, resolved: ResolvedShot, with_sound: bool) -> VideoWriter needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let audio_present = with_sound && has_audio_stream(clip.path)
     let codec: Vec<str> = if path.ends_with(".mp4") {
-        let c: Vec<str> = ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-maxrate", "${most_bits.to_u64()}", "-bufsize", "${(2.0 * most_bits).to_u64()}", "-pix_fmt", "yuv420p"]
-        if audio_present { c.append_move(["-c:a", "aac", "-b:a", "192k"]) }
-        c.append_move(["-movflags", "+faststart", "-f", "mp4"])
-        c
+        mp4.arguments(width, height, resolved.frame_rate.per_second(), audio_present)
     } else if path.ends_with(".mov") {
         let c: Vec<str> = ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"]
         if audio_present { c.append_move(["-c:a", "pcm_s16le"]) }
@@ -374,9 +416,8 @@ pub fn VideoWriter.create_for_shot(path: str, width: u64, height: u64, labels: L
 
 /// `.mp4` is H.264 for sharing; `.mov` is 10-bit ProRes 422 HQ for editing and grading.
 pub fn VideoWriter.create(path: str, width: u64, height: u64, labels: Labels, clip: Clip, move_through: CameraPath, with_sound: bool, count: u64) -> VideoWriter needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
-    let most_bits = (width * height).to_f64() * clip.frame_rate.per_second() * MOST_BITS_PER_PIXEL
     let codec: Vec<str> = if path.ends_with(".mp4") {
-        ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-maxrate", "${most_bits.to_u64()}", "-bufsize", "${(2.0 * most_bits).to_u64()}", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4"]
+        Mp4Options {}.arguments(width, height, clip.frame_rate.per_second(), true)
     } else if path.ends_with(".mov") {
         ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le", "-movflags", "+write_colr", "-f", "mov"]
     } else {
@@ -418,7 +459,7 @@ pub fn VideoWriter.finish(move writer: VideoWriter) needs { std.sys.Process, std
     }
     if !(done.status is .Code(0)) {
         let _ = try std.sys.Fs.remove(unfinished)
-        fail problem("ffmpeg could not write $finished: ${last_line(done.stderr)}")
+        fail problem("ffmpeg could not write $finished: ${encoder_error(done.stderr)}")
     }
     put_in_place(unfinished, finished)?
 }
@@ -440,7 +481,7 @@ pub fn VideoWriter.discard(move writer: VideoWriter) -> Option<str> needs { std.
     let VideoWriter { ffmpeg, unfinished, finished: _, has_stopped } = move writer
     let reason: Option<str> = .None
     if has_stopped {
-        if (try std.sys.PipeChild.close(move ffmpeg)).ok() is .Some(done) { reason = .Some(last_line(done.stderr)) }
+        if (try std.sys.PipeChild.close(move ffmpeg)).ok() is .Some(done) { reason = .Some(encoder_error(done.stderr)) }
     } else {
         std.sys.PipeChild.abort(move ffmpeg)
     }

@@ -281,6 +281,10 @@ pub struct ShotPreview {
     pub output_path: Option<str> = .None
     /// Colour look for judging the preview: `rec709` (default), `none`, or a `.cube` LUT path.
     pub color_grade: str = "rec709"
+    /// MP4 H.264 encoder. Use `software` (default, libx264) or `nvenc` (requires NVIDIA hardware, driver and FFmpeg with h264_nvenc).
+    pub encoder: H264Encoder = .Software
+    /// MP4 video rate limit in Mbit/s (1..1000). Defaults to 0.35 bits per pixel per frame for software or 0.48 for NVENC. Short clips can exceed this rate.
+    pub max_bitrate_mbps: Option<u64> = .None
     /// Number of stills for a contact sheet preview (1..24, default 9).
     pub count: u64 = 9
     /// Exact output frame indices to show in a stills preview.
@@ -305,6 +309,10 @@ pub struct ClipExport {
     pub output_path: str
     /// Explicit colour pipeline: `none` (keep camera-native I-Log/HLG for grading), `rec709` (normal viewing colour), or a `.cube` LUT path.
     pub color_grade: str
+    /// MP4 H.264 encoder. Use `software` (default, libx264) or `nvenc` (requires NVIDIA hardware, driver and FFmpeg with h264_nvenc).
+    pub encoder: H264Encoder = .Software
+    /// MP4 video rate limit in Mbit/s (1..1000). Defaults to 0.35 bits per pixel per frame for software or 0.48 for NVENC. Short clips can exceed this rate.
+    pub max_bitrate_mbps: Option<u64> = .None
     /// Strip recording filename, filming date, timecode, and embedded shot JSON for public sharing while keeping colour tags intact.
     pub strip_metadata: bool = false
     /// Report a bug, UX friction, or missing feature. Leave out personal names, places, and dates.
@@ -351,6 +359,10 @@ pub struct ClipFrames {
 @derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
 @std.Json(rename_all: "lowercase")
 pub enum Sound { Clip, None }
+
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
+@std.Json(rename_all: "lowercase")
+pub enum H264Encoder { Software, Nvenc }
 
 /// A tool's answer: facts as JSON, and zero or more inline preview/frame JPEGs.
 pub struct Reply { pub facts: str, pub pictures: Vec<Vec<u8>> }
@@ -401,6 +413,7 @@ pub fn what_does_not_fit(bad: std.json.Bad, arguments: str, schema: str) -> str 
         "Ease" => "one of [\"smooth\", \"linear\"]",
         "Hold" => "one of [\"world\", \"camera_heading\", \"camera\"]",
         "Sound" => "one of [\"clip\", \"none\"]",
+        "H264Encoder" => "one of [\"software\", \"nvenc\"]",
         "Projection" => "one of [\"rectilinear\", \"panini\", \"fisheye\", \"stereographic\"]",
         "LensProfile" => "one of [\"auto\", \"bare\", \"nd\", \"guard\"]",
         "FollowAxes" => "one of [\"full\", \"yaw_only\", \"pitch_only\", \"vertical_plane\"]",
