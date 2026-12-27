@@ -56,9 +56,10 @@ pub fn VideoDecoder.backend(choice: VideoDecoder, use_videotoolbox: bool) -> str
 }
 
 priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, scanning: bool) -> std.sys.RawCommand needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let backend = clip.decoder.backend((clip.track_per_lens || scanning) && std.os.target() is .MacOs)
+    let on_video_hardware = (clip.track_per_lens || scanning) && std.os.target() is .MacOs
     let args: Vec<str> = [ffmpeg_path(), "-nostdin", "-v", "error", "-filter_complex_threads", "1"]
     // The hardware decodes one picture at a time. More threads would only each hold on to one, 14 for each lens.
+    let backend = clip.decoder.backend(on_video_hardware)
     if backend == "nvdec" {
         args.append_move(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-threads", "1"])
     } else if backend == "videotoolbox" {
