@@ -481,7 +481,9 @@ pub fn VideoWriter.discard(move writer: VideoWriter) -> Option<str> needs { std.
     let VideoWriter { ffmpeg, unfinished, finished: _, has_stopped } = move writer
     let reason: Option<str> = .None
     if has_stopped {
-        if (try std.sys.PipeChild.close(move ffmpeg)).ok() is .Some(done) { reason = .Some(encoder_error(done.stderr)) }
+        if (try std.sys.PipeChild.close(move ffmpeg)).ok() is .Some(done) && !done.stderr.trim().is_empty() {
+            reason = .Some(encoder_error(done.stderr))
+        }
     } else {
         std.sys.PipeChild.abort(move ffmpeg)
     }
