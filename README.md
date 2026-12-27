@@ -56,6 +56,21 @@ reframe360 clip frames master.mov --around-second 1.5 --radius-frames 12 -o veri
 
 Unix piping works cleanly (`reframe360 shot init clip.insv | reframe360 shot validate -`): structured JSON goes to stdout, progress and errors go to stderr, and exit codes distinguish success (`0`), runtime errors (`1`), and validation/usage errors (`2`).
 
+### H.264 encoding for MP4
+
+`clip export` and `shot preview` use software encoding (libx264, fast preset, CRF 18) by default. To offload H.264 encoding to an NVIDIA GPU, choose NVENC for that render. The shot file stays portable. Stitching, stabilisation, grading and MOV/ProRes output are unchanged.
+
+```sh
+reframe360 shot preview shot.json -o preview.mp4 --encoder nvenc
+reframe360 clip export shot.json -o viewing.mp4 --color-grade rec709 --encoder nvenc --max-bitrate-mbps 120
+```
+
+NVENC uses the P6 preset, high-quality tuning and variable bitrate with target quality 18. Both encoders output 8-bit 4:2:0 video. The default rate limit scales with output dimensions and frame rate (0.35 bits per pixel per frame for software, 0.48 for NVENC). At 3840 × 2160 and 30 fps this gives about 87 and 119 Mbit/s respectively. Override it with `--max-bitrate-mbps` (1–1000). The encoder can use short bursts above this rate, so a short clip may average more.
+
+MCP accepts `encoder` (`software` or `nvenc`) and `max_bitrate_mbps` on both tools. Video results and embedded clip metadata identify the FFmpeg encoder used.
+
+NVENC requires a compatible NVIDIA GPU, driver and FFmpeg build. Check for `h264_nvenc` in `ffmpeg -hide_banner -encoders`. You can set `FFMPEG` to an alternative executable, including with the Nix package. If NVENC cannot start, the render fails with a diagnostic. Retry with `--encoder software` to use the CPU.
+
 ### `shot.json` schema
 
 `shot init` writes a starter `shot.json` whose independent curves are keyed by output frame index (`{"frame": 0, "value": ..., "ease": "smooth"|"linear"}`):
@@ -71,7 +86,7 @@ Unix piping works cleanly (`reframe360 shot init clip.insv | reframe360 shot val
 
 Download the [Windows ZIP](https://github.com/joshp123/reframe360/releases/latest/download/reframe360-windows-x86_64.zip) and extract it. Keep `reframe360.exe`, `ffmpeg.exe` and `ffprobe.exe` together. No build tools or WSL are needed. For MCP, set the command to the full path of `reframe360.exe` and the arguments to `["mcp"]`.
 
-The ZIP covers scouting, reframing, preview, export and clip inspection. The default tracker and slow-motion interpolator require macOS. See [optional backends](#optional-backends-swappable) for overrides. The [FFmpeg and x264 sources and build script](https://github.com/joshp123/reframe360/releases/latest/download/ffmpeg-windows-source.tar) accompany each Windows release.
+The ZIP covers scouting, reframing, preview, export and clip inspection. The default tracker and slow-motion interpolator require macOS. See [optional backends](#optional-backends-swappable) for overrides. The [FFmpeg sources and build script](https://github.com/joshp123/reframe360/releases/latest/download/ffmpeg-windows-source.tar) accompany each Windows release. The Windows build enables both libx264 and h264_nvenc. Only NVENC requires an NVIDIA GPU.
 
 ### With Nix (Apple Silicon and Linux)
 

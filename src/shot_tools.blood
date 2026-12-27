@@ -526,6 +526,8 @@ pub fn shot_validate(asked: ShotValidate) -> Reply needs { std.sys.Fs, std.sys.P
 @derive(std.Json)
 priv struct ShotPreviewFacts {
     is_preview: bool
+    @std.Json(omit_empty: true)
+    encoder: str = ""
     source_quality: str
     output_path: Option<str>
     rendered_from: str
@@ -565,6 +567,8 @@ pub fn portable_name(path: str) -> str {
 /// `shot preview`: renders either a stills contact sheet (default / `.jpg`) or a fast proxy preview video (`.mp4`/`.mov`),
 /// always using the exact same `ResolvedShot` as `clip export` and explicitly stamping `is_preview: true`.
 pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let mp4 = Mp4Options { encoder: asked.encoder, max_bitrate_mbps: asked.max_bitrate_mbps }
+    mp4.check(asked.output_path.clone() ?? "")?
     let spec = load_shot_spec(asked.shot)?
     if asked.output_path is .Some(out) {
         check_output_not_input(out, shot_referenced_inputs(asked.shot, spec, asked.color_grade))?
@@ -587,6 +591,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
     }
     if is_video {
         let out_path = asked.output_path.clone().get() ?? ""
+        let encoder = if out_path.ends_with(".mov") { "prores_ks" } else { asked.encoder.ffmpeg_name() }
         let (pw, ph) = preview_size(resolved.spec.width, resolved.spec.height)
         let colour = FinishedColour.of(shot.clip.colour, grading)
         let embedded_preview = portable_shot(resolved.spec, resolved.spec.recording)
@@ -596,6 +601,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
             recording: embedded_preview.recording.clone()
             filmed_at: ""
             codec: if out_path.ends_with(".mov") { "prores" } else { "h264" }
+            encoder: encoder.clone()
             seconds: hundredths(resolved.output_time_s((end_f - start_f).to_f64()))
             width: pw
             height: ph
@@ -611,9 +617,10 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
             timecode: .None
             comment: .Some(std.json.encode(note))
         }
-        let (interp_count, vfi_warning) = shot.render_resolved(resolved, start_f, end_f, pw, ph, out_path, labels, resolved.spec.sound is .Clip, { done => report(done, end_f - start_f) })?
+        let (interp_count, vfi_warning) = shot.render_resolved(resolved, start_f, end_f, pw, ph, out_path, labels, mp4, resolved.spec.sound is .Clip, { done => report(done, end_f - start_f) })?
         let facts = ShotPreviewFacts {
             is_preview: true
+            encoder
             source_quality: if source.ends_with(".lrv") { "proxy" } else { "original" }
             output_path: .Some(out_path)
             rendered_from: source
@@ -679,6 +686,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
 @derive(std.Json)
 priv struct ClipExportFacts {
     output_path: str
+    encoder: str
     colour: str
     rendered_from: str
     metadata_stripped: bool
@@ -696,6 +704,9 @@ priv struct ClipExportFacts {
 /// `clip export`: full-quality 8K render of a `ShotSpec` with explicit colour grade, optional metadata stripping,
 /// speed-matched audio, 16-bit slow-mo VFI, and mandatory post-export verification.
 pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let mp4 = Mp4Options { encoder: asked.encoder, max_bitrate_mbps: asked.max_bitrate_mbps }
+    mp4.check(asked.output_path)?
+    let encoder = if asked.output_path.ends_with(".mov") { "prores_ks" } else { asked.encoder.ffmpeg_name() }
     let spec = load_shot_spec(asked.shot)?
     check_output_not_input(asked.output_path, shot_referenced_inputs(asked.shot, spec, asked.color_grade))?
     let grading = Grading.named(asked.color_grade)?
@@ -722,6 +733,7 @@ pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs
             recording: embedded_spec.recording.clone()
             filmed_at: filmed_at.clone()
             codec: if asked.output_path.ends_with(".mov") { "prores" } else { "h264" }
+            encoder: encoder.clone()
             seconds: hundredths(resolved.duration_s())
             width: resolved.spec.width
             height: resolved.spec.height
@@ -748,7 +760,7 @@ pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs
     // so a failed verification never destroys an existing good master.
     let ext = if asked.output_path.ends_with(".mov") { ".mov" } else if asked.output_path.ends_with(".mp4") { ".mp4" } else { "" }
     let staged_path = if ext.is_empty() { asked.output_path.clone() } else { "${asked.output_path}.staging_${std.os.current_pid()}$ext" }
-    let (interp_count, vfi_warning) = shot.render_resolved(resolved, 0, n, resolved.spec.width, resolved.spec.height, staged_path, labels, with_sound, { done => report(done, n) })?
+    let (interp_count, vfi_warning) = shot.render_resolved(resolved, 0, n, resolved.spec.width, resolved.spec.height, staged_path, labels, mp4, with_sound, { done => report(done, n) })?
 
     let expected_trc = match grading {
         .Rec709 | .Look { .. } => "bt709",
@@ -792,6 +804,7 @@ pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs
 
     let facts = ClipExportFacts {
         output_path: asked.output_path.clone()
+        encoder
         colour: colour.said
         rendered_from: rendered_from.clone()
         metadata_stripped: asked.strip_metadata

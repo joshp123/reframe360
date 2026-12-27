@@ -12,6 +12,9 @@ pub struct ClipNote {
     pub filmed_at: str
     /// `prores` or `h264`.
     pub codec: str
+    /// FFmpeg encoder used for the render, absent on older clips.
+    @std.Json(omit_empty: true)
+    pub encoder: str = ""
     pub seconds: f64
     pub width: u64
     pub height: u64
