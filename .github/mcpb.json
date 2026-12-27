@@ -1,0 +1,28 @@
+{
+  "manifest_version": "0.3",
+  "name": "reframe360",
+  "display_name": "reframe360",
+  "description": "Lets an AI agent edit Insta360 360 video without Insta360 Studio. MCP server and CLI.",
+  "long_description": "Inspects raw Insta360 recordings (.insv and .lrv), tracks subjects across the 360 sphere, authors editable shot.json camera moves with FlowState horizon levelling and virtual shutter motion blur, and exports verified 10-bit ProRes or H.264 clips. Tested with Insta360 X4, X4 Air, X5, and X6. Runs locally.",
+  "author": {
+    "name": "Josh Palmer",
+    "url": "https://github.com/joshp123"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/joshp123/reframe360"
+  },
+  "homepage": "https://jjpcodes.com/agents/reframe360/",
+  "documentation": "https://github.com/joshp123/reframe360#readme",
+  "support": "https://github.com/joshp123/reframe360/issues",
+  "license": "MIT",
+  "keywords": [
+    "insta360",
+    "360 video",
+    "reframe",
+    "video editing",
+    "stabilisation",
+    "insv",
+    "ffmpeg"
+  ]
+}

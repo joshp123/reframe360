@@ -3,8 +3,11 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -26,11 +29,14 @@ jobs:
       # The oldest macOS that Blood can build for.
       MACOSX_DEPLOYMENT_TARGET: "14.4"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Blood
         run: |
           version=$(awk -F'"' '/^[[:space:]]*toolchain:/ {print $2}' package.blood)
-          curl -fsSLO "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
+          curl -fsSL --retry 3 -o install.sh "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  install.sh" | shasum -a 256 -c -
           sh install.sh --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
@@ -40,33 +46,38 @@ jobs:
       - name: Pack
         run: |
           ./reframe360 --version
+          python3 -I .github/mcpb.py "${{ matrix.name }}" .
           tar -czf reframe360-${{ matrix.name }}.tar.gz reframe360 LICENSE
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reframe360-${{ matrix.name }}
-          path: reframe360-${{ matrix.name }}.tar.gz
+          path: |
+            reframe360-${{ matrix.name }}.tar.gz
+            reframe360-${{ matrix.name }}.mcpb
 
   windows:
     runs-on: windows-2025
-    permissions:
-      contents: read
     env:
       BLOOD_CPU: x86-64
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Blood
         run: |
           $version = (Select-String -Path package.blood -Pattern 'toolchain: "([^"]+)"').Matches.Groups[1].Value
-          curl.exe -fsSLo install.ps1 "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1"
+          $PSNativeCommandUseErrorActionPreference = $true
+          curl.exe -fsSL --retry 3 -o install.ps1 "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1"
+          if ((Get-FileHash install.ps1 -Algorithm SHA256).Hash -ne 'd9d321a1b85fa34f6dd2ba8ebcf2ab4229d657381c043e84cebd7d6b281574df') {
+            throw 'Blood installer checksum mismatch'
+          }
           pwsh -File .\install.ps1 -Version $version -InstallRoot "$env:RUNNER_TEMP\Blood" -NoPathUpdate
           "$env:RUNNER_TEMP\Blood\bin" >> $env:GITHUB_PATH
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: blood build --lto thin -o reframe360.exe
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-cli
           path: |
@@ -75,13 +86,11 @@ jobs:
 
   windows-media:
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@v5
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         id: media
         with:
           path: windows-media
@@ -93,7 +102,7 @@ jobs:
           cp .github/windows-ffmpeg.sh .
           bash windows-ffmpeg.sh
           tar -cf windows-media/ffmpeg-windows-source.tar windows-ffmpeg.sh ffmpeg-9.1.tar.xz x264.tar.gz nv-codec-headers.tar.gz
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-media
           path: windows-media/
@@ -101,10 +110,11 @@ jobs:
   windows-package:
     needs: [windows, windows-media]
     runs-on: windows-2025
-    permissions:
-      contents: read
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: windows-*
           merge-multiple: true
@@ -127,11 +137,13 @@ jobs:
           if ($clip.frame_count -ne 5) { throw 'clip inspect failed' }
           & $exe clip frames 'test clip.mp4' -o '.\test frames\sample'
           if ((Get-ChildItem 'test frames\sample\*.jpg').Count -ne 5) { throw 'clip frames failed' }
-      - uses: actions/upload-artifact@v7
+      - run: python -I .github/mcpb.py windows-x86_64 'Windows tools'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reframe360-windows-x86_64
           path: |
             reframe360-windows-x86_64.zip
+            reframe360-windows-x86_64.mcpb
             ffmpeg-windows-source.tar
 
   nix:
@@ -141,22 +153,106 @@ jobs:
         runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v32
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - run: nix build
       - run: ./result/bin/reframe360 --version
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: >-
+      github.repository == 'joshp123/reframe360' && github.event_name == 'push' &&
+      github.ref_type == 'tag' && github.ref_protected && github.event.created &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     needs: [build, nix, windows-package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    outputs:
+      hashes: ${{ steps.bundles.outputs.hashes }}
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: reframe360-*
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *.tar.gz reframe360-windows-x86_64.zip ffmpeg-windows-source.tar
+      - name: Record bundle checksums before uploading
+        id: bundles
+        shell: bash
+        run: |
+          hashes=$(sha256sum reframe360-{macos-arm64,macos-x86_64,linux-x86_64,linux-arm64,windows-x86_64}.mcpb |
+            jq -Rnc '[inputs | split("  ") | {key: .[1], value: .[0]}] | from_entries')
+          echo "hashes=$hashes" >> "$GITHUB_OUTPUT"
+      - name: Publish the tested downloads
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --generate-notes reframe360-*.tar.gz \
+            reframe360-windows-x86_64.zip ffmpeg-windows-source.tar reframe360-*.mcpb
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # This environment accepts release tags only. Never check out the repo, run a
+  # release binary or load a build-supplied script in the job with the domain key.
+  registry:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    environment: mcp-registry-publish
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Verify the pinned MCP publisher
+        run: |
+          curl -fsSL --retry 3 -o publisher.tar.gz https://github.com/modelcontextprotocol/registry/releases/download/v1.8.44/mcp-publisher_linux_amd64.tar.gz
+          echo "960236525986bbca8621766bee374a4c10c991293656c4350490ec87633acc0d  publisher.tar.gz" | sha256sum --check
+          tar -xzf publisher.tar.gz mcp-publisher
+      - name: Verify the public downloads and prepare the registry entry
+        env:
+          HASHES: ${{ needs.release.outputs.hashes }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import hashlib, json, os, re, urllib.request
+
+          tag = os.environ["RELEASE_TAG"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              raise SystemExit("Expected a release tag")
+          repo = "https://github.com/joshp123/reframe360"
+          hashes = json.loads(os.environ["HASHES"])
+          packages = []
+          for target in ("macos-arm64", "macos-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"):
+              name = f"reframe360-{target}.mcpb"
+              url = f"{repo}/releases/download/{tag}/{name}"
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  digest = hashlib.file_digest(response, "sha256").hexdigest()
+              if digest != hashes[name]:
+                  raise SystemExit(f"Published download differs from the build: {name}")
+              packages.append({"registryType": "mcpb", "identifier": url,
+                               "fileSha256": digest, "transport": {"type": "stdio"}})
+          with open("server.json", "w") as out:
+              json.dump({
+                  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+                  "name": "com.jjpcodes/reframe360",
+                  "description": "Edit raw Insta360 360 video with AI agents: scout, track, stabilise, reframe and export clips.",
+                  "title": "reframe360",
+                  "repository": {"url": repo, "source": "github"},
+                  "version": tag[1:],
+                  "websiteUrl": "https://jjpcodes.com/agents/reframe360/",
+                  "packages": packages,
+              }, out)
+          PYTHON
+          ./mcp-publisher validate server.json
+      - name: Publish to the official MCP Registry
+        env:
+          MCP_PRIVATE_KEY: ${{ secrets.MCP_PRIVATE_KEY }}
+        run: |
+          export HOME="$RUNNER_TEMP/registry"
+          ./mcp-publisher login http --domain jjpcodes.com > /dev/null
+          unset MCP_PRIVATE_KEY
+          trap './mcp-publisher logout' EXIT
+          ./mcp-publisher publish --skip-existing server.json
+      - name: Check the active listing and all five package hashes
+        shell: bash
+        run: |
+          curl -fsS --retry 3 "https://registry.modelcontextprotocol.io/v0.1/servers/com.jjpcodes%2Freframe360/versions/latest" |
+            jq -e --slurpfile expected server.json '.server == $expected[0] and ._meta["io.modelcontextprotocol.registry/official"].status == "active"'
