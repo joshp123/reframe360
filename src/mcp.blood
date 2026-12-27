@@ -121,8 +121,13 @@ priv fn call_tool(id: jsonrpc.Id, call: ToolCall, mut received: std.bytes.Bytes)
     let answered = try {
         let tool = Tool.called(call.name, call.arguments)?
         reject_mcp_stdin(tool)?
+        let last_progress: Option<u64> = .None
         tool.run({ done, total =>
-            report_progress(call.meta.progress_token, done, total)
+            // A blocked writer can poll for cancellation without completing another frame.
+            if last_progress != .Some(done) {
+                report_progress(call.meta.progress_token, done, total)
+                last_progress = .Some(done)
+            }
             is_awaited(id, mut received)
         })?
     }

@@ -411,10 +411,35 @@ pub fn VideoWriter.add(mut writer: VideoWriter, rgb48: [u8]) needs { std.sys.Pro
     }
 }
 
+pub const WRITER_POLL_NS: u64 = 250_000_000
+
+pub fn VideoWriter.pid(writer: VideoWriter) -> u32 { std.sys.PipeChild.pid(writer.ffmpeg) }
+
+/// Give FFmpeg EOF and drain it while it finalises the container. Large MP4
+/// fast-start moves may take a long time, so keep accepting cancellation.
+pub fn VideoWriter.await_output(mut writer: VideoWriter, done: u64, report: u64 -> bool) needs { std.sys.Process } fails { Problem } {
+    std.sys.PipeChild.close_stdin(mut writer.ffmpeg)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.PipeChild.read_within(mut writer.ffmpeg, mut out, WRITER_POLL_NS) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                if !report(done) { fail problem("the render was stopped, because nobody is waiting for it any more") }
+                continue
+            },
+            std.sys.IoError { kind, .. } => fail problem("could not wait for ffmpeg to finish ($kind). Check the encoder and output disk"),
+        }
+        if n == 0 { break }
+        out.clear()
+    }
+}
+
 pub fn VideoWriter.finish(move writer: VideoWriter) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     let VideoWriter { ffmpeg, unfinished, finished, has_stopped: _ } = move writer
     let done = std.sys.PipeChild.close(move ffmpeg) catch {
-        std.sys.IoError { kind, .. } => fail problem("ffmpeg did not finish: $kind"),
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove(unfinished)
+            fail problem("ffmpeg did not finish: $kind")
+        },
     }
     if !(done.status is .Code(0)) {
         let _ = try std.sys.Fs.remove(unfinished)
@@ -440,7 +465,7 @@ pub fn VideoWriter.discard(move writer: VideoWriter) -> Option<str> needs { std.
     let VideoWriter { ffmpeg, unfinished, finished: _, has_stopped } = move writer
     let reason: Option<str> = .None
     if has_stopped {
-        if (try std.sys.PipeChild.close(move ffmpeg)).ok() is .Some(done) { reason = .Some(last_line(done.stderr)) }
+        if (try std.sys.PipeChild.close(move ffmpeg)).ok() is .Some(done) && !done.stderr.trim().is_empty() { reason = .Some(last_line(done.stderr)) }
     } else {
         std.sys.PipeChild.abort(move ffmpeg)
     }
