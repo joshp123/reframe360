@@ -1,0 +1,149 @@
+/// GoPro MAX camera originals. The file already contains a stitched equi-angular cube.
+/// Keep its two strips intact all the way to the view sampler, including their overlap.
+namespace reframe360
+
+@derive(std.Json)
+priv struct MaxProbe {
+    streams: Vec<MaxStream> = []
+    format: ProbeFormat = ProbeFormat {}
+}
+
+@derive(std.Json)
+priv struct MaxStream {
+    index: u64 = 0
+    codec_type: str = ""
+    codec_name: str = ""
+    codec_tag_string: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    pix_fmt: str = ""
+    color_space: str = ""
+    color_transfer: str = ""
+    color_range: str = ""
+    start_pts: i64 = -1
+    duration_ts: u64 = 0
+    nb_frames: str = ""
+    r_frame_rate: str = ""
+    avg_frame_rate: str = ""
+    time_base: str = ""
+    tags: MaxTags = MaxTags {}
+    side_data_list: Vec<MaxSideData> = []
+}
+
+@derive(std.Json)
+priv struct MaxTags { handler_name: str = "" }
+
+@derive(Copy, std.Json)
+priv struct MaxSideData { rotation: f64 = 0.0 }
+
+priv struct MaxInput {
+    frames: u64
+    rate: FrameRate
+    gpmd: u64
+    creation_time: str
+    limited: bool
+}
+
+priv fn max_strip(s: MaxStream) -> bool {
+    s.width == 4096 && s.height == 1344 && s.codec_name == "hevc" && s.tags.handler_name.contains("GoPro")
+        && (s.pix_fmt == "yuvj420p" || s.pix_fmt == "yuv420p")
+        && s.color_space == "bt709" && s.color_transfer == "bt709" && (s.color_range == "pc" || s.color_range == "tv")
+        && !s.side_data_list.any({ d => d.rotation != 0.0 })
+}
+
+priv fn max_frames(s: MaxStream, rate: FrameRate) -> u64 fails { Problem } {
+    let count = std.num.parse_u64(s.nb_frames) ?? 0
+    let clock = parse_frame_rate(s.time_base) ?? fail problem("GoPro MAX video track has no time base")
+    let duration = s.duration_ts.to_f64() * clock.per_second()
+    if s.start_pts != 0 || count == 0 || s.avg_frame_rate != s.r_frame_rate
+        || (duration * rate.per_second() - count.to_f64()).abs() > 0.001 {
+        fail problem("GoPro MAX needs constant-rate video tracks with a common zero start. Use the original .360 file")
+    }
+    count
+}
+
+priv fn max_layout(info: MaxProbe) -> MaxInput fails { Problem } {
+    let videos = [i for i in 0..info.streams.len() if info.streams[i].codec_type == "video"]
+    let data = [i for i in 0..info.streams.len() if info.streams[i].codec_tag_string == "gpmd" && info.streams[i].codec_type == "data"]
+    if videos.len() != 2 || data.len() != 1 {
+        fail problem("GoPro MAX needs two HEVC tracks and one GPMF (gpmd) track. Use the original 5.6K .360 file")
+    }
+    let telemetry = info.streams[data[0]]
+    if telemetry.start_pts != 0 {
+        fail problem("GoPro MAX metadata must start with the video. Use the original untrimmed .360 file")
+    }
+    let a = info.streams[videos[0]]
+    let b = info.streams[videos[1]]
+    if !max_strip(a) || !max_strip(b) || a.r_frame_rate != b.r_frame_rate || a.color_range != b.color_range || a.pix_fmt != b.pix_fmt {
+        fail problem("Expected matching unrotated GoPro MAX 5.6K HEVC strips (4096x1344, SDR BT.709) in the .360 file")
+    }
+    let rate = parse_frame_rate(a.r_frame_rate) ?? fail problem("GoPro MAX has no usable frame rate")
+    if rate.per_second() < 23.976 || rate.per_second() > 30.0 {
+        fail problem("Expected a 5.6K GoPro MAX recording at 23.976 to 30 fps")
+    }
+    let first = max_frames(a, rate)?
+    let second = max_frames(b, rate)?
+    let frames = std.num.min(first, second)
+    // The top strip can end one frame later. Never repeat the other face to fill that tail.
+    if std.num.max(first, second) - frames > 1 {
+        fail problem("GoPro MAX tracks have lost frame alignment. Check the original .360 file")
+    }
+    MaxInput { frames, rate, gpmd: telemetry.index, creation_time: info.format.tags.creation_time.clone(), limited: a.color_range == "tv" }
+}
+
+priv fn probe_max(path: str) -> MaxInput needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let probe = run_tool(ffprobe_path(), [
+        "-v", "error", "-of", "json", "-show_entries",
+        "stream=index,codec_type,codec_name,codec_tag_string,width,height,pix_fmt,color_space,color_transfer,color_range,start_pts,duration_ts,nb_frames,r_frame_rate,avg_frame_rate,time_base:stream_tags=handler_name:stream_side_data=rotation:format_tags=creation_time",
+        path.clone(),
+    ])?
+    let info: MaxProbe = std.json.decode(probe.results) catch {
+        std.json.Bad { .. } => fail fault("ffprobe gave no readable GoPro MAX stream information about $path"),
+    }
+    max_layout(info)?
+}
+
+priv fn max_overview(info: MaxInput) -> Overview {
+    let stamp = info.creation_time.clone()
+    let recorded_at = if stamp.len() >= 19 && (try std.time.parse_rfc3339(stamp)).ok() is .Some(_) {
+        stamp[..19].clone().replace("T", " ")
+    } else { "" }
+    Overview {
+        camera: "GoPro MAX", colour_mode: "Rec.709", recorded_at,
+        seconds: (info.frames.to_f64() / info.rate.per_second()).round().to_u64(), thumbnail: .None
+    }
+}
+
+priv fn max_telemetry(path: str, info: MaxInput) -> MaxTelemetry needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    // Limit capture even if a damaged or mislabelled data track has a huge declared size.
+    let tool = ffmpeg_path()
+    let cmd = raw_command([tool.clone(), "-nostdin", "-v", "error", "-xerror", "-i", path.clone(), "-map",
+        "0:${info.gpmd}", "-c", "copy", "-fs", "67108864", "-f", "data", "-"])
+    let outputs = std.sys.run_bytes_batch([cmd], 1) catch {
+        std.sys.IoError { kind, .. } => fail could_not_start(tool, kind),
+    }
+    if outputs.is_empty() || !(outputs[0].status is .Code(0)) || outputs[0].stdout.len() >= 67_108_864 {
+        fail problem("Cannot read the GoPro MAX GPMF data. Check the original .360 file and its metadata track")
+    }
+    parse_max_gpmf(outputs[0].stdout, info.frames, info.rate.per_second())?
+}
+
+priv fn open_max(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    let info = probe_max(path)?
+    let overview = max_overview(info)
+    let t = max_telemetry(path, info)?
+    let times = [i.to_f64() / info.rate.per_second() for i in 0..info.frames]
+    let attitude = max_attitude(t)?
+    // The EAC strips have no sensor row mapping. Use one exposure pose for all six faces.
+    let recording = Recording {
+        camera: overview.camera, colour_mode: overview.colour_mode, recorded_at: overview.recorded_at,
+        calibration: [[], []], window_side: 0.0, cover_scale: 1.0, front_track: 0, readout_seconds: 0.0,
+        motion: t.motion, frame_times: [times.clone(), times], frame_exposures: [t.shutters.clone(), t.shutters],
+        max_attitude: .Some(attitude)
+    }
+    Clip {
+        path: path.clone(), recording, frame_rate: info.rate, frame_count: info.frames, lens_px: 1344,
+        track_per_lens: true, is_limited_bt709: info.limited, is_10_bit: false, colour: .Rec709,
+        began: (try std.time.parse_rfc3339(info.creation_time)).ok()
+    }
+}

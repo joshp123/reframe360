@@ -100,7 +100,7 @@ priv fn run_tracker(clip: Clip, track_ref: OrientationTrack, name: str, referenc
         let lens_px = clip.decode_size(view.pixels_per_degree())
         let frames: Vec<u64> = [f for f in start_frame..=end_frame]
         let grade: Option<Grade> = if clip.colour is .ILog { .Some(Grade.i_log()) } else { .None }
-        let stitcher = Stitcher.new(clip.lenses(lens_px))
+        let stitcher = clip.stitcher(lens_px, .Auto)
         let light = Light.dark(eq_w, eq_h)
         let rgb = blank_picture(eq_w, eq_h)
         let raw_frame = std.bytes.Bytes.new()

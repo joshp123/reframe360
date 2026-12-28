@@ -1,0 +1,119 @@
+namespace reframe360
+
+priv fn max_test_strip(index: u64) -> MaxStream {
+    MaxStream {
+        index, codec_type: "video", codec_name: "hevc", width: 4096, height: 1344,
+        pix_fmt: "yuvj420p", color_space: "bt709", color_transfer: "bt709", color_range: "pc",
+        start_pts: 0, nb_frames: "30", r_frame_rate: "30000/1001", avg_frame_rate: "30000/1001",
+        time_base: "1/30000", duration_ts: 30030, tags: MaxTags { handler_name: "GoPro H.265" }
+    }
+}
+
+test "MAX uses the shorter track, preserves rational fps and finds gpmd by type" {
+    let a = max_test_strip(0)
+    let b = max_test_strip(5)
+    let data = MaxStream { index: 3, codec_type: "data", codec_tag_string: "gpmd", start_pts: 0 }
+    a.nb_frames = "31"
+    a.duration_ts = 31031
+    let info = max_layout(MaxProbe { streams: [a, data, b] })?
+    assert info.frames == 30 && info.gpmd == 3 && !info.limited
+    assert info.rate.frames == 30000 && info.rate.seconds == 1001
+    assert is_recording("GS000001.360")
+    assert recording_identity("GS.1.360") != recording_identity("GS.2.360")
+}
+
+test "MAX rejects incomplete, rotated, shifted and mismatched strips" {
+    let data = MaxStream { index: 2, codec_type: "data", codec_tag_string: "gpmd", start_pts: 0 }
+    let a = max_test_strip(0)
+    let b = max_test_strip(1)
+    assert (try max_layout(MaxProbe { streams: [a.clone(), b.clone()] })) is .Err(_)
+    assert (try max_layout(MaxProbe { streams: [a.clone(), data.clone()] })) is .Err(_)
+    data.start_pts = 1
+    assert (try max_layout(MaxProbe { streams: [a.clone(), b.clone(), data.clone()] })) is .Err(_)
+    data.start_pts = 0
+    b.start_pts = 1001
+    assert (try max_layout(MaxProbe { streams: [a.clone(), b.clone(), data.clone()] })) is .Err(_)
+    b.start_pts = 0
+    b.side_data_list = [MaxSideData { rotation: -90.0 }]
+    assert (try max_layout(MaxProbe { streams: [a.clone(), b.clone(), data.clone()] })) is .Err(_)
+    b.side_data_list = []
+    b.width = 2048
+    assert (try max_layout(MaxProbe { streams: [a.clone(), b.clone(), data.clone()] })) is .Err(_)
+    b.width = 4096
+    b.nb_frames = "28"
+    assert (try max_layout(MaxProbe { streams: [a.clone(), b.clone(), data.clone()] })) is .Err(_)
+    b.duration_ts = 28028
+    assert (try max_layout(MaxProbe { streams: [a.clone(), b.clone(), data.clone()] })) is .Err(_)
+}
+
+/// Generate body-fixed frame attitudes and intentionally alternate equivalent quaternion signs.
+priv fn max_test_poses(truth: [Quat]) -> Recording fails { Problem } {
+    let cori: Vec<Quat> = []
+    let motion: Vec<MotionSample> = []
+    let times = [i.to_f64() / 30.0 for i in 0..truth.len()]
+    for i in 0..truth.len() {
+        let q = truth[i].inverse()
+        cori.push(if i % 2 == 0 { q } else { Quat { w: -q.w, x: -q.x, y: -q.y, z: -q.z } })
+        motion.push(MotionSample { time: times[i], force: q.apply(UP), turn_rate: ZERO })
+    }
+    let t = MaxTelemetry {
+        cori, iori: [NO_ROTATION for _ in times], gravity: [sample.force.scaled(-1.0) for sample in motion],
+        shutters: [], motion: []
+    }
+    Recording {
+        camera: "GoPro MAX", recorded_at: "", colour_mode: "Rec.709", calibration: [[], []], window_side: 0.0,
+        cover_scale: 1.0, front_track: 0, readout_seconds: 0.0, motion, frame_times: [times.clone(), times],
+        frame_exposures: [[], []], max_attitude: .Some(max_attitude(t)?)
+    }
+}
+
+test "MAX world lock survives a full turn, both poles and an inverted camera" {
+    let truth: Vec<Quat> = []
+    for i in 0..=120 {
+        let yaw = radians(i.to_f64() * 6.0)
+        let pitch = radians(i.to_f64() * 3.0)
+        truth.push(Quat.about_y(yaw).after(Quat.about_x(pitch)).after(Quat.about_z(yaw * 0.25)))
+    }
+    let recording = max_test_poses(truth)?
+    let world = OrientationTrack.solve(recording, .World, 1.2)
+    let camera = OrientationTrack.solve(recording, .Camera, 1.2)
+    for i in 0..truth.len() {
+        let time = recording.frame_times[0][i]
+        let pose = world.at(time)
+        for axis in [FORWARD, UP] {
+            let seen = truth[i].inverse().apply(axis)
+            assert angle_between(pose.apply(seen), axis) < 1.0e-6
+            assert angle_between(camera.at(time).apply(seen), seen) < 1.0e-6
+        }
+        if i > 0 {
+            let halfway = world.at(time - 1.0 / 60.0)
+            assert angle_between(halfway.apply(FORWARD), pose.apply(FORWARD)) < 5.0
+        }
+    }
+}
+
+test "MAX camera heading crosses straight up and back without a half-turn" {
+    let truth: Vec<Quat> = []
+    for i in 0..=120 {
+        let pitch = radians(100.0 - (i.to_f64() - 60.0).abs())
+        truth.push(Quat.about_y(radians(175.0 + i.to_f64())).after(Quat.about_x(pitch)))
+    }
+    let recording = max_test_poses(truth)?
+    let follow = OrientationTrack.solve(recording, .CameraHeading, 0.2)
+    for i in 10..110 {
+        let actual = follow.held_heading(recording.frame_times[0][i])
+        assert (degrees(nearest_turn(actual, PI)) - 175.0 - i.to_f64()).abs() < 0.5
+    }
+}
+
+test "MAX handles a vertical first frame, an upside-down start and non-body-fixed images" {
+    let vertical = max_test_poses([Quat.about_y(0.7).after(Quat.about_x(PI * 0.5))])?
+    let world = OrientationTrack.solve(vertical, .World, 1.2)
+    assert (world.held_heading(0.0) - 0.7).abs() < 1.0e-8
+    let t = MaxTelemetry {
+        cori: [NO_ROTATION], iori: [NO_ROTATION], gravity: [UP], shutters: [], motion: []
+    }
+    assert angle_between(max_attitude(t)?.rotations[0].apply(UP), UP.scaled(-1.0)) < 1.0e-6
+    t.iori[0] = Quat.about_y(0.1)
+    assert (try max_attitude(t)) is .Err(_)
+}

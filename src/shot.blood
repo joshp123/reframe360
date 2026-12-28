@@ -16,6 +16,9 @@ pub fn Shot.open(path: str, hold: Hold, follow_seconds: f64, grading: Grading) -
 pub fn Shot.open_with_options(path: str, hold: Hold, follow_seconds: f64, horizon_offset: HorizonOffset, lens_profile: LensProfile, grading: Grading) -> Shot needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     if hold is .CameraHeading && !(follow_seconds > 0.0) { fail problem("`heading_smoothing_s` should be more than 0") }
     let clip = Clip.open(path)?
+    if clip.is_max() && !(lens_profile is .Auto) {
+        fail problem("GoPro MAX has already aligned the lenses. Use lens_profile auto for .360 recordings")
+    }
     let track = OrientationTrack.solve_with_offset(clip.recording, hold, follow_seconds, horizon_offset)
     let grade: Option<Grade> = match grading {
         .Look { path: table } => .Some(Grade.from_cube(table)?),
@@ -239,7 +242,7 @@ pub fn Shot.render_resolved(shot: Shot, resolved: ResolvedShot, start_frame: u64
         let _ = std.sync.Mutex.into_inner(move light)
         drawn
     } else {
-        let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
+        let stitcher = shot.clip.stitcher(lens_px, shot.lens_profile)
         let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
         let light = Light.dark(width, height)
         let rgb_out = blank_picture(width, height)
@@ -390,7 +393,7 @@ pub fn next_source_frame(pictures: [Vec<Exposure>], done: u64, part: u64) -> u64
 /// Finished pictures are written synchronously so cancellation and backpressure stay direct.
 priv fn Shot.draw_all(shot: Shot, pictures: [Vec<Exposure>], light: std.sync.Mutex<Light>, move finished: std.bytes.Bytes, lens_px: u64, mut reader: FrameReader, mut writer: VideoWriter, report: u64 -> bool) needs { std.tasks.Tasks, std.sys.Process } fails { Problem } {
     if pictures.is_empty() { return }
-    let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
+    let stitcher = shot.clip.stitcher(lens_px, shot.lens_profile)
     let settle_frames = SEAM_SETTLE_SECONDS * shot.clip.frame_rate.per_second()
     let frame = std.bytes.Bytes.new()
     let next_frame = std.bytes.Bytes.new()
@@ -437,17 +440,23 @@ pub fn Shot.stills(shot: Shot, pictures: [Exposure], width: u64, height: u64) ->
     let finest: f64 = 0.0
     for picture in pictures { finest = finest.max(picture.views[0].pixels_per_degree()) }
     let lens_px = shot.clip.decode_size(finest)
-    let stitcher = Stitcher.new(shot.clip.lenses_with_profile(lens_px, shot.lens_profile))
+    let stitcher = shot.clip.stitcher(lens_px, shot.lens_profile)
     let light = Light.dark(width * 2, height * 2)
     let stills: Vec<Vec<u8>> = []
-    for frame in read_single_frames(shot.clip, [picture.frame for picture in pictures], lens_px)? {
-        let recorded = LensPictures { bytes: frame, lens_px }
-        let picture = pictures[stills.len()]
-        let twice_as_fine = blank_picture(width * 2, height * 2)
-        stitcher.match_lenses(recorded, 1.0)
-        stitcher.expose(recorded, picture.views, shot.clip.pose(shot.track, picture.frame), shot.grade, 2, mut light)
-        light.develop(mut twice_as_fine.slice_mut(0, twice_as_fine.len()))
-        stills.push(averaged_by_twos(twice_as_fine.view_of(), width))
+    // A MAX frame is always 31.5 MiB. Release it before seeking the next still.
+    let batch = if shot.clip.is_max() { 1u64 } else { pictures.len() }
+    while stills.len() < pictures.len() {
+        let stop = std.num.min(stills.len() + batch, pictures.len())
+        let frames = [picture.frame for picture in pictures[stills.len()..stop]]
+        for frame in read_single_frames(shot.clip, frames, lens_px)? {
+            let recorded = LensPictures { bytes: frame, lens_px }
+            let picture = pictures[stills.len()]
+            let twice_as_fine = blank_picture(width * 2, height * 2)
+            stitcher.match_lenses(recorded, 1.0)
+            stitcher.expose(recorded, picture.views, shot.clip.pose(shot.track, picture.frame), shot.grade, 2, mut light)
+            light.develop(mut twice_as_fine.slice_mut(0, twice_as_fine.len()))
+            stills.push(averaged_by_twos(twice_as_fine.view_of(), width))
+        }
     }
     stills
 }

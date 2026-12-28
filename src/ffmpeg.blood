@@ -67,7 +67,11 @@ priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, sc
     if first > 0 { args.append_move(["-ss", "${clip.time_of(first) - 0.5 * clip.time_of(1)}"]) }
     let front = clip.recording.front_track
     let filter = "[0:v:0]$chosen"
-    if on_video_hardware {
+    if clip.is_max() {
+        // A MAX stores two EAC strips, not square lenses. Never extend the shorter strip.
+        let fetch = if on_video_hardware { "$chosen,hwdownload,format=nv12" } else { chosen }
+        filter = "[0:v:0]$fetch[top];[0:v:1]$fetch[bottom];[top][bottom]vstack=shortest=1"
+    } else if on_video_hardware {
         let fetch = "$chosen,hwdownload,format=${if clip.is_10_bit { "p010le" } else { "nv12" }}"
         filter = if clip.track_per_lens {
             "[0:v:$front]$fetch[front];[0:v:${1 - front}]$fetch[back];[front][back]hstack"
@@ -76,7 +80,9 @@ priv fn decode_selected(clip: Clip, frames: [u64], lens_px: u64, chosen: str, sc
         filter = "[0:v:$front]$chosen[front];[0:v:${1 - front}]$chosen[back];[front][back]hstack"
     }
     if lens_px != clip.lens_px { filter.push(",scale=${lens_px * 2}:$lens_px:flags=area") }
-    if !clip.is_limited_bt709 { filter.push(",scale=out_range=tv:out_color_matrix=bt709") }
+    if clip.is_max() && !clip.is_limited_bt709 {
+        filter.push(",scale=in_range=pc:out_range=tv:in_color_matrix=bt709:out_color_matrix=bt709")
+    } else if !clip.is_limited_bt709 { filter.push(",scale=out_range=tv:out_color_matrix=bt709") }
     filter.push(",format=p010le")
     args.append_move([
         "-i", clip.path.clone(), "-filter_complex", filter, "-frames:v", "${frames.len()}", "-fps_mode", "passthrough",
@@ -138,7 +144,7 @@ priv fn raw_command(args: [str]) -> std.sys.RawCommand { std.sys.RawCommand.new(
 pub fn read_single_frames(clip: Clip, frames: [u64], lens_px: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let commands = [decode_command(clip, [frame], lens_px) for frame in frames]
     let times = [clip.time_of(frame) for frame in frames]
-    read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, lens_pictures_bytes(lens_px), clip.path, times)?
+    read_pictures(commands, if clip.track_per_lens { 1 } else { 4 }, clip.picture_bytes(lens_px), clip.path, times)?
 }
 
 priv fn read_pictures(commands: Vec<std.sys.RawCommand>, at_once: u64, picture_bytes: u64, path: str, times: [f64]) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
@@ -182,7 +188,7 @@ priv fn FrameReader.start(clip: Clip, command: std.sys.RawCommand, move coming: 
     let ffmpeg = std.sys.spawn_stdout_raw(command, options) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(ffmpeg_path(), kind),
     }
-    FrameReader { ffmpeg, frame_bytes: lens_pictures_bytes(lens_px), read_ahead: std.bytes.Bytes.new(), coming, done: 0, frame_seconds: clip.time_of(1) }
+    FrameReader { ffmpeg, frame_bytes: clip.picture_bytes(lens_px), read_ahead: std.bytes.Bytes.new(), coming, done: 0, frame_seconds: clip.time_of(1) }
 }
 
 /// Fills `frame` with the frame of that number, one of those wanted. They can only be read in order.

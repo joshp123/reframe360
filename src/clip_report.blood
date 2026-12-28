@@ -62,6 +62,10 @@ priv fn ffmpeg_version() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs
 priv fn describe(file: [u8], path: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let opened = try Clip.open(path)
     let lines: Vec<str> = [match opened { .Ok(_) => "The recording opens", .Err(problem) => problem.message.replace(path, "the recording") }]
+    if path.ends_with(".360") {
+        if opened is .Ok(clip) { lines.push("GoPro MAX EAC, ${clip.frame_count} paired frames, ${clip.recording.motion.len()} IMU samples") }
+        return std.text.join(lines, "\n")
+    }
     lines.push("${file.len()} bytes, ${if has_trailer(file) { "ending as the camera ends it" } else { "without the ending a camera writes" }}")
     for stream in (probe(path) ?? ProbeReport {}).streams {
         lines.push("video ${stream.width}x${stream.height} ${stream.r_frame_rate} ${stream.nb_frames} frames ${stream.pix_fmt} ${stream.color_range} ${stream.color_space}")

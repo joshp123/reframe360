@@ -8,7 +8,7 @@ priv const MOST_OTHER_VIDEOS: u64 = 50
 @derive(std.Json)
 priv struct FolderFacts {
     recordings_found: u64
-    /// Each one once: the .insv original where there is one, otherwise the .lrv proxy.
+    /// List each .360 original once and prefer an Insta360 original to its proxy.
     recordings: Vec<ListedRecording>
     @std.Json(omit_empty: true)
     unreadable: Vec<str>
@@ -37,7 +37,7 @@ priv struct ListedRecording {
 @derive(std.Json)
 priv struct FinishedClip { path: str, about: ClipNote }
 
-pub fn recording_list(asked: RecordingList) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+pub fn recording_list(asked: RecordingList) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     if is_recording(asked.folder) { fail problem("${asked.folder} is one recording, not a folder. Look at it with `recording inspect` or `recording scan`, or give the folder it is in") }
     let videos: Vec<str> = []
     let paths = recordings_in(asked.folder, mut videos)?
@@ -62,22 +62,33 @@ pub fn recording_list(asked: RecordingList) -> Reply needs { std.sys.Fs, std.sys
     let recordings: Vec<ListedRecording> = []
     let unreadable: Vec<str> = []
     for path in shown {
-        let (overview, colour, fps, frames) = try {
-            let overview = Overview.read(path)?
-            let probed = probe(path)?
-            let colour = RecordedColour.of(overview.colour_mode, if probed.streams.is_empty() { "" } else { probed.streams[0].color_transfer })
-            let fps = if probed.streams.is_empty() { 0.0 } else { match parse_frame_rate(probed.streams[0].r_frame_rate) { .Some(r) => hundredths(r.per_second()), .None => 0.0 } }
-            let frames = if probed.streams.is_empty() { 0 } else { std.num.parse_u64(probed.streams[0].nb_frames) ?? (overview.seconds.to_f64() * fps).round().to_u64() }
-            (overview, colour, fps, frames)
+        let (overview, colour, fps, frames, still) = try {
+            if path.ends_with(".360") {
+                let shot = Shot.open(path, .World, 1.2, .Rec709)?
+                let view = View.Sphere { width: sheet.tile_width.to_f64(), height: sheet.tile_height.to_f64() }
+                let first = shot.stills([Exposure { frame: 0, views: [view] }], sheet.tile_width, sheet.tile_height)?
+                let overview = Overview {
+                    camera: shot.clip.recording.camera.clone(), recorded_at: shot.clip.recording.recorded_at.clone(),
+                    seconds: shot.clip.duration().round().to_u64(), colour_mode: shot.clip.recording.colour_mode.clone(), thumbnail: .None
+                }
+                (overview, shot.clip.colour, hundredths(shot.clip.frame_rate.per_second()), shot.clip.frame_count, first[0].clone())
+            } else {
+                let overview = Overview.read(path)?
+                let probed = probe(path)?
+                let colour = RecordedColour.of(overview.colour_mode, if probed.streams.is_empty() { "" } else { probed.streams[0].color_transfer })
+                let fps = if probed.streams.is_empty() { 0.0 } else { match parse_frame_rate(probed.streams[0].r_frame_rate) { .Some(r) => hundredths(r.per_second()), .None => 0.0 } }
+                let frames = if probed.streams.is_empty() { 0 } else { std.num.parse_u64(probed.streams[0].nb_frames) ?? (overview.seconds.to_f64() * fps).round().to_u64() }
+                let still = match overview.thumbnail {
+                    .Some(thumbnail) => thumbnail.drawn(i_log, colour is .ILog, sheet.tile_width, sheet.tile_height),
+                    .None => [],
+                }
+                (overview, colour, fps, frames, still)
+            }
         } catch {
             problem => {
                 unreadable.push(problem.explained())
                 continue
             },
-        }
-        let still = match overview.thumbnail {
-            .Some(thumbnail) => thumbnail.drawn(i_log, colour is .ILog, sheet.tile_width, sheet.tile_height),
-            .None => [],
         }
         let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
         let ending = if name.ends_with(".insv") { 5u64 } else { 4 }
@@ -95,7 +106,7 @@ pub fn recording_list(asked: RecordingList) -> Reply needs { std.sys.Fs, std.sys
     }
     let notes: Vec<str> = []
     if after < paths.len() { notes.push("There are more recordings. Call again with `skip` $after.") }
-    if paths.is_empty() && videos.is_empty() { notes.push("There are no Insta360 recordings (.insv or .lrv) here or in the folders inside, and no other videos.") }
+    if paths.is_empty() && videos.is_empty() { notes.push("There are no supported recordings (.360, .insv or .lrv) here or in the folders inside, and no other videos.") }
     if !other_videos.is_empty() {
         notes.push("The other videos (${other_videos.len()}) were not made by reframe360, or another program has changed them since. They cannot be reframed: only the files the camera wrote hold what its lenses and motion sensor saw.")
         other_videos.truncate(MOST_OTHER_VIDEOS)
@@ -118,7 +129,11 @@ pub fn recordings_in(folder: str, mut videos: Vec<str>) -> Vec<str> needs { std.
         let path = std.path.join_in(std.path.host_flavor(), folder, entry.name)
         if entry.kind is .Dir {
             found.append_move(recordings_in(path, mut videos)?)
-        } else if entry.name.ends_with(".insv") || entry.name.ends_with(".lrv") && original_beside(path) == path {
+        } else if entry.name.ends_with(".360") || entry.name.ends_with(".insv") {
+            found.push(path)
+        } else if entry.name.ends_with(".lrv") && original_beside(path) == path {
+            // A GoPro companion uses different optics from either supported recording.
+            if std.sys.Fs.exists("${path[..path.len() - 4]}.360") ?? false { continue }
             found.push(path)
         } else if entry.name.ends_with(".mov") || entry.name.ends_with(".mp4") {
             videos.push(path)

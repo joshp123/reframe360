@@ -19,11 +19,11 @@ priv fn canonical_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Checks that a destination file path will not overwrite any input file (resolving relative and symlinked paths)
-/// and refuses camera-source extensions (`.insv`, `.lrv`) as output destinations across all commands.
+/// and refuses camera-source extensions (`.insv`, `.lrv`, `.360`) as output destinations across all commands.
 pub fn check_output_not_input(output_path: str, inputs: [str]) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
     let lower_out = std.text.ascii_lower_str(output_path)
-    if lower_out.ends_with(".insv") || lower_out.ends_with(".lrv") {
-        fail problem("refusing to write output to camera recording path `$output_path` (.insv/.lrv files are read-only sources)")
+    if lower_out.ends_with(".insv") || lower_out.ends_with(".lrv") || lower_out.ends_with(".360") {
+        fail problem("refusing to write output to camera recording path `$output_path` (.insv/.lrv/.360 files are read-only sources)")
     }
     let out_norm = canonical_path(output_path)
     for inp in inputs {
@@ -56,6 +56,7 @@ pub fn shot_referenced_inputs(shot_arg: str, spec: ShotSpec, color_grade: str) -
 /// (`LRV_..._01_006.lrv`) match as the same recording while different recordings fail cleanly.
 pub fn recording_identity(path: str) -> str {
     let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+    if name.ends_with(".360") { return name.clone() }
     let parts = name.split("_")
     if parts.len() == 5 {
         let num = parts[4].split(".")[0]
@@ -119,7 +120,7 @@ pub fn shot_init(asked: ShotInit) -> Reply needs { std.sys.Fs, std.sys.Process, 
                 return Reply { facts: json, pictures: [] }
             }
         }
-        fail problem("${asked.input_path} is a flat video with no embedded reframe360 shot metadata. Pass a raw .insv/.lrv 360 recording to start a new shot, or use `clip inspect` / `clip frames` on flat videos (and an NLE such as DaVinci Resolve for flat-clip editing)")
+        fail problem("${asked.input_path} is a flat video with no embedded reframe360 shot metadata. Pass an original .360 or .insv/.lrv recording to start a new shot, or use `clip inspect` / `clip frames` on flat videos (and an NLE such as DaVinci Resolve for flat-clip editing)")
     }
 
     let clip = Clip.open(proxy_beside(asked.input_path))?
@@ -336,7 +337,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
     // Check native 8K sensor resolution limit (original lens_px is ~3840 on X6/X5, ~2880 on X4).
     let orig_path = original_beside(clip.path)
     let native_lens_px: f64 = if orig_path.ends_with(".insv") { 3840.0 } else { clip.lens_px.to_f64() }
-    let native_ppd = native_lens_px / 200.0
+    let native_ppd = if clip.is_max() { clip.lens_px.to_f64() / 90.0 } else { native_lens_px / 200.0 }
 
     let fastest = FastestPan { degrees_per_second: 0.0, at: 0.0 }
     let prev_dir = resolved.aim_at(0.0).direction()
@@ -391,7 +392,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
 
     let min_sharp_fov = (resolved.spec.width.to_f64() / (native_ppd * 1.15)).ceil().to_u64()
     let seam_crossings = pack_ranges(seam_flags, resolved, "dual-lens stitch seam crosses visible frame (near-camera objects or straight lines may bend)")
-    let over_zoom_ranges = pack_ranges(zoom_flags, resolved, "requested FOV exceeds native 8K sensor detail (widen horizontal_fov_deg to at least ~${min_sharp_fov} deg for native sharpness)")
+    let over_zoom_ranges = pack_ranges(zoom_flags, resolved, "requested FOV exceeds native source detail (widen horizontal_fov_deg to at least ~${min_sharp_fov} deg for native sharpness)")
     let slow_motion_ranges = pack_ranges(slow_flags, resolved, "slow-motion segment (< 1x playback speed)")
     let low_grav = shot.track.low_gravity_trust_ranges(clip, src_start, src_end)
 
@@ -693,7 +694,7 @@ priv struct ClipExportFacts {
     note: Option<str>
 }
 
-/// `clip export`: full-quality 8K render of a `ShotSpec` with explicit colour grade, optional metadata stripping,
+/// `clip export`: full-quality render of a `ShotSpec` with explicit colour grade, optional metadata stripping,
 /// speed-matched audio, 16-bit slow-mo VFI, and mandatory post-export verification.
 pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
     let spec = load_shot_spec(asked.shot)?

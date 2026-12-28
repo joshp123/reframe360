@@ -2,16 +2,16 @@
 /// generated at compile time from the structs and `///` doc comments here.
 ///
 /// Four noun groups follow Unix / clig.dev principles:
-///   recording {list, scan, inspect}  — discover and examine raw 360° .insv/.lrv recordings
+///   recording {list, scan, inspect}  — discover and examine raw .360, .insv and .lrv recordings
 ///   track     {create, correct, inspect} — build and verify reusable 3D spherical subject tracks
 ///   shot      {init, validate, preview}  — author, shift-left validate, and preview one editable shot.json
 ///   clip      {export, inspect, frames}  — render full-quality flat masters and inspect any flat .mp4/.mov
 namespace reframe360
 
-/// Turns raw 360° Insta360 recordings (.insv/.lrv) into clean flat clips ready for DaVinci Resolve or any NLE.
+/// Turns GoPro MAX 5.6K (.360) and Insta360 (.insv/.lrv) recordings into clean flat clips ready for DaVinci Resolve or any NLE.
 @derive(cli.Command, ToolList)
 pub enum Tool {
-    /// Lists raw 360° recordings (.insv/.lrv paired) in a folder with duration, colour profile, and first-frame thumbnails, plus finished reframe360 clips and their embedded shot metadata.
+    /// Lists raw 360° recordings (.360 and paired .insv/.lrv) in a folder with duration, colour profile, and first-frame thumbnails, plus finished reframe360 clips and their embedded shot metadata.
     RecordingList(RecordingList)
     /// Scans a whole folder or single 360° recording into numbered JPEG contact sheets. Adaptively budgets ~24 pages and crops to the horizon band (-25°..+45°) by default for sharper detail; use `full_sphere` for overhead/ground or `yaw`/`pitch`/`fov` with `interval`/`every_nth_frame` to zoom into specific moments.
     RecordingScan(RecordingScan)
@@ -27,7 +27,7 @@ pub enum Tool {
     ShotInit(ShotInit)
     /// Validates a `shot.json` before rendering: rejects optical/schema contradictions (such as rectilinear FOV >= 150°) and reports exact output-frame raw blur spikes, seam crossings, low-gravity intervals, over-zoom, keep_in_frame violations, slow-motion segments, and entry/exit cut-handoff motion.
     ShotValidate(ShotValidate)
-    /// Previews a `shot.json` as either a stills contact sheet (default / .jpg) or a fast proxy video (.mp4/.mov) over the full shot or a frame range, using the exact same camera/timing math as `clip export` and explicitly stamping `is_preview: true`.
+    /// Previews a `shot.json` as either a stills contact sheet (default / .jpg) or a preview video (.mp4/.mov, decoded from the original on MAX) over the full shot or a frame range, using the exact same camera/timing math as `clip export` and explicitly stamping `is_preview: true`.
     ShotPreview(ShotPreview)
     /// Exports a full-quality flat clip from a `shot.json` (.mov 10-bit ProRes 422 HQ master with embedded shot metadata, or .mp4 H.264 with optional `--strip-metadata`). Requires an explicit `color_grade` and runs mandatory post-export verification of frame count, audio sync, dimensions, and colour tags.
     ClipExport(ClipExport)
@@ -42,7 +42,7 @@ pub enum Tool {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct RecordingList {
-    /// Folder to scan recursively for Insta360 recordings (.insv/.lrv) and exported clips.
+    /// Folder to scan recursively for GoPro MAX (.360) and Insta360 (.insv/.lrv) recordings and exported clips.
     @cli.Command(positional: true)
     pub folder: str
     /// Skip this many recordings from the start to paginate large folders.
@@ -57,13 +57,13 @@ pub struct RecordingList {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct RecordingScan {
-    /// Raw 360° recording (.insv/.lrv) or a folder (scanned recursively, skipping damaged recordings).
+    /// Raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv) or a folder (scanned recursively, skipping damaged recordings).
     @cli.Command(positional: true)
     pub input_path: str
     /// Empty destination folder for JPEG contact sheets and index.json (required on CLI and for folders).
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
-    /// Decode from full-quality 8K .insv originals instead of proxies (use on short time ranges for fine detail).
+    /// Decode full-quality .insv originals instead of proxies. MAX always uses the .360 original.
     pub original: bool = false
     /// Render the full -90°..+90° sphere instead of the default -25°..+45° horizon band.
     pub full_sphere: bool = false
@@ -96,7 +96,7 @@ pub struct RecordingScan {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct RecordingInspect {
-    /// Raw 360° recording (.insv or .lrv).
+    /// Raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv).
     @cli.Command(positional: true)
     pub input_path: str
     /// Number of evenly spaced moments to show (1..18) when `frames` and `times` are omitted.
@@ -111,7 +111,7 @@ pub struct RecordingInspect {
     pub start: Option<f64> = .None
     /// End time in seconds for evenly spaced sampling.
     pub end: Option<f64> = .None
-    /// Decode from the 8K .insv original instead of the proxy.
+    /// Decode from the .insv original instead of the proxy. MAX always uses the .360 original.
     pub original: bool = false
     /// Optional yaw (degrees) to render a directional camera crop instead of the full sphere.
     pub yaw: Option<f64> = .None
@@ -131,7 +131,7 @@ pub struct RecordingInspect {
     pub reference_frame: Hold = Hold.World
     /// Smoothing window in seconds when `reference_frame` is `camera_heading`.
     pub heading_smoothing_s: f64 = 1.2
-    /// Lens cover / filter optical profile: `auto`, `bare`, `nd`, or `guard`.
+    /// Choose `auto` for MAX. Insta360 also accepts `bare`, `nd` and `guard`.
     pub lens_profile: LensProfile = LensProfile.Auto
     /// Path to save the inspection JPEG sheet.
     @cli.Command(short: "o")
@@ -164,7 +164,7 @@ impl cli.Value for TrackSightings {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct TrackCreate {
-    /// Raw 360° recording (.insv or .lrv).
+    /// Raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv).
     @cli.Command(positional: true)
     pub input_path: str
     /// Human/agent label for this subject (e.g. `highway_sign`, `walker`, `bridge`).
@@ -182,7 +182,7 @@ pub struct TrackCreate {
     pub reference_frame: Hold = Hold.World
     /// Smoothing window in seconds when `reference_frame` is `camera_heading`.
     pub heading_smoothing_s: f64 = 1.2
-    /// Decode from the 8K .insv original (recommended for small distant subjects < 12°).
+    /// Use the .insv original for fine detail. MAX always uses the .360 original.
     pub original: bool = false
     /// Optional path to save the verification contact sheet JPEG showing tracked crops and boxes.
     pub sheet_path: Option<str> = .None
@@ -196,11 +196,11 @@ pub struct TrackCorrect {
     /// Existing `.track.json` file to refine.
     @cli.Command(positional: true)
     pub track_path: str
-    /// Path to the raw 360° recording (.insv or .lrv) that the track belongs to.
+    /// Path to the raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv) that the track belongs to.
     pub recording: str
     /// One or more corrective sightings (replaces any prior sighting on the same frame and retracks).
     pub sightings: TrackSightings
-    /// Decode from the 8K .insv original.
+    /// Use the .insv original. MAX always uses the .360 original.
     pub original: bool = false
     /// Optional path to save the refreshed verification contact sheet JPEG.
     pub sheet_path: Option<str> = .None
@@ -214,7 +214,7 @@ pub struct TrackInspect {
     /// Saved `.track.json` file to inspect.
     @cli.Command(positional: true)
     pub track_path: str
-    /// Path to the raw 360° recording (.insv or .lrv) for rendering verification crops.
+    /// Path to the raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv) for rendering verification crops.
     pub recording: str
     /// Number of verification crops to show (1..16, default 9).
     pub count: u64 = 9
@@ -228,7 +228,7 @@ pub struct TrackInspect {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct ShotInit {
-    /// Raw 360° recording (.insv/.lrv) to start a new shot from, OR an exported reframe360 clip (.mov/.mp4) to extract its embedded shot.json.
+    /// Raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv) to start a new shot from, OR an exported reframe360 clip (.mov/.mp4) to extract its embedded shot.json.
     @cli.Command(positional: true)
     pub input_path: str
     /// Optional path to the source recording when reopening an exported clip whose embedded metadata stores only the filename.
