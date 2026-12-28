@@ -1,0 +1,122 @@
+/// GoPro MAX 5.6K stores two equi-angular cubemap strips. The camera has already aligned the two lenses.
+/// Project the view straight onto the decoded samples, blending the two copies of the overlap as we read them.
+namespace reframe360
+
+priv const MAX_STRIDE: u64 = 4096
+priv const MAX_CENTRE: u64 = 1344
+priv const MAX_OUTER: u64 = 1376
+priv const MAX_OVERLAP: u64 = 64
+
+/// Two 4096 x 1344 strips, 16 bits per component in 4:2:0.
+pub fn max_eac_picture_bytes() -> u64 { MAX_STRIDE * MAX_CENTRE * 6 }
+
+@derive(Copy, Eq)
+priv struct MaxFace { left: u64, top: u64 }
+
+/// Pixel coordinates on a face before its two copies of the overlap are separated.
+@derive(Copy)
+priv struct MaxPoint { face: MaxFace, u: f32, v: f32 }
+
+/// X right, Y down, Z forward. The second strip is sideways, with DOWN, BACK and UP from left to right.
+priv fn max_eac_point(ray: Vec3) -> MaxPoint {
+    let depth = ray.x.abs().max(ray.y.abs()).max(ray.z.abs())
+    let right = MAX_OUTER + MAX_CENTRE
+    let (left, top, across, down): (u64, u64, f64, f64) = if ray.x.abs() == depth {
+        if ray.x < 0.0 { (0, 0, ray.z, ray.y) } else { (right, 0, -ray.z, ray.y) }
+    } else if ray.y.abs() == depth {
+        if ray.y > 0.0 { (0, MAX_CENTRE, -ray.z, -ray.x) } else { (right, MAX_CENTRE, ray.z, -ray.x) }
+    } else if ray.z < 0.0 {
+        (MAX_OUTER, MAX_CENTRE, -ray.y, -ray.x)
+    } else {
+        (MAX_OUTER, 0, ray.x, ray.y)
+    }
+    let span = if left == MAX_OUTER { MAX_CENTRE } else { MAX_OUTER - MAX_OVERLAP }
+    let u = (0.5 + (2.0 / PI) * std.f64.atan2(across, depth)) * span.to_f64() - 0.5
+    let v = (0.5 + (2.0 / PI) * std.f64.atan2(down, depth)) * MAX_CENTRE.to_f64() - 0.5
+    MaxPoint { face: MaxFace { left, top }, u: u.to_f32(), v: v.to_f32() }
+}
+
+/// The two halves of each outer face are 688 columns each. Columns 624..687 of the first and 0..63
+/// of the second show the same directions. Keep the interpolation taps on the correct side of the join.
+priv fn max_eac_sample(bytes: [u8], p: MaxPoint) -> simd<f32, 4> {
+    let face = p.face
+    if face.left == MAX_OUTER { return max_region(bytes, face.left, face.top, MAX_CENTRE, p.u, p.v) }
+    let half = MAX_OUTER / 2
+    let second_u = p.u - (half - MAX_OVERLAP).to_f32()
+    if second_u <= 0.0 { return max_region(bytes, face.left, face.top, half, p.u, p.v) }
+    let other = max_region(bytes, face.left + half, face.top, half, second_u, p.v)
+    if second_u >= (MAX_OVERLAP - 1).to_f32() { return other }
+    let first = max_region(bytes, face.left, face.top, half, p.u, p.v)
+    first + (other - first) * std.simd.f32x4.splat(second_u / (MAX_OVERLAP - 1).to_f32())
+}
+
+/// Use the same luma reconstruction and chroma siting as the two-lens path. Next to a boundary, where
+/// an eight-lane load could run into an unrelated face or past the frame, use bounded bilinear taps.
+priv fn max_region(bytes: [u8], left: u64, top: u64, width: u64, u: f32, v: f32) -> simd<f32, 4> {
+    let line = MAX_STRIDE * 2
+    let y_start = top * line + left * 2
+    let uv_start = (2 * MAX_CENTRE + top / 2) * line + left * 2
+    if u >= 1.0 && u <= (width - 8).to_f32() && v >= 1.0 && v < (MAX_CENTRE - 2).to_f32() {
+        return sample_p010(bytes, line, y_start, uv_start, u, v)
+    }
+    let x = u.clamp(0.0, (width - 1).to_f32())
+    let y = v.clamp(0.0, (MAX_CENTRE - 1).to_f32())
+    let cx = (x * 0.5).min((width / 2 - 1).to_f32())
+    let cy = (y * 0.5 - 0.25).clamp(0.0, (MAX_CENTRE / 2 - 1).to_f32())
+    std.simd.f32x4.from_array([
+        max_bilinear(bytes, y_start, 2, width, MAX_CENTRE, x, y),
+        max_bilinear(bytes, uv_start, 4, width / 2, MAX_CENTRE / 2, cx, cy),
+        max_bilinear(bytes, uv_start + 2, 4, width / 2, MAX_CENTRE / 2, cx, cy),
+        0.0,
+    ])
+}
+
+priv fn max_bilinear(bytes: [u8], start: u64, step: u64, width: u64, height: u64, x: f32, y: f32) -> f32 {
+    let column = std.num.min(x.to_u64(), width - 2)
+    let row = std.num.min(y.to_u64(), height - 2)
+    let a = start + row * (MAX_STRIDE * 2) + column * step
+    let b = a + MAX_STRIDE * 2
+    let across = x - column.to_f32()
+    let upper = bytes.load_u16_le(a).to_f32() * (1.0 - across) + bytes.load_u16_le(a + step).to_f32() * across
+    let lower = bytes.load_u16_le(b).to_f32() * (1.0 - across) + bytes.load_u16_le(b + step).to_f32() * across
+    upper + (lower - upper) * (y - row.to_f32())
+}
+
+priv fn max_ray(view: View, turn: Mat3, x: u64, y: u64, fineness: u64) -> MaxPoint {
+    max_eac_point(turn.apply(view.direction(place_in_view(x, fineness), place_in_view(y, fineness))))
+}
+
+priv fn max_mix(a: MaxPoint, b: MaxPoint, t: f32) -> MaxPoint {
+    MaxPoint { face: a.face, u: a.u + (b.u - a.u) * t, v: a.v + (b.v - a.v) * t }
+}
+
+/// Interpolate within one cube face only. Where a cell straddles a cube edge, or when rendering small
+/// thumbnails, evaluate each ray exactly so a change of face cannot drag a stripe of pixels into the view.
+priv fn max_eac_strip(bytes: [u8], view: View, turn: Mat3, grade: view Option<Grade>, width: u64, fineness: u64, top: u64, mut light: [simd<f32, 4>]) {
+    let height = light.len() / width
+    let small = view.pixels_per_degree() * fineness.to_f64() < 5.0
+    let a = max_ray(view, turn, 0, top, fineness)
+    let b = max_ray(view, turn, 0, top + CELL, fineness)
+    for cell in 0..(width + CELL - 1) / CELL {
+        let left = cell * CELL
+        let c = max_ray(view, turn, left + CELL, top, fineness)
+        let d = max_ray(view, turn, left + CELL, top + CELL, fineness)
+        let same = a.face == b.face && a.face == c.face && a.face == d.face
+        for row in 0..height {
+            let down = row.to_f32() / CELL.to_f32()
+            let l = max_mix(a, b, down)
+            let r = max_mix(c, d, down)
+            for x in left..std.num.min(left + CELL, width) {
+                let point = if same && !small {
+                    max_mix(l, r, (x - left).to_f32() / CELL.to_f32())
+                } else {
+                    max_ray(view, turn, x, top + row, fineness)
+                }
+                let at = row * width + x
+                light[at] = light[at] + graded_light(max_eac_sample(bytes, point), grade)
+            }
+        }
+        a = c
+        b = d
+    }
+}

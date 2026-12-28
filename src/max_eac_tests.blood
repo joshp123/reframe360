@@ -1,0 +1,97 @@
+namespace reframe360
+
+test "MAX EAC maps all six axes and keeps the lower strip's quarter turns" {
+    let axes: [(f64, f64, u64, u64); 6] = [
+        (-90.0, 0.0, 0, 0), (0.0, 0.0, 1376, 0), (90.0, 0.0, 2720, 0),
+        (0.0, -90.0, 0, 1344), (180.0, 0.0, 1376, 1344), (0.0, 90.0, 2720, 1344),
+    ]
+    for (yaw, pitch, left, top) in axes {
+        let p = max_eac_point(direction_from_yaw_pitch(yaw, pitch))
+        assert p.face.left == left && p.face.top == top
+        assert p.u == (if left == 1376 { 671.5 } else { 655.5 }) && p.v == 671.5
+    }
+    // At 22.5 degrees a ray is a quarter of a face away from its centre, not tan(22.5)/2.
+    let t = radians(22.5).tan()
+    let front = max_eac_point(Vec3 { x: t, y: t, z: 1.0 })
+    let back = max_eac_point(Vec3 { x: t, y: t, z: -1.0 })
+    assert front.u == 1007.5 && front.v == 1007.5
+    assert back.u == 335.5 && back.v == 335.5
+    let down = max_eac_point(Vec3 { x: t, y: 1.0, z: t })
+    let up = max_eac_point(Vec3 { x: t, y: -1.0, z: t })
+    assert down.u == 327.5 && up.u == 983.5 && down.v == 335.5 && up.v == 335.5
+    let left = max_eac_point(Vec3 { x: -1.0, y: t, z: t })
+    let right = max_eac_point(Vec3 { x: 1.0, y: t, z: t })
+    assert left.u == 983.5 && right.u == 327.5 && left.v == 1007.5 && right.v == 1007.5
+}
+
+priv fn max_test_levels(mut bytes: [u8], x: u64, y: u64, luma: u16, cb: u16, cr: u16) {
+    std.bytes.store_u16_le_slice(mut bytes, (y * 4096 + x) * 2, luma)
+    let pair = (2688 + y / 2) * 8192 + (x / 2) * 4
+    std.bytes.store_u16_le_slice(mut bytes, pair, cb)
+    std.bytes.store_u16_le_slice(mut bytes, pair + 2, cr)
+}
+
+test "MAX EAC blends both copies once, applies the pose, and bounds P010 reads at the last pixel" {
+    let frame = std.bytes.Bytes.zeroed(max_eac_picture_bytes())
+    let bytes = frame.slice_mut(0, frame.len())
+    // The left face's first and second copies of the 64-column overlap are black and white.
+    for row in 668..676 {
+        for column in 620..756 {
+            max_test_levels(mut bytes, column, row, if column < 688 { 4096 } else { 60160 }, 32768, 32768)
+        }
+    }
+    let left = max_eac_point(Vec3 { x: -1.0, y: 0.0, z: 0.0 })
+    for (u, level) in [(624.0f32, 4096.0f32), (655.5, 32128.0), (687.0, 60160.0)] {
+        let yuv = max_eac_sample(bytes, MaxPoint { u, ..left })
+        assert (yuv.lane(0) - level).abs() < 0.01
+        assert yuv.lane(1) == 32768.0 && yuv.lane(2) == 32768.0
+    }
+    let view = View.through_camera(Aim { yaw: 0.0, pitch: 0.0, roll: 0.0, fov: 80.0, projection: .Rectilinear }, 1, 1)
+    // Only the central pose looks at this patch. Go through the public stitcher and light accumulation.
+    let turns = [[NO_ROTATION.matrix(); 17]; 2]
+    turns[0][POSE_ROWS / 2] = Quat.about_y(-PI * 0.5).matrix()
+    let stitcher = Stitcher.max_eac()
+    let pictures = LensPictures { bytes, lens_px: 1344 }
+    let light = Light.dark(1, 1)
+    let grade: Option<Grade> = .None
+    stitcher.match_lenses(pictures, 1.0)
+    provide { std.tasks.PoolTasks } {
+        stitcher.expose(pictures, [view], FramePose { camera_from_world: turns }, grade, 1, mut light)
+    }
+    assert (light.levels[0].lane(0) - 0.25).abs() < 0.0001
+    max_test_levels(mut bytes, 4095, 2687, 45056, 12288, 36864)
+    let last = max_eac_point(Vec3 { x: -0.99999, y: -1.0, z: 0.99999 })
+    let edge = max_eac_sample(bytes, last)
+    assert edge.lane(0) == 45056.0 && edge.lane(1) == 12288.0 && edge.lane(2) == 36864.0
+}
+
+test "MAX EAC cells crossing cube edges do not interpolate between unrelated sides of the raster" {
+    let frame = std.bytes.Bytes.zeroed(max_eac_picture_bytes())
+    let bytes = frame.slice_mut(0, frame.len())
+    // Front and back are white, left and right black, up and down orange, right up to the borders.
+    for y in 0..2688 {
+        for x in 0..4096 {
+            if x >= 1376 && x < 2720 { max_test_levels(mut bytes, x, y, 60160, 32768, 32768) }
+            else if y < 1344 { max_test_levels(mut bytes, x, y, 4096, 32768, 32768) }
+            else { max_test_levels(mut bytes, x, y, 32128, 18432, 47104) }
+        }
+    }
+    let grade: Option<Grade> = .None
+    // Each of the twelve edges cuts through an 8x8 cell. A 28-pixel strip also exercises a partial cell on the right.
+    for turn in [0.0f64, 90.0, 180.0, 270.0] {
+        for (yaw, pitch) in [(turn + 45.0, 0.0f64), (turn, 45.0), (turn, -45.0)] {
+            let view = View.through_camera(Aim { yaw, pitch, roll: 0.0, fov: 5.0, projection: .Rectilinear }, 28, 8)
+            let light = [std.simd.f32x4.splat(0.0); 224]
+            max_eac_strip(bytes, view, NO_ROTATION.matrix(), grade, 28, 1, 0, mut light)
+            for i in 0..224 {
+                let ray = view.direction((i % 28).to_f64(), (i / 28).to_f64())
+                let colour: [f32; 3] = if ray.z.abs() > ray.x.abs().max(ray.y.abs()) { [1.0; 3] }
+                    else if ray.y.abs() > ray.x.abs() { [0.8937, 0.4298, 0.0361] }
+                    else { [0.0; 3] }
+                for c in 0..3 {
+                    assert (light[i].lane(c) - colour[c] * colour[c]).abs() < 0.0001
+                }
+            }
+        }
+    }
+}
