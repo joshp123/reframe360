@@ -6,6 +6,8 @@ pub struct Problem {
     pub message: str
     /// Whether nothing the caller does differently would help, so that the makers should hear about it.
     pub is_ours: bool
+    /// Retry this operation once without the optional MAX video stream.
+    pub retry_max_original: bool = false
 }
 
 /// Something the caller can put right.

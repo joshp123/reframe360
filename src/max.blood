@@ -91,7 +91,7 @@ priv fn max_layout(info: MaxProbe) -> MaxInput fails { Problem } {
     MaxInput { frames, rate, gpmd: telemetry.index, creation_time: info.format.tags.creation_time.clone(), limited: a.color_range == "tv" }
 }
 
-priv fn probe_max(path: str) -> MaxInput needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+priv fn max_stream_info(path: str) -> MaxProbe needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
     let probe = run_tool(ffprobe_path(), [
         "-v", "error", "-of", "json", "-show_entries",
         "stream=index,codec_type,codec_name,codec_tag_string,width,height,pix_fmt,color_space,color_transfer,color_range,start_pts,duration_ts,nb_frames,r_frame_rate,avg_frame_rate,time_base:stream_tags=handler_name:stream_side_data=rotation:format_tags=creation_time",
@@ -100,7 +100,11 @@ priv fn probe_max(path: str) -> MaxInput needs { std.sys.Process, std.sys.Env, s
     let info: MaxProbe = std.json.decode(probe.results) catch {
         std.json.Bad { .. } => fail fault("ffprobe gave no readable GoPro MAX stream information about $path"),
     }
-    max_layout(info)?
+    info
+}
+
+priv fn probe_max(path: str) -> MaxInput needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    max_layout(max_stream_info(path)?)?
 }
 
 priv fn max_overview(info: MaxInput) -> Overview {
@@ -114,24 +118,26 @@ priv fn max_overview(info: MaxInput) -> Overview {
     }
 }
 
-priv fn max_telemetry(path: str, info: MaxInput) -> MaxTelemetry needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn max_sensor_bytes(path: str, index: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     // Limit capture even if a damaged or mislabelled data track has a huge declared size.
     let tool = ffmpeg_path()
     let cmd = raw_command([tool.clone(), "-nostdin", "-v", "error", "-xerror", "-i", path.clone(), "-map",
-        "0:${info.gpmd}", "-c", "copy", "-fs", "67108864", "-f", "data", "-"])
+        "0:$index", "-c", "copy", "-fs", "67108864", "-f", "data", "-"])
     let outputs = std.sys.run_bytes_batch([cmd], 1) catch {
         std.sys.IoError { kind, .. } => fail could_not_start(tool, kind),
     }
     if outputs.is_empty() || !(outputs[0].status is .Code(0)) || outputs[0].stdout.len() >= 67_108_864 {
         fail problem("Cannot read the GoPro MAX GPMF data. Check the original .360 file and its metadata track")
     }
-    parse_max_gpmf(outputs[0].stdout, info.frames, info.rate.per_second())?
+    let output = outputs.pop() ?? fail problem("No MAX sensor data")
+    output.stdout
 }
 
 priv fn open_max(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     let info = probe_max(path)?
     let overview = max_overview(info)
-    let t = max_telemetry(path, info)?
+    let sensors = max_sensor_bytes(path, info.gpmd)?
+    let t = parse_max_gpmf(sensors, info.frames, info.rate.per_second())?
     let times = [i.to_f64() / info.rate.per_second() for i in 0..info.frames]
     let attitude = max_attitude(t)?
     // The EAC strips have no sensor row mapping. Use one exposure pose for all six faces.
@@ -144,6 +150,6 @@ priv fn open_max(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys
     Clip {
         path: path.clone(), recording, frame_rate: info.rate, frame_count: info.frames, lens_px: 1344,
         track_per_lens: true, is_limited_bt709: info.limited, is_10_bit: false, colour: .Rec709,
-        began: (try std.time.parse_rfc3339(info.creation_time)).ok()
+        max_sensor_id: .Some(std.hash.blake3(sensors)), began: (try std.time.parse_rfc3339(info.creation_time)).ok()
     }
 }

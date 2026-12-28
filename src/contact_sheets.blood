@@ -143,14 +143,7 @@ priv fn RecordingScan.frames_with_default(asked: RecordingScan, clip: Clip, defa
     (contact_frames(first, past, step), step, used_s)
 }
 
-priv fn RecordingScan.decoder_input(asked: RecordingScan, path: str) -> str needs { std.sys.Fs } fails { Problem } {
-    if !asked.original { return proxy_beside(path) }
-    let original = original_beside(path)
-    if original.ends_with(".lrv") { fail problem("no .insv original beside $path. Give the .insv or omit `original` to scan the proxy") }
-    original
-}
-
-pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+pub fn recording_scan(asked: RecordingScan, skip_max_lrv: bool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let paths = asked.sources()?
     let default_interval_s = adaptive_interval_s(estimate_total_seconds(paths, asked), asked.per_sheet)
     let index_path: Option<str> = .None
@@ -173,14 +166,15 @@ pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply
     let used_interval_s = default_interval_s
     for i in 0..paths.len() {
         let shot = try {
-            Shot.open(asked.decoder_input(paths[i])?, asked.reference_frame, 1.2, .Rec709)?
+            Shot.open(preview_input(paths[i], asked.original)?, asked.reference_frame, 1.2, .Rec709)?
         } catch {
             error => {
-                if is_recording(asked.input_path) { fail error }
+                if error.retry_max_original || is_recording(asked.input_path) { fail error }
                 index.unreadable.push("${paths[i]}: ${error.explained()}")
                 continue
             },
         }
+        shot.prefer_max_lrv(asked.original || skip_max_lrv)
         let clip = shot.clip
         let (all, step, iv_s) = asked.frames_with_default(clip, default_interval_s)?
         used_interval_s = iv_s
@@ -191,7 +185,7 @@ pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply
         let stop = if asked.page is .Some(_) || asked.output_path is .None { std.num.min(start + asked.per_sheet, all.len()) } else { all.len() }
         let frames = all[start..stop]
         let recording = ContactRecording {
-            source: paths[i].clone(), decoded_from: clip.path.clone(), source_frames: clip.frame_count
+            source: paths[i].clone(), decoded_from: clip.video_path(), source_frames: clip.frame_count
             frames_per_second: hundredths(clip.frame_rate.per_second()), interval_used_s: hundredths(iv_s)
             pages_available: count, pages: []
         }
@@ -239,7 +233,7 @@ pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply
             read_error = result?
         }
         if read_error is .Some(error) {
-            if is_recording(asked.input_path) { fail error }
+            if error.retry_max_original || is_recording(asked.input_path) { fail error }
             index.unreadable.push("${paths[i]}: stopped after ${recording.pages.len()} pages. ${error.explained()}")
             if recording.pages.is_empty() { continue }
         }

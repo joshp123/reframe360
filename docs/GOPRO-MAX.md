@@ -29,27 +29,48 @@ For a 10-bit ProRes 422 HQ master, use `reframe360 clip export shot.json --color
 
 Adjust the independent yaw, pitch, roll, field of view and source time curves in the shot. Leave `lens_profile` at `auto`. For a constant tilt error use the shot's `horizon_offset_deg` pitch and roll trims. Check any low-gravity, blur or seam warnings in both the preview and the final clip.
 
+## Optional MAX preview file
+
+Keep the camera's two files in the same folder with the same stem, for example `GS010001.360` and `GS010001.LRV`. Lowercase `.lrv` works too. Pass the **original .360** to the tool and leave it in the shot. The companion alone cannot replace the original. It is optional and contributes video pixels only. The original supplies the recording identity, usable frames, pose, exposure, audio and final export.
+
+Folder thumbnails, scans, frame inspection, tracking and shot previews can use the companion automatically. To compare the same view at preview size, run
+
+```sh
+reframe360 shot preview shot.json -o quick.mp4
+reframe360 shot preview shot.json --original -o detail.mp4
+reframe360 recording inspect ../card/GS010001.360 --original --frames 0 -o first.jpg
+```
+
+Check `source_quality` (`proxy` or `original`) and `rendered_from` in the preview result. The validation record still names the original. Scans report `decoded_from` and inspections report `looked_at`. Use `--original` on scan, inspect, track or shot preview for fine detail and seam checks. In MCP set `original` to true. Use `clip export` for full output resolution.
+
+### How reframe360 selects and maps the proxy
+
+- The companion must be an unambiguous regular file with one 1408 × 704 H.264 BT.709 video stream, one GoPro metadata stream and front/back fisheye projection (`FSFB`). The original must identify its cube projection (`EACO`). The creation time, media ID (`MUID`), geometry and both lens calibrations must match. The video starts at zero at the original rate and covers all paired frames with at most one extra frame. The decoded GPMF payload must match byte for byte. Its digest stays in memory.
+- A missing, unsupported or mismatched companion leaves the original in use. If the decoder cannot supply a requested proxy frame, the tool retries with original pixels. It never writes to the pair. A damaged or missing original cannot be rescued by the LRV.
+- Each half is a 704 × 704 lens view. The renderer applies the camera's radial polynomial, axis stretch and relative lens rotation, then stitches the two projected views. The current model assumes recentered 3008-pixel crops of a 4056 × 3040 calibration grid. It estimates row timing from the original gyro with a 21 ms top-to-bottom readout. The middle row shares the original exposure pose. Both crop and readout are empirical estimates from one real camera pair.
+- The proxy has less detail and a different stitch from the in-camera cube. Nearby objects, lens joins and rapid pans can differ by several pixels. Check any critical framing with the original.
+
 ## Supported layout and limits
 
 - Use two unrotated GoPro HEVC tracks, each 4096 × 1344, with the same constant rate between 23.976 and 30 fps and the same 8-bit BT.709 colour tags and range. The two tracks and the `gpmd` track must start together at zero. The usable count is the shorter track. One extra video frame on a single strip is allowed. Larger discrepancies fail validation.
-- The MAX `.LRV` companion has different optics. Scouting, tracking, stills, preview and export all read the original. Previewing requires more decoding work than an Insta360 proxy. A GoPro Player MP4 export, a single lens, other raster sizes and MAX2 are outside this implementation.
-- Both video strips form an equi-angular cubemap. The upper strip contains left, front and right. The lower strip contains down, back and up with rotated axes. Each outer face carries a 64-column overlap. The sampler blends both copies and projects directly to the requested view. It samples individual rays at cube edges. The camera has already mapped its lenses, so the Insta360 optical profiles, adaptive dual-fisheye seam solver and sensor-row timing model do not apply. Nearby objects can still show parallax in the overlap.
-- One exposure pose covers all six faces. There is no additional rolling-shutter correction per sensor row. A fast turn can leave physical motion blur. Use `recording inspect` to check the shutter and gyro diagnostics.
+- A GoPro Player MP4 export, a single lens, other raster sizes and MAX2 are outside this implementation.
+- In the `.360` original, both video strips form an equi-angular cubemap. The upper strip contains left, front and right. The lower strip contains down, back and up with rotated axes. Each outer face carries a 64-column overlap. The sampler blends both copies and projects directly to the requested view. It samples individual rays at cube edges. The camera has already mapped its lenses, so the Insta360 optical profiles, adaptive dual-fisheye seam solver and sensor-row timing model do not apply. Nearby objects can still show parallax in the overlap.
+- For the `.360` original, one exposure pose covers all six faces. There is no additional rolling-shutter correction per sensor row. A fast turn can leave physical motion blur. Use `recording inspect` to check the shutter and gyro diagnostics.
 - The [GPMF](https://gopro.github.io/gpmf-parser/) reader requires per-frame camera orientation (`CORI`), gravity (`GRAV`) and shutter (`SHUT`), plus timestamped and calibrated `GYRO` and `ACCL`. Image orientation (`IORI`) must be absent or identity. Frame channels may have up to two extra samples at the end. Corrupt fields, missing frames, incompatible clocks and unsupported image rotations fail explicitly. Metadata capture is limited to 64 MiB per recording.
-- In the renderer's right/down/forward frame, inverse CORI carries camera rays into the recording's initial frame. Gravity sets up and corrects slow residual tilt. Heading follow uses incremental rotation near vertical where the projected front lens cannot determine yaw. The measured 10 ms timing adjustment applies only to the raw IMU used for motion diagnostics and gravity confidence. The per-frame orientation and shutter stay on the video clock. Further camera modes and firmware versions need independent timing checks.
+- In the renderer's right/down/forward frame, inverse CORI carries camera rays into the recording's initial frame. Gravity sets up and corrects slow residual tilt. Heading follow uses incremental rotation near vertical where the projected front lens cannot determine yaw. The measured 10 ms timing adjustment applies only to the raw IMU used for motion diagnostics, gravity confidence and proxy row correction. The per-frame orientation and shutter stay on the video clock. Further camera modes and firmware versions need independent timing checks.
 
 ## Reproduce the checks
 
 Run `blood check`, `blood test` and the release build described in the README. The unit tests cover packed faces, all twelve cube boundaries, overlap blending, colour sampling, missing and shifted telemetry, sign changes in quaternions, rapid turns and movement across both poles.
 
-The optional end-to-end test uses Python 3 and an FFmpeg build with the `libx265` encoder to create a temporary synthetic file. Normal camera decoding requires only an HEVC decoder. From the repository root run
+The optional end-to-end test uses Python 3 and an FFmpeg build with `libx265` and `libx264` encoders to create a temporary synthetic file. Normal camera decoding requires only an HEVC decoder. From the repository root run
 
 ```sh
 python3 helpers/check-max.py ./reframe360
 ```
 
-On Windows pass the path to the built executable, for example `py helpers/check-max.py .\dist\reframe360.exe`. The test creates a 25 fps chart with six different face levels, timed orientation changes, an extra frame on one strip, synthetic IMU data and silent audio. It checks folder discovery, the camera and world views, preview and decoded H.264 output. It does not read user footage.
+On Windows pass the path to the built executable, for example `py helpers/check-max.py .\dist\reframe360.exe`. The test creates a 25 fps chart with six different face levels, timed orientation changes, an extra frame on one strip, synthetic IMU data and silent audio. It checks folder discovery, the camera and world views, calibrated synthetic LRV selection, the original override and decoded H.264 output. It exercises missing, truncated, mispaired and corrupt proxies and checks that export still reads the original. It does not read user footage.
 
 For a real-camera comparison, record a textured distant background with both cameras. Include a stationary interval, a fast pan, a tilt through vertical and a pass across each lens join. Use the same subject, resolution, projection, field of view, output rate and viewing direction. Align the initial view before comparing body hold against world lock. Measure background motion between frames, horizon drift, seam displacement and preview-to-export alignment. Inspect a frame-accurate seek near the end and check audio duration. Keep all recordings, derived frames and location information outside the repository.
 
-A single 29.97 fps MAX original was exercised on Windows x64 and Linux x86-64. Real near-vertical footage, direct X4 comparisons, other MAX frame rates and the macOS hardware path still require validation. Synthetic coverage alone cannot establish equal image quality.
+A single 29.97 fps MAX original was exercised on Windows x64 and Linux x86-64. The LRV model was checked against a single real 29.97 fps pair on Windows. Real near-vertical footage, direct X4 comparisons, other MAX frame rates and the macOS hardware path still require validation. Synthetic coverage alone cannot establish equal image quality.

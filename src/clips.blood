@@ -65,8 +65,16 @@ pub fn recording_list(asked: RecordingList) -> Reply needs { std.tasks.Tasks, st
         let (overview, colour, fps, frames, still) = try {
             if path.ends_with(".360") {
                 let shot = Shot.open(path, .World, 1.2, .Rec709)?
+                shot.prefer_max_lrv(false)
                 let view = View.Sphere { width: sheet.tile_width.to_f64(), height: sheet.tile_height.to_f64() }
-                let first = shot.stills([Exposure { frame: 0, views: [view] }], sheet.tile_width, sheet.tile_height)?
+                let exposures = [Exposure { frame: 0, views: [view] }]
+                let first = shot.stills(exposures, sheet.tile_width, sheet.tile_height) catch {
+                    error => {
+                        if !error.retry_max_original { fail error }
+                        shot.clip.max_lrv = .None
+                        shot.stills(exposures, sheet.tile_width, sheet.tile_height)?
+                    },
+                }
                 let overview = Overview {
                     camera: shot.clip.recording.camera.clone(), recorded_at: shot.clip.recording.recorded_at.clone(),
                     seconds: shot.clip.duration().round().to_u64(), colour_mode: shot.clip.recording.colour_mode.clone(), thumbnail: .None
@@ -132,7 +140,7 @@ pub fn recordings_in(folder: str, mut videos: Vec<str>) -> Vec<str> needs { std.
         } else if entry.name.ends_with(".360") || entry.name.ends_with(".insv") {
             found.push(path)
         } else if entry.name.ends_with(".lrv") && original_beside(path) == path {
-            // A GoPro companion uses different optics from either supported recording.
+            // A GoPro companion belongs to the .360 entry and has no independent recording identity.
             if std.sys.Fs.exists("${path[..path.len() - 4]}.360") ?? false { continue }
             found.push(path)
         } else if entry.name.ends_with(".mov") || entry.name.ends_with(".mp4") {

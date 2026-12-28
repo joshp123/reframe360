@@ -35,15 +35,20 @@ pub fn check_output_not_input(output_path: str, inputs: [str]) needs { std.sys.F
     }
 }
 
-/// Returns `[path, proxy_beside(path), original_beside(path)]` for collision protection.
+/// Protect the recording and its companions even when a preview falls back to the original.
 pub fn recording_and_paired(path: str) -> Vec<str> needs { std.sys.Fs } {
     if path.trim().is_empty() { return [] }
+    if path.ends_with(".360") {
+        let stem: view str = path[..path.len() - 4]
+        return [path.clone(), "${stem}.LRV", "${stem}.lrv"]
+    }
     [path.clone(), proxy_beside(path), original_beside(path)]
 }
 
 /// Collects every input path referenced by a shot (shot file, recording + proxy/original, tracks, and LUT).
 pub fn shot_referenced_inputs(shot_arg: str, spec: ShotSpec, color_grade: str) -> Vec<str> needs { std.sys.Fs } {
-    let inputs: Vec<str> = [shot_arg.clone(), spec.recording.clone(), proxy_beside(spec.recording), original_beside(spec.recording)]
+    let inputs = recording_and_paired(spec.recording)
+    inputs.push(shot_arg.clone())
     for f in spec.follow { inputs.push(f.track.clone()) }
     for k in spec.keep_in_frame { inputs.push(k.track.clone()) }
     if color_grade != "none" && color_grade != "rec709" && !color_grade.trim().is_empty() {
@@ -565,14 +570,17 @@ pub fn portable_name(path: str) -> str {
 
 /// `shot preview`: renders either a stills contact sheet (default / `.jpg`) or a fast proxy preview video (`.mp4`/`.mov`),
 /// always using the exact same `ResolvedShot` as `clip export` and explicitly stamping `is_preview: true`.
-pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+pub fn shot_preview(asked: ShotPreview, skip_max_lrv: bool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
     let spec = load_shot_spec(asked.shot)?
     if asked.output_path is .Some(out) {
         check_output_not_input(out, shot_referenced_inputs(asked.shot, spec, asked.color_grade))?
     }
     let grading = Grading.named(asked.color_grade)?
-    let source = proxy_beside(spec.recording)
-    let shot = Shot.open_with_options(source, spec.reference_frame, spec.heading_smoothing_s, spec.horizon_offset_deg, spec.lens_profile, grading)?
+    let src = preview_input(spec.recording, asked.original)?
+    let shot = Shot.open_with_options(src, spec.reference_frame, spec.heading_smoothing_s, spec.horizon_offset_deg, spec.lens_profile, grading)?
+    shot.prefer_max_lrv(asked.original || skip_max_lrv)
+    let source = shot.clip.video_path()
+    let source_quality = if std.text.ascii_lower_str(source).ends_with(".lrv") { "proxy" } else { "original" }
     let resolved = ResolvedShot.compile(spec, shot.clip.frame_rate)?
     let validation = validate_resolved_shot(shot, resolved)?
     let n = resolved.spec.duration_frames
@@ -615,7 +623,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
         let (interp_count, vfi_warning) = shot.render_resolved(resolved, start_f, end_f, pw, ph, out_path, labels, resolved.spec.sound is .Clip, { done => report(done, end_f - start_f) })?
         let facts = ShotPreviewFacts {
             is_preview: true
-            source_quality: if source.ends_with(".lrv") { "proxy" } else { "original" }
+            source_quality
             output_path: .Some(out_path)
             rendered_from: source
             start_frame: start_f
@@ -662,7 +670,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
     }
     let facts = ShotPreviewFacts {
         is_preview: true
-        source_quality: if source.ends_with(".lrv") { "proxy" } else { "original" }
+        source_quality
         output_path: asked.output_path.clone()
         rendered_from: source
         start_frame: start_f

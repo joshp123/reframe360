@@ -125,7 +125,7 @@ Every tool accepts `complaints` (`--complaints` on CLI). When `REFRAME360_COMPLA
 
 ## Supported Cameras
 
-- **GoPro MAX 5.6K** (experimental) reads body-fixed `.360` originals with two HEVC strips and GPMF telemetry. Use the original for both previews and exports. See [commands, format limits and tests](docs/GOPRO-MAX.md).
+- **GoPro MAX 5.6K** (experimental) reads body-fixed `.360` originals with two HEVC strips and GPMF telemetry. Keep an optional matching `.LRV` beside the `.360` for faster scouting, tracking and previews. Use `--original` for detailed checks. Exports always use the `.360`. See [commands, format limits and tests](docs/GOPRO-MAX.md).
 - **Insta360 X6, X5, X4, X4 Air:** Supported on raw `.insv` originals and `.lrv` proxies, including I-Log, standard Rec.709, bare lenses, ND filters, and lens guards (`--lens-profile auto|bare|nd|guard`).
 - **Dolby Vision (HLG):** Export with `--color-grade none` or a `.cube` LUT for HLG.
 - **X3 and older:** Unsupported.

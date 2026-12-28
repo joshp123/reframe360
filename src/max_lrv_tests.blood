@@ -1,0 +1,55 @@
+namespace reframe360
+
+test "MAX LRV projects camera axes into independent recentered lens crops" {
+    let a = max_lrv_records(max_lrv_test_file("EACO", false), "EACO")?
+    let b = max_lrv_records(max_lrv_test_file("FSFB", false), "FSFB")?
+    let c = max_lrv_pair(a, b)?
+    c.angles = Vec3 { x: 0.0, y: 180.0, z: 0.0 }
+    let lenses = max_lrv_lenses(c)?
+    let (front_x, front_y) = lenses[0].project(FORWARD)
+    let (back_x, back_y) = lenses[1].project(FORWARD.scaled(-1.0))
+    assert front_x == 351.5 && front_y == 351.5
+    assert back_x == 351.5 && back_y == 351.5
+    let right = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    let (x, y) = lenses[0].project(right)
+    let (u, v) = lenses[1].project(right)
+    assert (x - 683.48719).abs() < 0.0001 && y == 351.5
+    assert (x + u - 703.0).abs() < 0.0001 && v == 351.5
+    c.back.k[0] = 809.0
+    assert (try max_lrv_lenses(c)) is .Err(_)
+}
+
+test "MAX LRV gyro readout preserves the middle row and turns opposite ways above and below it" {
+    let rate = Vec3 { x: 0.0, y: 2.0, z: 0.0 }
+    let motion = [MotionSample { time: 1.0, turn_rate: rate, force: ZERO }]
+    let pose = max_lrv_pose(motion, 1.0, NO_ROTATION)
+    for lens in 0..2 {
+        let rows = pose.camera_from_world[lens]
+        assert (rows[0].apply(FORWARD).x - 0.021).abs() < 0.00001
+        assert rows[POSE_ROWS / 2].apply(FORWARD).x == 0.0
+        assert (rows[POSE_ROWS - 1].apply(FORWARD).x + 0.021).abs() < 0.00001
+    }
+}
+
+test "MAX LRV requires the original creation time, frame clock and coverage" {
+    let video = max_test_strip(0)
+    video.width = 1408
+    video.height = 704
+    video.codec_name = "h264"
+    video.tags.handler_name = "GoPro H.264"
+    let data = MaxStream { index: 3, codec_type: "data", codec_tag_string: "gpmd", start_pts: 0 }
+    let probe = MaxProbe { streams: [video, data] }
+    probe.format.tags.creation_time = "2021-01-02T03:04:05Z"
+    let began = (try std.time.parse_rfc3339(probe.format.tags.creation_time)).ok()
+    let rate = FrameRate { frames: 30000, seconds: 1001 }
+    assert max_lrv_layout(probe, rate, 30, began)? == 3
+    assert max_lrv_layout(probe, rate, 29, began)? == 3
+    assert (try max_lrv_layout(probe, rate, 31, began)) is .Err(_)
+    assert (try max_lrv_layout(probe, rate, 28, began)) is .Err(_)
+    assert (try max_lrv_layout(probe, FrameRate { frames: 30, seconds: 1 }, 30, began)) is .Err(_)
+    probe.streams[1].start_pts = 1
+    assert (try max_lrv_layout(probe, rate, 30, began)) is .Err(_)
+    probe.streams[1].start_pts = 0
+    probe.format.tags.creation_time = "2021-01-02T03:04:06Z"
+    assert (try max_lrv_layout(probe, rate, 30, began)) is .Err(_)
+}

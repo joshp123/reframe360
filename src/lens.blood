@@ -17,6 +17,8 @@ pub struct FisheyeLens {
     pub lens_from_camera: Mat3
     /// How much a filter or guard over the lens enlarges the picture 90° from its axis; 1 without one.
     pub cover_scale: f64
+    /// MAX LRV radial coefficients in preview pixels per odd power of the ray angle.
+    pub max_radial: Option<[f64; 5]> = .None
 }
 
 pub const CALIBRATION_NUMBERS_PER_LENS: u64 = 27
@@ -51,6 +53,12 @@ pub fn FisheyeLens.from_calibration(numbers: [f64], window_side: f64, lens_px: f
 /// Where a direction in the camera's frame lands in this lens's picture, in pixels.
 pub fn FisheyeLens.project(lens: FisheyeLens, direction: Vec3) -> (f64, f64) {
     let ray = lens.lens_from_camera.apply(direction).normalized()
+    if lens.max_radial is .Some(k) {
+        let planar = ray.x.hypot(ray.y)
+        if planar < 1.0e-12 { return (lens.centre_x, lens.centre_y) }
+        let scale = max_lrv_radius(k, std.f64.atan2(planar, ray.z)) / planar
+        return (lens.centre_x + ray.x * scale, lens.centre_y + ray.y * scale * lens.focal_y)
+    }
     let inverse_depth = 1.0 / (ray.z + lens.mirror)
     let x = ray.x * inverse_depth
     let y = ray.y * inverse_depth

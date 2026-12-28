@@ -8,7 +8,7 @@ priv const PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-2
 /// What the agent is told before it sees any tool.
 priv const INSTRUCTIONS: str = "Turns GoPro MAX 5.6K (.360) and Insta360 (.insv/.lrv) recordings into clean flat video clips ready for an NLE such as DaVinci Resolve.
 
-For MAX, supply the original .360 file and use lens_profile auto. Previews and exports both decode the original. GoPro .LRV companions are unsupported.
+For MAX, supply the original .360 file and use lens_profile auto. For scouting, tracking and previews, a matching .LRV beside the .360 is used automatically after verification. Set original to true to check fine detail. The .360 supplies timing, pose, audio and final export pixels.
 
 Scope boundary:
 - reframe360 owns ONLY 360° work that requires the full sphere, dual-lens calibration, or camera IMU telemetry: folder/recording scouting, spherical subject tracking, virtual camera direction/projection/FOV, FlowState horizon levelling, dual-lens stitching, virtual shutter motion blur, camera-coupled speed ramps/freezes/slow-motion, Log/LUT/Rec.709 export, and flat-clip QC inspection (`clip_inspect`, `clip_frames`).

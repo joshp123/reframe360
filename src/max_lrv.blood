@@ -1,0 +1,137 @@
+/// Optional body-fixed dual-fisheye proxy for a GoPro MAX 5.6K original.
+namespace reframe360
+
+priv const MAX_LRV_SIDE: u64 = 704
+
+priv fn max_lrv_decode_problem() -> Problem {
+    Problem { message: "Could not decode the MAX LRV video", is_ours: false, retry_max_original: true }
+}
+
+pub struct MaxLrv {
+    pub path: str
+    pub lenses: [FisheyeLens; 2]
+}
+
+pub fn Clip.video_path(clip: Clip) -> str {
+    if clip.max_lrv is .Some(proxy) { proxy.path.clone() } else { clip.path.clone() }
+}
+
+/// Opt in only at a preview call site, after the original has opened successfully.
+/// The camera clock and telemetry always come from that original.
+pub fn Shot.prefer_max_lrv(mut shot: Shot, original: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if original || !shot.clip.is_max() { return }
+    if max_lrv_beside(shot.clip.path) is .Some(path) {
+        shot.clip.max_lrv = (try verified_max_lrv(shot.clip, path)).ok()
+    }
+}
+
+priv fn max_lrv_beside(original: str) -> Option<str> needs { std.sys.Fs } {
+    if !original.ends_with(".360") { return .None }
+    let stem: view str = original[..original.len() - 4]
+    let chosen: Option<str> = .None
+    let previous: Option<std.sys.Stat> = .None
+    for path in ["${stem}.LRV", "${stem}.lrv"] {
+        let stat = (try std.sys.Fs.lstat(path)).ok() ?? continue
+        if !(stat.kind is .File) || stat.len == 0 { return .None }
+        if previous is .Some(other) {
+            // Both spellings can reach the same file on case-insensitive hosts.
+            if stat.file_id() != other.file_id() { return .None }
+        } else {
+            chosen = .Some(path.clone())
+            previous = .Some(stat)
+        }
+    }
+    chosen
+}
+
+priv fn max_lrv_layout(probe: MaxProbe, rate: FrameRate, frames: u64, began: Option<std.time.Timestamp>) -> u64 fails { Problem } {
+    let videos = [i for i in 0..probe.streams.len() if probe.streams[i].codec_type == "video"]
+    let data = [i for i in 0..probe.streams.len() if probe.streams[i].codec_type == "data" && probe.streams[i].codec_tag_string == "gpmd"]
+    if videos.len() != 1 || data.len() != 1 { fail problem("Expected one MAX LRV video and one telemetry track") }
+    let v = probe.streams[videos[0]]
+    let gpmd = probe.streams[data[0]]
+    if v.codec_name != "h264" || !v.tags.handler_name.contains("GoPro") || v.width != 2 * MAX_LRV_SIDE || v.height != MAX_LRV_SIDE
+        || !(v.pix_fmt == "yuv420p" || v.pix_fmt == "yuvj420p") || v.color_space != "bt709" || v.color_transfer != "bt709"
+        || !(v.color_range == "pc" || v.color_range == "tv") || v.side_data_list.any({ d => d.rotation != 0.0 }) {
+        fail problem("Unsupported MAX LRV video layout")
+    }
+    let proxy_rate = parse_frame_rate(v.r_frame_rate) ?? fail problem("Missing MAX LRV rate")
+    let count = max_frames(v, proxy_rate)?
+    let start = (try std.time.parse_rfc3339(probe.format.tags.creation_time)).ok()
+    if began is .None || start != began || gpmd.start_pts != 0 || proxy_rate.frames != rate.frames || proxy_rate.seconds != rate.seconds
+        || count < frames || count - frames > 1 {
+        fail problem("The MAX LRV clock does not match the paired frames")
+    }
+    gpmd.index
+}
+
+priv fn verified_max_lrv(clip: Clip, path: str) -> MaxLrv needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let profile = max_lrv_metadata(clip.path, path)?
+    let lenses = max_lrv_lenses(profile)?
+    let index = max_lrv_layout(max_stream_info(path)?, clip.frame_rate, clip.frame_count, clip.began)?
+    let expected = clip.max_sensor_id ?? fail problem("No MAX sensor reference")
+    // Compare the entire timed GPMF payload in memory. Never save the data or its fingerprint in the shot.
+    if std.hash.blake3(max_sensor_bytes(path, index)?) != expected {
+        fail problem("The MAX LRV has different sensor samples")
+    }
+    MaxLrv { path: path.clone(), lenses }
+}
+
+priv fn max_lrv_radius(k: [f64; 5], theta: f64) -> f64 {
+    let t = theta * theta
+    theta * (k[0] + t * (k[1] + t * (k[2] + t * (k[3] + t * k[4]))))
+}
+
+priv fn max_lrv_lens_model(lens: MaxLrvLens, turn: Quat) -> FisheyeLens fails { Problem } {
+    // Measured against corresponding MAX EAC rays. FSFB stores re-centred
+    // 3008-pixel square crops, so the raw sensor's CTRX/CTRY are already accounted for.
+    let scale = MAX_LRV_SIDE.to_f64() / 3008.0
+    let k = lens.k
+    for i in 0..5 { k[i] *= scale }
+    let centre = (MAX_LRV_SIDE.to_f64() - 1.0) * 0.5
+    let horizon = max_lrv_radius(k, PI * 0.5)
+    if !(horizon >= 325.0 && horizon <= 342.0 && (horizon * lens.stretch - horizon).abs() <= 5.0) {
+        fail problem("Unsupported MAX LRV radial scale")
+    }
+    let previous = 0.0
+    for i in 1..=94 {
+        let r = max_lrv_radius(k, radians(i.to_f64()))
+        if !(r > previous && r * lens.stretch.max(1.0) < centre - 2.0) { fail problem("Unsupported MAX LRV lens coverage") }
+        previous = r
+    }
+    FisheyeLens {
+        mirror: 0.0, focal_x: 1.0, focal_y: lens.stretch, centre_x: centre, centre_y: centre,
+        distortion: [0.0; 13], lens_from_camera: turn.matrix(), cover_scale: 1.0, max_radial: .Some(k)
+    }
+}
+
+priv fn max_lrv_lenses(profile: MaxLrvCalibration) -> [FisheyeLens; 2] fails { Problem } {
+    let angle = profile.angles
+    let back = Quat.about_z(-radians(angle.z)).after(Quat.about_x(radians(angle.x))).after(Quat.about_y(radians(angle.y)))
+    [max_lrv_lens_model(profile.front, NO_ROTATION)?, max_lrv_lens_model(profile.back, back)?]
+}
+
+/// MAX's FSFB images retain rolling shutter. A fit of proxy feature displacement
+/// against the timed gyro during fast pans gave about 21 ms from top to bottom.
+/// Apply only the row's relative rotation, preserving the EAC exposure-centre
+/// pose in world, camera-heading and rigid camera modes alike.
+priv const MAX_LRV_READOUT_S: f64 = 0.021
+
+priv fn max_lrv_pose(motion: [MotionSample], time: f64, middle: Quat) -> FramePose {
+    let rows = [middle.matrix(); 17]
+    for row in 0..POSE_ROWS {
+        if row == POSE_ROWS / 2 { continue }
+        let dt = (row.to_f64() / (POSE_ROWS - 1).to_f64() - 0.5) * MAX_LRV_READOUT_S
+        let t = time + dt * 0.5
+        let next = motion.partition_point { s => s.time < t }
+        let before = motion[if next == 0 { 0 } else { next - 1 }]
+        let after = motion[std.num.min(next, motion.len() - 1)]
+        let rate = before.turn_rate
+        if after.time > before.time {
+            let frac = (t - before.time) / (after.time - before.time)
+            rate = rate.plus(after.turn_rate.minus(rate).scaled(frac))
+        }
+        rows[row] = Quat.from_rotation_vector(rate.scaled(-dt)).after(middle).matrix()
+    }
+    FramePose { camera_from_world: [rows, rows] }
+}

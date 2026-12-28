@@ -20,7 +20,7 @@ priv struct RecordingInspectFacts {
     low_gravity_trust_ranges: Vec<LowGravityRange>
 }
 
-pub fn recording_inspect(asked: RecordingInspect) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+pub fn recording_inspect(asked: RecordingInspect, skip_max_lrv: bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
     let protected = recording_and_paired(asked.input_path)
     if asked.shot is .Some(s) { protected.push(s.clone()) }
     if asked.output_path is .Some(out) { check_output_not_input(out, protected)? }
@@ -28,14 +28,9 @@ pub fn recording_inspect(asked: RecordingInspect) -> Reply needs { std.tasks.Tas
     if asked.yaw is .Some(_) {
         Projection.validate_fov(asked.projection, asked.fov)?
     }
-    let looked_at = if asked.original {
-        let orig = original_beside(asked.input_path)
-        if orig.ends_with(".lrv") { fail problem("no .insv original beside ${asked.input_path}; omit `original` to inspect the proxy") }
-        orig
-    } else {
-        proxy_beside(asked.input_path)
-    }
-    let shot = Shot.open_with_options(looked_at, asked.reference_frame, asked.heading_smoothing_s, HorizonOffset {}, asked.lens_profile, .Rec709)?
+    let src = preview_input(asked.input_path, asked.original)?
+    let shot = Shot.open_with_options(src, asked.reference_frame, asked.heading_smoothing_s, HorizonOffset {}, asked.lens_profile, .Rec709)?
+    shot.prefer_max_lrv(asked.original || skip_max_lrv)
     let clip = shot.clip
     let resolved_opt: Option<ResolvedShot> = match asked.shot {
         .Some(s) => {
@@ -103,7 +98,7 @@ pub fn recording_inspect(asked: RecordingInspect) -> Reply needs { std.tasks.Tas
         clip.time_of(max_f).max(end)
     }
     let facts = RecordingInspectFacts {
-        looked_at
+        looked_at: clip.video_path()
         camera: clip.recording.camera.clone()
         recorded_colour: clip.colour.name()
         seconds: hundredths(clip.duration())
