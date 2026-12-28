@@ -1,0 +1,127 @@
+namespace reframe360
+
+priv fn max_tag(mut dst: Vec<u8>, key: str, kind: u8, size: u8, content: [u8]) {
+    dst.push_bytes(std.bytes.of_str(key))
+    dst.push(kind)
+    dst.push(size)
+    dst.push_u16_be((content.len() / size.to_u64()).to_u16())
+    dst.push_bytes(content)
+    while dst.len() % 4 != 0 { dst.push(0) }
+}
+
+priv fn max_test_stream(mut device: Vec<u8>, tag: str, step: u64, stamp: u64, rows: u64, value: [u8]) {
+    let stream: Vec<u8> = []
+    let time: Vec<u8> = []
+    time.push_u64_be(stamp)
+    max_tag(mut stream, "STMP", 'J', 8, time)
+    let total: Vec<u8> = []
+    total.push_u32_be((100 + (step + 1) * rows).to_u32())
+    max_tag(mut stream, "TSMP", 'L', 4, total)
+    if tag == "GYRO" || tag == "ACCL" {
+        // A 90 degree turn around body Z, as in the MAX's MTRX.
+        let axes: Vec<u8> = []
+        for v in [0u32, 0xbf800000, 0, 0x3f800000, 0, 0, 0, 0, 0x3f800000] { axes.push_u32_be(v) }
+        max_tag(mut stream, "MTRX", 'f', 36, axes)
+    }
+    if tag != "SHUT" { max_tag(mut stream, "SCAL", 's', 2, [0, 100]) }
+    let payload: Vec<u8> = []
+    for _ in 0..rows { payload.push_bytes(value) }
+    max_tag(mut stream, tag, if tag == "SHUT" { 'f' } else { 's' }, value.len().to_u8(), payload)
+    max_tag(mut device, "STRM", 0, 1, stream)
+}
+
+/// Synthetic 25 fps camera. Sample counters deliberately start at a non-zero offset.
+priv fn max_gpmf_fixture(with_image_orientation: bool) -> Vec<u8> {
+    max_imu_fixture(with_image_orientation, 999_900, 999_900, 3)
+}
+
+priv fn max_imu_fixture(with_image_orientation: bool, gyro_start: u64, accel_start: u64, imu_packets: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for step in 0..3 {
+        let offset = 40_000 * step
+        let start = 1_000_000 + offset
+        let device: Vec<u8> = []
+        max_tag(mut device, "DVNM", 'c', 1, b"MAX")
+        max_test_stream(mut device, "CORI", step, start, 1, [0, 60, 0, 0, 255, 176, 0, 0])
+        if with_image_orientation { max_test_stream(mut device, "IORI", step, start, 1, [0, 0, 0, 100, 0, 0, 0, 0]) }
+        max_test_stream(mut device, "GRAV", step, start, 1, [0, 0, 0, 100, 0, 0])
+        max_test_stream(mut device, "SHUT", step, start, 1, [60, 0, 0, 0])
+        if step < imu_packets {
+            max_test_stream(mut device, "GYRO", step, gyro_start + offset, 32, [0, 200, 254, 212, 1, 144])
+            max_test_stream(mut device, "ACCL", step, accel_start + offset, 8, [0, 0, 252, 43, 0, 0])
+        }
+        max_tag(mut data, "DEVC", 0, 1, device)
+    }
+    data
+}
+
+test "MAX GPMF aligns frame channels, maps signed motion axes and keeps its sub-frame clock" {
+    let data = max_gpmf_fixture(true)
+    let sensors = parse_max_gpmf(data, 2, 25.0)?
+    assert sensors.cori.len() == 2 && sensors.iori.len() == 2
+    assert (sensors.cori[1].w - 0.6).abs() < 1.0e-8 && (sensors.cori[1].y + 0.8).abs() < 1.0e-8
+    assert sensors.iori[1].x == 1.0 && sensors.gravity[1].y == 1.0
+    assert sensors.shutters.len() == 2 && sensors.shutters[0] == 1.0 / 128.0
+    assert sensors.motion.len() == 96
+    assert (sensors.motion[0].time + 0.0101).abs() < 1.0e-8
+    assert (sensors.motion[65].time - 0.07115).abs() < 1.0e-8
+    let rate = sensors.motion[0].turn_rate
+    assert rate.x == -2.0 && rate.y == -3.0 && rate.z == -4.0
+    assert (sensors.motion[1].force.y + 1.0).abs() < 0.001
+}
+
+test "MAX GPMF accepts a missing IORI and extra tail rows but never extrapolates missing frames" {
+    let data = max_gpmf_fixture(false)
+    let sensors = parse_max_gpmf(data, 1, 25.0)?
+    assert sensors.iori.len() == 1 && sensors.iori[0].w == 1.0
+    assert sensors.cori.len() == 1 && sensors.gravity.len() == 1
+    assert (try parse_max_gpmf(data, 4, 25.0)) is .Err(_)
+    assert (try parse_max_gpmf(data, 0, 25.0)) is .Err(_)
+    assert (try parse_max_gpmf(data, 3, 30000.0 / 1001.0)) is .Err(_)
+}
+
+test "MAX GPMF rejects truncated blocks, zero scales, gaps and invalid vectors" {
+    let data = max_gpmf_fixture(true)
+    assert (try parse_max_gpmf([], 1, 25.0)) is .Err(_)
+    assert (try parse_max_gpmf(data.view_of()[0..data.len() - 1], 2, 25.0)) is .Err(_)
+    for tag in ["CORI", "GRAV", "SHUT", "SCAL"] {
+        let malformed = data.clone()
+        let at = std.bytes.find(data, 0, data.len(), std.bytes.of_str(tag))
+        for i in 0..malformed[at + 5].to_u64() { malformed[at + 8 + i] = 0 }
+        assert (try parse_max_gpmf(malformed, 2, 25.0)) is .Err(_)
+    }
+    let counter = std.bytes.find(data, 0, data.len(), b"TSMP")
+    data[counter + 11] = 99
+    assert (try parse_max_gpmf(data, 2, 25.0)) is .Err(_)
+}
+
+test "MAX GPMF catches a time-shifted frame channel even when its sample count matches" {
+    let data = max_gpmf_fixture(true)
+    let second = std.bytes.find(data, std.bytes.find(data, 0, data.len(), b"STMP") + 4, data.len(), b"STMP")
+    // The second stream is IORI. Shift its first packet 8192 us within a frame.
+    data[second + 14] += 32
+    assert (try parse_max_gpmf(data, 3, 25.0)) is .Err(_)
+}
+
+test "MAX GPMF rejects shifted or prematurely ended IMU streams with valid rates and counters" {
+    // MAX can start GYRO and ACCL slightly before the first CORI (146 and 1836 us here).
+    let valid = max_imu_fixture(true, 999_854, 998_164, 3)
+    assert parse_max_gpmf(valid, 3, 25.0)?.motion.len() == 96
+    let late_gyro = max_imu_fixture(true, 1_999_854, 998_164, 3)
+    let early_accel = max_imu_fixture(true, 999_854, 498_164, 3)
+    let short_imu = max_imu_fixture(true, 999_854, 998_164, 1)
+    assert (try parse_max_gpmf(late_gyro, 3, 25.0)) is .Err(_)
+    assert (try parse_max_gpmf(early_accel, 3, 25.0)) is .Err(_)
+    assert (try parse_max_gpmf(short_imu, 3, 25.0)) is .Err(_)
+}
+
+test "MAX GPMF interpolates acceleration on the gyro clock and clamps its endpoints" {
+    let data = max_gpmf_fixture(true)
+    let at = std.bytes.find(data, 0, data.len(), b"ACCL") + 8
+    for i in 0..6 { data[at + i] = 0 }
+    let samples = parse_max_gpmf(data, 3, 25.0)?.motion
+    assert samples[0].force.length() == 0.0
+    assert (samples[1].force.y + 0.25).abs() < 0.001
+    assert (samples[4].force.y + 1.0).abs() < 0.001
+    assert (samples[95].force.y + 1.0).abs() < 0.001
+}

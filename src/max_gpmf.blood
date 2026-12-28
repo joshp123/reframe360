@@ -1,0 +1,328 @@
+/// GoPro MAX sensor packets (GPMF), concatenated in presentation order from the gpmd track.
+/// See https://gopro.github.io/gpmf-parser/ for the big-endian field format and sensor tags.
+namespace reframe360
+
+/// One CORI, GRAV, IORI and exposure per complete video frame. Orientation and gravity are
+/// in GoPro coordinates. Motion samples use the same camera axes and units as Recording.
+pub struct MaxTelemetry {
+    pub cori: Vec<Quat>
+    pub iori: Vec<Quat>
+    pub gravity: Vec<Vec3>
+    pub shutters: Vec<f64>
+    pub motion: Vec<MotionSample>
+}
+
+/// A checked field within its enclosing record. The value excludes alignment padding.
+@derive(Copy)
+priv struct MaxField {
+    at: u64 = 0
+    size: u64 = 0
+    count: u64 = 0
+    kind: u8 = 0
+}
+
+priv fn max_field(bytes: [u8], mut cursor: u64) -> MaxField fails { Problem } {
+    if bytes.len() - cursor < 8 { fail problem("Truncated GoPro GPMF header. Copy the original .360 file again") }
+    let at = cursor + 8
+    let size = bytes[cursor + 5].to_u64()
+    let count = bytes.load_u16_be(cursor + 6).to_u64()
+    let kind = bytes[cursor + 4]
+    let span = (size * count + 3) / 4 * 4
+    if span > bytes.len() - at { fail problem("GoPro GPMF field crosses its record. Check the original .360 file") }
+    cursor = at + span
+    MaxField { at, size, count, kind }
+}
+
+/// One group of rows from a STRM, with the time of its first sample on the sensor clock.
+priv struct MaxPacket {
+    first_us: u64
+    rows: u64
+    payload: u64
+    scale: f64
+    matrix: Mat3
+}
+
+priv struct MaxChannel {
+    packets: Vec<MaxPacket> = []
+    count: u64 = 0
+    last_total: Option<u64> = .None
+}
+
+priv struct MaxStreams {
+    cori: MaxChannel = MaxChannel {}
+    iori: MaxChannel = MaxChannel {}
+    gravity: MaxChannel = MaxChannel {}
+    shutter: MaxChannel = MaxChannel {}
+    gyro: MaxChannel = MaxChannel {}
+    accel: MaxChannel = MaxChannel {}
+}
+
+priv fn max_float(bytes: [u8], at: u64) -> f64 {
+    std.f32.from_bits(bytes.load_u32_be(at)).to_f64()
+}
+
+priv fn max_matrix_row(bytes: [u8], at: u64) -> Vec3 {
+    Vec3 { x: max_float(bytes, at), y: max_float(bytes, at + 4), z: max_float(bytes, at + 8) }
+}
+
+priv fn max_matrix(bytes: [u8], field: MaxField) -> Mat3 fails { Problem } {
+    if field.kind != 'f' || field.size * field.count != 36 { fail problem("Expected a 3x3 GoPro IMU matrix in MTRX") }
+    let x = max_matrix_row(bytes, field.at)
+    let y = max_matrix_row(bytes, field.at + 12)
+    let z = max_matrix_row(bytes, field.at + 24)
+    if !((x.length() - 1.0).abs() < 0.05 && (y.length() - 1.0).abs() < 0.05 && (z.length() - 1.0).abs() < 0.05
+        && (x.cross(y).dot(z) - 1.0).abs() < 0.05) {
+        fail problem("Invalid GoPro IMU axis mapping in MTRX")
+    }
+    Mat3 { x, y, z }
+}
+
+priv fn MaxChannel.append(mut channel: MaxChannel, move packet: MaxPacket, total: Option<u64>) fails { Problem } {
+    let n = channel.packets.len()
+    if n > 0 && packet.first_us <= channel.packets[n - 1].first_us {
+        fail problem("GoPro sensor clock moved backwards. Use one original .360 recording")
+    }
+    // A chapter can start part-way through a camera's cumulative sample counter.
+    if total is .Some(now) {
+        if channel.last_total is .Some(previous) {
+            if now != previous + packet.rows { fail problem("Gap in GoPro sensor samples. Check the original .360 file") }
+        }
+    }
+    channel.last_total = total
+    channel.count += packet.rows
+    channel.packets.push(packet)
+}
+
+/// Walk only the fixed DEVC / STRM hierarchy. Other streams can use different
+/// value types and scales, and their data is neither interpreted nor retained.
+priv fn MaxStreams.read_stream(mut streams: MaxStreams, bytes: [u8], start: u64) fails { Problem } {
+    let cursor: u64 = 0
+    let stamp = MaxField {}
+    let total = MaxField {}
+    let divisor = MaxField {}
+    let matrix = MaxField {}
+    let data = MaxField {}
+    while cursor < bytes.len() {
+        let field = max_field(bytes, mut cursor)?
+        let key = bytes[field.at - 8..field.at - 4]
+        if key.eq("STMP") { stamp = field }
+        else if key.eq("TSMP") { total = field }
+        else if key.eq("SCAL") { divisor = field }
+        else if key.eq("MTRX") { matrix = field }
+        else if key.eq("CORI") || key.eq("IORI") || key.eq("GRAV") || key.eq("SHUT") || key.eq("GYRO") || key.eq("ACCL") {
+            if data.at != 0 { fail problem("Duplicate sensor data in one GoPro GPMF stream") }
+            data = field
+        }
+    }
+    if data.at == 0 { return }
+    let key = bytes[data.at - 8..data.at - 4]
+    let width: u64 = if key.eq("SHUT") { 4 } else if key.eq("CORI") || key.eq("IORI") { 8 } else { 6 }
+    let expected: u8 = if key.eq("SHUT") { 'f' } else { 's' }
+    if data.size != width || data.kind != expected || data.count == 0 {
+        fail problem("Unexpected sensor row format. Use a GoPro MAX 5.6K .360 recording")
+    }
+    if stamp.kind != 'J' || stamp.size != 8 || stamp.count != 1 { fail problem("Missing or invalid GoPro sensor timestamp (STMP)") }
+    let cumulative: Option<u64> = .None
+    if total.at != 0 {
+        if total.kind != 'L' || total.size != 4 || total.count != 1 { fail problem("Invalid GoPro sensor counter (TSMP)") }
+        cumulative = .Some(bytes.load_u32_be(total.at).to_u64())
+    }
+    let scale = 1.0
+    if expected == 's' {
+        if divisor.kind != 's' || divisor.size != 2 || divisor.count != 1 { fail problem("Missing or invalid GoPro sensor scale (SCAL)") }
+        scale = bytes.load_i16_be(divisor.at).to_f64()
+        if scale <= 0.0 { fail problem("GoPro sensor scale (SCAL) must be positive") }
+    }
+    let packet = MaxPacket {
+        first_us: bytes.load_u64_be(stamp.at), rows: data.count, payload: start + data.at, scale
+        matrix: if key.eq("GYRO") || key.eq("ACCL") { max_matrix(bytes, matrix)? } else { ZERO_MATRIX }
+    }
+    if key.eq("CORI") { streams.cori.append(move packet, cumulative)? }
+    else if key.eq("IORI") { streams.iori.append(move packet, cumulative)? }
+    else if key.eq("GRAV") { streams.gravity.append(move packet, cumulative)? }
+    else if key.eq("SHUT") { streams.shutter.append(move packet, cumulative)? }
+    else if key.eq("GYRO") { streams.gyro.append(move packet, cumulative)? }
+    else { streams.accel.append(move packet, cumulative)? }
+}
+
+priv fn read_max_streams(bytes: [u8]) -> MaxStreams fails { Problem } {
+    let streams = MaxStreams {}
+    let cursor: u64 = 0
+    while cursor < bytes.len() {
+        let device = max_field(bytes, mut cursor)?
+        if !bytes[device.at - 8..device.at - 4].eq("DEVC") { continue }
+        if device.kind != 0 { fail problem("Invalid GoPro GPMF device record") }
+        let fields = bytes[device.at..device.at + device.size * device.count]
+        let inner: u64 = 0
+        while inner < fields.len() {
+            let stream = max_field(fields, mut inner)?
+            if !fields[stream.at - 8..stream.at - 4].eq("STRM") { continue }
+            if stream.kind != 0 { fail problem("Invalid GoPro GPMF stream record") }
+            streams.read_stream(fields[stream.at..stream.at + stream.size * stream.count], device.at + stream.at)?
+        }
+    }
+    streams
+}
+
+@derive(Copy)
+priv struct MaxClock { first_us: u64, frames: u64, fps: f64 }
+
+/// A frame-aligned stream can have up to two extra rows at the tail: the two
+/// HEVC tracks and the final GPMF packet need not end on the same frame.
+priv fn MaxChannel.check_frames(channel: MaxChannel, clock: MaxClock, key: str) fails { Problem } {
+    if channel.count < clock.frames || channel.count - clock.frames > 2 {
+        fail problem("GoPro $key has ${channel.count} samples for ${clock.frames} video frames. Use an untrimmed MAX 5.6K recording")
+    }
+    // Counts alone cannot distinguish extra trailing rows from a leading offset.
+    // Test the first timestamp of every packet against video time to 1 ms.
+    let frame: u64 = 0
+    for packet in channel.packets {
+        let expected = clock.first_us.to_f64() + frame.to_f64() * 1.0e6 / clock.fps
+        if (packet.first_us.to_f64() - expected).abs() > 1000.0 {
+            fail problem("GoPro $key timestamps do not match the video frame clock. Check the original .360 file")
+        }
+        frame += packet.rows
+    }
+}
+
+priv fn max_vector(bytes: [u8], at: u64, scale: f64) -> Vec3 {
+    Vec3 {
+        x: bytes.load_i16_be(at).to_f64() / scale
+        y: bytes.load_i16_be(at + 2).to_f64() / scale
+        z: bytes.load_i16_be(at + 4).to_f64() / scale
+    }
+}
+
+priv fn MaxChannel.rotations(channel: MaxChannel, bytes: [u8], frames: u64) -> Vec<Quat> fails { Problem } {
+    let rotations: Vec<Quat> = Vec.with_capacity(frames)
+    for packet in channel.packets {
+        for i in 0..packet.rows {
+            if rotations.len() == frames { return rotations }
+            let at = packet.payload + i * 8
+            let w = bytes.load_i16_be(at).to_f64() / packet.scale
+            let v = max_vector(bytes, at + 2, packet.scale)
+            if (v.dot(v) + w * w - 1.0).abs() > 0.02 { fail problem("Invalid GoPro orientation quaternion. Check the original .360 file") }
+            rotations.push(Quat { x: v.x, y: v.y, z: v.z, w }.normalized())
+        }
+    }
+    rotations
+}
+
+@derive(Copy)
+priv struct MaxSensorRow { time: f64, value: Vec3 }
+
+/// On MAX 5.6K, a frame's orientation agrees with the raw IMU about 10 ms after
+/// its timestamp. Measured from integrated gyro vs adjacent CORI rotations at
+/// 29.97 fps, consistent with the picture lag in orbis-reframe's MAX notes.
+/// Shift only the high-rate IMU. CORI, GRAV and SHUT already index video frames.
+priv const MAX_PICTURE_LAG_S: f64 = 0.010
+
+/// Read each sensor once. Avoid a second full copy of the high-rate IMU track.
+@derive(Copy)
+priv struct MaxCursor {
+    packet: u64 = 0
+    row: u64 = 0
+    base: f64 = 0.0
+    step: f64 = 0.0
+    nominal_hz: f64
+}
+
+/// STMP dates the first row in each packet. Interpolate up to the following
+/// packet, reusing the last measured rate at the end of the file.
+priv fn MaxCursor.next(mut cursor: MaxCursor, channel: MaxChannel, bytes: [u8], origin_us: u64) -> Option<MaxSensorRow> fails { Problem } {
+    let p = cursor.packet
+    if p == channel.packets.len() { return .None }
+    let packet = channel.packets[p]
+    if cursor.row == 0 {
+        cursor.base = (packet.first_us.to_f64() - origin_us.to_f64()) / 1.0e6 - MAX_PICTURE_LAG_S
+        if cursor.step == 0.0 { cursor.step = 1.0 / cursor.nominal_hz }
+        if p + 1 < channel.packets.len() {
+            cursor.step = (channel.packets[p + 1].first_us - packet.first_us).to_f64() / (1.0e6 * packet.rows.to_f64())
+            let ratio = cursor.step * cursor.nominal_hz
+            if ratio < 0.5 || ratio > 2.0 { fail problem("GoPro IMU timestamps do not match the sample rate") }
+        }
+    }
+    let time = cursor.base + cursor.row.to_f64() * cursor.step
+    let body = packet.matrix.apply(max_vector(bytes, packet.payload + 6 * cursor.row, packet.scale))
+    // MTRX maps the sensor into body axes. Our camera uses right, down and forward.
+    let value = Vec3 { x: -body.y, y: -body.x, z: -body.z }
+    cursor.row += 1
+    if cursor.row == packet.rows { cursor.packet += 1; cursor.row = 0 }
+    .Some(MaxSensorRow { time, value })
+}
+
+/// Counters and sample rates survive a shift of the entire IMU track. Require
+/// the first raw timestamp within one frame of CORI and corrected coverage to
+/// within one frame of the last picture. Extra sensor rows at the tail are OK.
+priv fn MaxChannel.check_coverage(channel: MaxChannel, clock: MaxClock, last_time: f64, key: str) fails { Problem } {
+    let period = 1.0 / clock.fps
+    let start = (channel.packets[0].first_us.to_f64() - clock.first_us.to_f64()) / 1.0e6
+    let last_frame = (clock.frames - 1).to_f64() * period
+    if start.abs() > period || last_time + period < last_frame {
+        fail problem("GoPro $key timestamps do not cover the video frame clock. Check the original .360 file")
+    }
+}
+
+/// The accelerometer runs at about a quarter of the gyro rate. Interpolate
+/// at each gyro timestamp and hold the nearest value outside its range.
+priv fn max_motion(streams: MaxStreams, bytes: [u8], clock: MaxClock) -> Vec<MotionSample> fails { Problem } {
+    let origin = clock.first_us
+    let gyro = MaxCursor { nominal_hz: 800.0 }
+    let accel = MaxCursor { nominal_hz: 200.0 }
+    if streams.gyro.count == 0 { fail problem("GoPro recording needs a GYRO stream") }
+    let before = accel.next(streams.accel, bytes, origin)? ?? fail problem("GoPro recording needs an ACCL stream")
+    let after = before
+    let motion: Vec<MotionSample> = Vec.with_capacity(streams.gyro.count)
+    while gyro.next(streams.gyro, bytes, origin)? is .Some(row) {
+        while after.time < row.time {
+            before = after
+            after = accel.next(streams.accel, bytes, origin)? ?? break
+        }
+        let force = before.value
+        if after.time > before.time {
+            let frac = (row.time - before.time) / (after.time - before.time)
+            force = force.plus(after.value.minus(force).scaled(frac))
+        }
+        motion.push(MotionSample { time: row.time, turn_rate: row.value, force: force.scaled(1.0 / 9.80665) })
+    }
+    streams.gyro.check_coverage(clock, motion[motion.len() - 1].time, "GYRO")?
+    // At this point 'after' has reached the last gyro timestamp or exhausted ACCL.
+    streams.accel.check_coverage(clock, after.time, "ACCL")?
+    motion
+}
+
+pub fn parse_max_gpmf(bytes: [u8], frame_count: u64, fps: f64) -> MaxTelemetry fails { Problem } {
+    if frame_count == 0 || !(fps > 0.0) { fail problem("GoPro MAX requires a positive frame rate and complete pairs of video frames") }
+    let streams = read_max_streams(bytes)?
+    if streams.cori.count == 0 { fail problem("GoPro MAX needs a camera orientation (CORI) stream") }
+    let clock = MaxClock { first_us: streams.cori.packets[0].first_us, frames: frame_count, fps }
+    streams.cori.check_frames(clock, "CORI")?
+    streams.gravity.check_frames(clock, "GRAV")?
+    streams.shutter.check_frames(clock, "SHUT")?
+    let cori = streams.cori.rotations(bytes, frame_count)?
+    let iori = if streams.iori.count == 0 {
+        [NO_ROTATION for _ in 0..frame_count]
+    } else {
+        streams.iori.check_frames(clock, "IORI")?
+        streams.iori.rotations(bytes, frame_count)?
+    }
+    let gravity: Vec<Vec3> = Vec.with_capacity(frame_count)
+    for packet in streams.gravity.packets {
+        for i in 0..packet.rows {
+            if gravity.len() == frame_count { break }
+            let v = max_vector(bytes, packet.payload + 6 * i, packet.scale)
+            if (v.length() - 1.0).abs() > 0.02 { fail problem("Invalid GoPro GRAV direction. Check the original .360 file") }
+            gravity.push(v.normalized())
+        }
+    }
+    let shutters: Vec<f64> = Vec.with_capacity(frame_count)
+    for packet in streams.shutter.packets {
+        for i in 0..packet.rows {
+            if shutters.len() == frame_count { break }
+            let seconds = max_float(bytes, packet.payload + 4 * i)
+            if !(seconds > 0.0 && seconds <= 1.0) { fail problem("Invalid GoPro SHUT exposure time") }
+            shutters.push(seconds)
+        }
+    }
+    MaxTelemetry { cori, iori, gravity, shutters, motion: max_motion(streams, bytes, clock)? }
+}
