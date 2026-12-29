@@ -20,6 +20,8 @@ priv struct RecordingInspectFacts {
     low_gravity_trust_ranges: Vec<LowGravityRange>
     @std.Json(omit_empty: true)
     max_shutter_alignment: Option<MaxShutterAlignment>
+    @std.Json(omit_empty: true)
+    max_unoriented_tail_frames: Option<u64>
 }
 
 pub fn recording_inspect(asked: RecordingInspect, skip_max_lrv: bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
@@ -112,6 +114,7 @@ pub fn recording_inspect(asked: RecordingInspect, skip_max_lrv: bool) -> Reply n
         raw_blur_spikes: raw_blur_spikes(clip, range_start, range_end, asked.width, asked.fov)
         low_gravity_trust_ranges: shot.track.low_gravity_trust_ranges(clip, range_start, range_end)
         max_shutter_alignment: clip.max_shutter_alignment
+        max_unoriented_tail_frames: if clip.max_unoriented_tail_frames > 0 { .Some(clip.max_unoriented_tail_frames) } else { .None }
     }
     Reply { facts: std.json.encode(facts), pictures: [Canvas.jpeg(sheet.canvas)?] }
 }

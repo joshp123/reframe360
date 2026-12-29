@@ -19,7 +19,7 @@ pub fn Clip.video_path(clip: Clip) -> str {
 /// Opt in only at a preview call site, after the original has opened successfully.
 /// The camera clock and telemetry always come from that original.
 pub fn Shot.prefer_max_lrv(mut shot: Shot, original: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if original || !shot.clip.is_max() { return }
+    if original || !shot.clip.is_max() || shot.clip.max_image_roll || shot.clip.max_unoriented_tail_frames > 0 { return }
     if max_lrv_beside(shot.clip.path) is .Some(path) {
         shot.clip.max_lrv = (try verified_max_lrv(shot.clip, path)).ok()
     }

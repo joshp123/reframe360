@@ -8,18 +8,19 @@ pub struct MaxAttitude {
 }
 
 priv fn max_attitude(t: MaxTelemetry) -> MaxAttitude fails { Problem } {
-    // MAX 5.6K EAC is body-fixed. Applying this model to an already reoriented
-    // image would counter-rotate it twice. Other modes need their own mapping.
-    if t.iori.any({ q => q.w.abs() < 0.99999 }) {
-        fail problem("This GoPro MAX recording rotates the image relative to the camera. Use a body-fixed 5.6K .360 original")
+    // Some original MAX files roll the stitched EAC around the optical axis.
+    // IORI carries camera coordinates into the stored image. Invert it before
+    // carrying an image ray to the world, and express gravity in image axes.
+    if t.iori.any({ q => q.w.abs() < 0.99999 && (q.x.abs() > 0.0001 || q.y.abs() > 0.0001 || q.w.abs() < radians(5.0).cos()) }) {
+        fail problem("Unsupported GoPro MAX image rotation. Use body-fixed 5.6K footage or in-camera roll of at most 10 degrees")
     }
     // With X right, Y down, Z forward, CORI maps the initial frame to the
     // camera and GRAV points down. Compose a single level reference up front
     // so even an upside-down start stays away from the antipode in level().
     let settle = Quat.between(t.cori[0].inverse().apply(t.gravity[0].scaled(-1.0)), UP)
     MaxAttitude {
-        rotations: [settle.after(q.inverse()).normalized() for q in t.cori]
-        up: [g.scaled(-1.0) for g in t.gravity]
+        rotations: [settle.after(t.cori[i].inverse()).after(t.iori[i].inverse()).normalized() for i in 0..t.cori.len()]
+        up: [t.iori[i].apply(t.gravity[i].scaled(-1.0)) for i in 0..t.gravity.len()]
     }
 }
 
