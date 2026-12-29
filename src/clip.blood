@@ -18,6 +18,8 @@ pub struct Clip {
     pub began: Option<std.time.Timestamp>
     /// A preview can change only the decoded pixels. The original owns the clock, pose, audio and identity.
     pub max_sensor_id: Option<[u8; 32]> = .None
+    pub max_unoriented_tail_frames: u64 = 0
+    pub max_image_roll: bool = false
     pub max_shutter_alignment: Option<MaxShutterAlignment> = .None
     /// Audio clock anchor for the verified dual-strip MAX layout with eight extra proxy frames.
     pub max_lrv_audio_end: Option<u64> = .None

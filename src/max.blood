@@ -142,7 +142,8 @@ priv fn open_max(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys
     let overview = max_overview(info)
     let sensors = max_sensor_bytes(path, info.gpmd)?
     let t = parse_max_gpmf(sensors, info.frames, info.rate.per_second())?
-    let times = [i.to_f64() / info.rate.per_second() for i in 0..info.frames]
+    let frames = t.cori.len()
+    let times = [i.to_f64() / info.rate.per_second() for i in 0..frames]
     let attitude = max_attitude(t)?
     // The EAC strips have no sensor row mapping. Use one exposure pose for all six faces.
     let recording = Recording {
@@ -152,9 +153,10 @@ priv fn open_max(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys
         max_attitude: .Some(attitude)
     }
     Clip {
-        path: path.clone(), recording, frame_rate: info.rate, frame_count: info.frames, lens_px: 1344,
+        path: path.clone(), recording, frame_rate: info.rate, frame_count: frames, lens_px: 1344,
         track_per_lens: true, is_limited_bt709: info.limited, is_10_bit: false, colour: .Rec709,
         max_lrv_audio_end: info.lrv_audio_end,
+        max_unoriented_tail_frames: info.frames - frames, max_image_roll: t.iori.any({ q => q.w.abs() < 0.99999 }),
         max_sensor_id: .Some(std.hash.blake3(sensors)), max_shutter_alignment: t.shutter_alignment,
         began: (try std.time.parse_rfc3339(info.creation_time)).ok()
     }

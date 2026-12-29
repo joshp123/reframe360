@@ -199,3 +199,31 @@ test "MAX GPMF interpolates acceleration on the gyro clock and clamps its endpoi
     assert (samples[4].force.y + 1.0).abs() < 0.001
     assert (samples[95].force.y + 1.0).abs() < 0.001
 }
+
+test "MAX excludes one final exposure only after matching every attitude packet" {
+    let data: Vec<u8> = []
+    for step in 0..5 {
+        let start = 1_000_000 + 40_000 * step
+        let device: Vec<u8> = []
+        max_test_stream(mut device, "CORI", step, start, 1, [0, 100, 0, 0, 0, 0, 0, 0])
+        max_test_stream(mut device, "IORI", step, start, 1, [0, 100, 0, 0, 0, 0, 0, 0])
+        max_test_stream(mut device, "GRAV", step, start, 1, [0, 0, 0, 100, 0, 0])
+        if step == 4 {
+            // Two exposures bring the synthetic TSMP from 104 to 106.
+            max_test_stream(mut device, "SHUT", 2, start, 2, [60, 0, 0, 0])
+        } else {
+            let jitter: u64 = if step == 1 || step == 2 { 7000 } else { 0 }
+            max_test_stream(mut device, "SHUT", step, start + jitter, 1, [60, 0, 0, 0])
+        }
+        max_test_stream(mut device, "GYRO", step, start, 32, [0, 200, 254, 212, 1, 144])
+        max_test_stream(mut device, "ACCL", step, start, 8, [0, 0, 252, 43, 0, 0])
+        max_tag(mut data, "DEVC", 0, 1, device)
+    }
+    let samples = parse_max_gpmf(data, 6, 25.0)?
+    assert samples.cori.len() == 5 && samples.shutters.len() == 5
+    assert samples.shutter_alignment is .Some(a) && a.packets == 2
+    assert (try parse_max_gpmf(data, 7, 25.0)) is .Err(_)
+    let counter = std.bytes.find(data, 0, data.len(), b"TSMP")
+    data[counter] = 'X'
+    assert (try parse_max_gpmf(data, 6, 25.0)) is .Err(_)
+}

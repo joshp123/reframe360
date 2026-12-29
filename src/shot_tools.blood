@@ -434,6 +434,12 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
 
     let interp_avail = find_interpolator_path() is .Some(_)
     let warnings: Vec<str> = []
+    if clip.max_unoriented_tail_frames > 0 {
+        warnings.push("GoPro MAX excluded the final frame because its orientation and gravity samples are missing.")
+    }
+    if clip.max_image_roll {
+        warnings.push("GoPro MAX applied the recorded image roll. Previews use full-quality EAC frames.")
+    }
     if clip.max_shutter_alignment is .Some(a) {
         warnings.push("GoPro MAX used frame indices for ${a.packets} SHUT packet(s) in this recording (largest timestamp error ${a.max_error_us} us). Exposure values are unchanged.")
     }
