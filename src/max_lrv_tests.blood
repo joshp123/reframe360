@@ -42,14 +42,89 @@ test "MAX LRV requires the original creation time, frame clock and coverage" {
     probe.format.tags.creation_time = "2021-01-02T03:04:05Z"
     let began = (try std.time.parse_rfc3339(probe.format.tags.creation_time)).ok()
     let rate = FrameRate { frames: 30000, seconds: 1001 }
-    assert max_lrv_layout(probe, rate, 30, began)? == 3
-    assert max_lrv_layout(probe, rate, 29, began)? == 3
-    assert (try max_lrv_layout(probe, rate, 31, began)) is .Err(_)
-    assert (try max_lrv_layout(probe, rate, 28, began)) is .Err(_)
-    assert (try max_lrv_layout(probe, FrameRate { frames: 30, seconds: 1 }, 30, began)) is .Err(_)
+    assert max_lrv_layout(probe, rate, 30, began, .None)? == 3
+    assert max_lrv_layout(probe, rate, 29, began, .None)? == 3
+    assert (try max_lrv_layout(probe, rate, 31, began, .None)) is .Err(_)
+    assert (try max_lrv_layout(probe, rate, 28, began, .None)) is .Err(_)
+    assert (try max_lrv_layout(probe, FrameRate { frames: 30, seconds: 1 }, 30, began, .None)) is .Err(_)
     probe.streams[1].start_pts = 1
-    assert (try max_lrv_layout(probe, rate, 30, began)) is .Err(_)
+    assert (try max_lrv_layout(probe, rate, 30, began, .None)) is .Err(_)
     probe.streams[1].start_pts = 0
     probe.format.tags.creation_time = "2021-01-02T03:04:06Z"
-    assert (try max_lrv_layout(probe, rate, 30, began)) is .Err(_)
+    assert (try max_lrv_layout(probe, rate, 30, began, .None)) is .Err(_)
+}
+
+test "MAX LRV accepts exactly eight trailing frames only with matching camera and audio clocks" {
+    let v = max_test_strip(0)
+    v.width = 1408
+    v.height = 704
+    v.codec_name = "h264"
+    v.tags.handler_name = "GoPro H.264"
+    v.time_base = "1/90000"
+    let data = MaxStream { index: 3, codec_type: "data", codec_tag_string: "gpmd", start_pts: 0 }
+    let a = MaxStream { index: 1, codec_type: "audio", codec_name: "aac", time_base: "1/48000", start_pts: 0, duration_ts: 30720 }
+    let p = MaxProbe { streams: [v, data, a] }
+    p.format.tags.creation_time = "2021-01-02T03:04:05Z"
+    let began = (try std.time.parse_rfc3339(p.format.tags.creation_time)).ok()
+    let rate = FrameRate { frames: 30000, seconds: 1001 }
+    for n in 19..31 {
+        p.streams[0].nb_frames = "$n"
+        p.streams[0].duration_ts = n * 3003
+        let actual = try max_lrv_layout(p, rate, 20, began, .Some(30720))
+        if n == 20 || n == 21 || n == 28 {
+            assert actual is .Ok(3)
+        } else { assert actual is .Err(_) }
+    }
+    p.streams[0].nb_frames = "28"
+    p.streams[0].duration_ts = 28 * 3003
+    assert (try max_lrv_layout(p, rate, 20, began, .None)) is .Err(_)
+    assert (try max_lrv_layout(p, rate, 20, began, .Some(30721))) is .Err(_)
+    p.streams[1].start_pts = 1
+    assert (try max_lrv_layout(p, rate, 20, began, .Some(30720))) is .Err(_)
+    p.streams[1].start_pts = 0
+    p.streams[2].start_pts = 1
+    assert (try max_lrv_layout(p, rate, 20, began, .Some(30720))) is .Err(_)
+    p.streams[2].start_pts = 0
+    p.streams[2].duration_ts = 40960
+    assert (try max_lrv_layout(p, rate, 20, began, .Some(40960))) is .Err(_)
+    // Exactly 20 frames of audio, or an end exactly at the start of frame 21.
+    p.streams[2].duration_ts = 32032
+    assert max_lrv_audio_anchor(p, rate, 20) is .None
+    assert max_lrv_audio_anchor(p, rate, 21) is .None
+    p.streams[2].duration_ts = 32031
+    assert max_lrv_audio_anchor(p, rate, 20) is .Some(32031)
+    assert max_lrv_audio_anchor(p, FrameRate { frames: 30, seconds: 1 }, 20) is .None
+    p.streams[2].time_base = "1/44100"
+    assert max_lrv_audio_anchor(p, rate, 20) is .None
+    p.streams[2].time_base = "1/48000"
+    p.streams[0].time_base = "1/30000"
+    p.streams[0].duration_ts = 28 * 1001
+    assert (try max_lrv_layout(p, rate, 20, began, .Some(32031))) is .Err(_)
+}
+
+test "MAX only supplies the eight-frame tail anchor with equal matched strips" {
+    let a = max_test_strip(0)
+    a.time_base = "1/90000"
+    a.duration_ts = 30 * 3003
+    let b = a.clone()
+    b.index = 5
+    let data = MaxStream { index: 3, codec_type: "data", codec_tag_string: "gpmd", start_pts: 0 }
+    let sound = MaxStream { index: 1, codec_type: "audio", codec_name: "aac", start_pts: 0, time_base: "1/48000", duration_ts: 47104 }
+    let spatial = MaxStream { index: 2, codec_type: "audio", codec_name: "pcm_s32le" }
+    let p = MaxProbe { streams: [a, data, b, sound.clone(), spatial.clone()] }
+    assert max_layout(p)?.lrv_audio_end is .Some(47104)
+    p.streams[4] = sound
+    p.streams[4].index = 2
+    assert max_layout(p)?.lrv_audio_end is .None
+    p.streams[4] = spatial
+    for i in [0u64, 2] {
+        p.streams[i].time_base = "1/30000"
+        p.streams[i].duration_ts = 30 * 1001
+        assert max_layout(p)?.lrv_audio_end is .None
+        p.streams[i].time_base = "1/90000"
+        p.streams[i].duration_ts = 30 * 3003
+    }
+    p.streams[0].nb_frames = "31"
+    p.streams[0].duration_ts = 31 * 3003
+    assert max_layout(p)?.lrv_audio_end is .None
 }

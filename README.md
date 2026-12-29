@@ -2,7 +2,7 @@
 
 Lets an AI agent inspect, track, stabilise, reframe, and export raw 360° video from Insta360 cameras (X4, X4 Air, X5, X6) and [GoPro MAX 5.6K](docs/GOPRO-MAX.md) over [MCP](https://modelcontextprotocol.io) or the command line.
 
-**GoPro MAX is experimental in this fork.** Build this branch from source to use camera-original `.360` files. The upstream release downloads below do not contain this change.
+**GoPro MAX support is experimental.** For camera-original `.360` files, [build from source](#building-and-testing-from-source). The v0.6.5 binaries predate MAX support.
 
 https://github.com/user-attachments/assets/459e4abf-515b-4c0b-a3a0-ab3377f56ac9
 

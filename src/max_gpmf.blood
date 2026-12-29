@@ -9,7 +9,15 @@ pub struct MaxTelemetry {
     pub iori: Vec<Quat>
     pub gravity: Vec<Vec3>
     pub shutters: Vec<f64>
+    pub shutter_alignment: Option<MaxShutterAlignment> = .None
     pub motion: Vec<MotionSample>
+}
+
+/// SHUT packet timestamps outside the normal 1 ms tolerance, aligned by sample index.
+@derive(Copy, std.Json)
+pub struct MaxShutterAlignment {
+    pub packets: u64
+    pub max_error_us: f64
 }
 
 /// A checked field within its enclosing record. The value excludes alignment padding.
@@ -46,6 +54,7 @@ priv struct MaxChannel {
     packets: Vec<MaxPacket> = []
     count: u64 = 0
     last_total: Option<u64> = .None
+    all_counted: bool = true
 }
 
 priv struct MaxStreams {
@@ -87,7 +96,7 @@ priv fn MaxChannel.append(mut channel: MaxChannel, move packet: MaxPacket, total
         if channel.last_total is .Some(previous) {
             if now != previous + packet.rows { fail problem("Gap in GoPro sensor samples. Check the original .360 file") }
         }
-    }
+    } else { channel.all_counted = false }
     channel.last_total = total
     channel.count += packet.rows
     channel.packets.push(packet)
@@ -169,20 +178,60 @@ priv struct MaxClock { first_us: u64, frames: u64, fps: f64 }
 
 /// A frame-aligned stream can have up to two extra rows at the tail: the two
 /// HEVC tracks and the final GPMF packet need not end on the same frame.
-priv fn MaxChannel.check_frames(channel: MaxChannel, clock: MaxClock, key: str) fails { Problem } {
+priv fn MaxChannel.check_count(channel: MaxChannel, clock: MaxClock, key: str) fails { Problem } {
     if channel.count < clock.frames || channel.count - clock.frames > 2 {
         fail problem("GoPro $key has ${channel.count} samples for ${clock.frames} video frames. Use an untrimmed MAX 5.6K recording")
     }
+}
+
+priv fn MaxClock.error_us(clock: MaxClock, packet: MaxPacket, frame: u64) -> f64 {
+    let expected = clock.first_us.to_f64() + frame.to_f64() * 1.0e6 / clock.fps
+    (packet.first_us.to_f64() - expected).abs()
+}
+
+priv fn MaxChannel.check_frames(channel: MaxChannel, clock: MaxClock, key: str) fails { Problem } {
+    channel.check_count(clock, key)?
     // Counts alone cannot distinguish extra trailing rows from a leading offset.
     // Test the first timestamp of every packet against video time to 1 ms.
     let frame: u64 = 0
     for packet in channel.packets {
-        let expected = clock.first_us.to_f64() + frame.to_f64() * 1.0e6 / clock.fps
-        if (packet.first_us.to_f64() - expected).abs() > 1000.0 {
+        if clock.error_us(packet, frame) > 1000.0 {
             fail problem("GoPro $key timestamps do not match the video frame clock. Check the original .360 file")
         }
         frame += packet.rows
     }
+}
+
+/// A MAX can briefly misstamp a SHUT packet while its per-frame samples remain
+/// continuous. Require a good clock on both sides, complete TSMP counters and
+/// matching orientation and gravity counts before trusting the row indices.
+priv fn MaxStreams.check_shutter(streams: MaxStreams, clock: MaxClock) -> Option<MaxShutterAlignment> fails { Problem } {
+    let shutter = streams.shutter
+    shutter.check_count(clock, "SHUT")?
+    let n = shutter.packets.len()
+    let frame: u64 = 0
+    let adjusted: u64 = 0
+    let consecutive: u64 = 0
+    let largest: f64 = 0.0
+    for i in 0..n {
+        let packet = shutter.packets[i]
+        let error = clock.error_us(packet, frame)
+        if error > 1000.0 {
+            adjusted += 1
+            consecutive += 1
+            // At 23.976-30 fps, 10 ms stays below a third of a frame.
+            // Allow one isolated outlier even on short clips, never a sustained shift.
+            if i == 0 || i + 1 == n || error > 10000.0 || consecutive > 2 || adjusted > std.num.max(1, n / 10)
+                || !shutter.all_counted || shutter.count != streams.cori.count || shutter.count != streams.gravity.count {
+                fail problem("GoPro SHUT timestamps do not match the video frame clock. Check the original .360 file")
+            }
+            largest = largest.max(error)
+        } else { consecutive = 0 }
+        frame += packet.rows
+    }
+    if adjusted == 0 { return .None }
+    // At 30000/1001 fps an error just over 1 ms can include a third of a microsecond.
+    .Some(MaxShutterAlignment { packets: adjusted, max_error_us: hundredths(largest) })
 }
 
 priv fn max_vector(bytes: [u8], at: u64, scale: f64) -> Vec3 {
@@ -298,7 +347,7 @@ pub fn parse_max_gpmf(bytes: [u8], frame_count: u64, fps: f64) -> MaxTelemetry f
     let clock = MaxClock { first_us: streams.cori.packets[0].first_us, frames: frame_count, fps }
     streams.cori.check_frames(clock, "CORI")?
     streams.gravity.check_frames(clock, "GRAV")?
-    streams.shutter.check_frames(clock, "SHUT")?
+    let shutter_alignment = streams.check_shutter(clock)?
     let cori = streams.cori.rotations(bytes, frame_count)?
     let iori = if streams.iori.count == 0 {
         [NO_ROTATION for _ in 0..frame_count]
@@ -315,6 +364,8 @@ pub fn parse_max_gpmf(bytes: [u8], frame_count: u64, fps: f64) -> MaxTelemetry f
             gravity.push(v.normalized())
         }
     }
+    // The sample index supplies video time even when a SHUT packet stamp
+    // jittered. Preserve the actual exposure values and the raw GPMF bytes.
     let shutters: Vec<f64> = Vec.with_capacity(frame_count)
     for packet in streams.shutter.packets {
         for i in 0..packet.rows {
@@ -324,5 +375,5 @@ pub fn parse_max_gpmf(bytes: [u8], frame_count: u64, fps: f64) -> MaxTelemetry f
             shutters.push(seconds)
         }
     }
-    MaxTelemetry { cori, iori, gravity, shutters, motion: max_motion(streams, bytes, clock)? }
+    MaxTelemetry { cori, iori, gravity, shutters, shutter_alignment, motion: max_motion(streams, bytes, clock)? }
 }

@@ -44,7 +44,21 @@ priv fn max_lrv_beside(original: str) -> Option<str> needs { std.sys.Fs } {
     chosen
 }
 
-priv fn max_lrv_layout(probe: MaxProbe, rate: FrameRate, frames: u64, began: Option<std.time.Timestamp>) -> u64 fails { Problem } {
+/// On the observed 29.97 fps layout both AAC tracks stop within the last
+/// paired picture. Their sample clocks can corroborate an extra video tail.
+priv fn max_lrv_audio_anchor(probe: MaxProbe, rate: FrameRate, frames: u64) -> Option<u64> {
+    if rate.frames != 30000 || rate.seconds != 1001 { return .None }
+    let audio = [i for i in 0..probe.streams.len() if probe.streams[i].codec_type == "audio" && probe.streams[i].codec_name == "aac"]
+    if audio.len() != 1 { return .None }
+    let a = probe.streams[audio[0]]
+    if a.start_pts != 0 || a.time_base != "1/48000" || a.duration_ts == 0 { return .None }
+    // Divide last so that a sample ending exactly on a frame boundary stays there.
+    let end = a.duration_ts.to_f64() * rate.frames.to_f64() / (48000.0 * rate.seconds.to_f64())
+    if end <= frames.to_f64() - 1.0 || end >= frames.to_f64() { return .None }
+    .Some(a.duration_ts)
+}
+
+priv fn max_lrv_layout(probe: MaxProbe, rate: FrameRate, frames: u64, began: Option<std.time.Timestamp>, audio_end: Option<u64>) -> u64 fails { Problem } {
     let videos = [i for i in 0..probe.streams.len() if probe.streams[i].codec_type == "video"]
     let data = [i for i in 0..probe.streams.len() if probe.streams[i].codec_type == "data" && probe.streams[i].codec_tag_string == "gpmd"]
     if videos.len() != 1 || data.len() != 1 { fail problem("Expected one MAX LRV video and one telemetry track") }
@@ -59,8 +73,16 @@ priv fn max_lrv_layout(probe: MaxProbe, rate: FrameRate, frames: u64, began: Opt
     let count = max_frames(v, proxy_rate)?
     let start = (try std.time.parse_rfc3339(probe.format.tags.creation_time)).ok()
     if began is .None || start != began || gpmd.start_pts != 0 || proxy_rate.frames != rate.frames || proxy_rate.seconds != rate.seconds
-        || count < frames || count - frames > 1 {
+        || count < frames {
         fail problem("The MAX LRV clock does not match the paired frames")
+    }
+    // A matched MAX pair can have exactly eight extra AVC pictures after the
+    // last usable EAC frame. Keep the original frame count and never offset seeks.
+    if count - frames > 1 {
+        if count - frames != 8 || v.time_base != "1/90000" || audio_end is .None
+            || max_lrv_audio_anchor(probe, rate, frames) != audio_end {
+            fail problem("The MAX LRV tail does not match the paired frames and audio clock")
+        }
     }
     gpmd.index
 }
@@ -68,7 +90,7 @@ priv fn max_lrv_layout(probe: MaxProbe, rate: FrameRate, frames: u64, began: Opt
 priv fn verified_max_lrv(clip: Clip, path: str) -> MaxLrv needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let profile = max_lrv_metadata(clip.path, path)?
     let lenses = max_lrv_lenses(profile)?
-    let index = max_lrv_layout(max_stream_info(path)?, clip.frame_rate, clip.frame_count, clip.began)?
+    let index = max_lrv_layout(max_stream_info(path)?, clip.frame_rate, clip.frame_count, clip.began, clip.max_lrv_audio_end)?
     let expected = clip.max_sensor_id ?? fail problem("No MAX sensor reference")
     // Compare the entire timed GPMF payload in memory. Never save the data or its fingerprint in the shot.
     if std.hash.blake3(max_sensor_bytes(path, index)?) != expected {

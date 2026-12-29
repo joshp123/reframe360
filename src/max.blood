@@ -40,6 +40,7 @@ priv struct MaxInput {
     frames: u64
     rate: FrameRate
     gpmd: u64
+    lrv_audio_end: Option<u64>
     creation_time: str
     limited: bool
 }
@@ -88,7 +89,10 @@ priv fn max_layout(info: MaxProbe) -> MaxInput fails { Problem } {
     if std.num.max(first, second) - frames > 1 {
         fail problem("GoPro MAX tracks have lost frame alignment. Check the original .360 file")
     }
-    MaxInput { frames, rate, gpmd: telemetry.index, creation_time: info.format.tags.creation_time.clone(), limited: a.color_range == "tv" }
+    let lrv_audio_end: Option<u64> = if first == second && a.time_base == "1/90000" && b.time_base == "1/90000" {
+        max_lrv_audio_anchor(info, rate, frames)
+    } else { .None }
+    MaxInput { frames, rate, lrv_audio_end, gpmd: telemetry.index, creation_time: info.format.tags.creation_time.clone(), limited: a.color_range == "tv" }
 }
 
 priv fn max_stream_info(path: str) -> MaxProbe needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
@@ -150,6 +154,8 @@ priv fn open_max(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys
     Clip {
         path: path.clone(), recording, frame_rate: info.rate, frame_count: info.frames, lens_px: 1344,
         track_per_lens: true, is_limited_bt709: info.limited, is_10_bit: false, colour: .Rec709,
-        max_sensor_id: .Some(std.hash.blake3(sensors)), began: (try std.time.parse_rfc3339(info.creation_time)).ok()
+        max_lrv_audio_end: info.lrv_audio_end,
+        max_sensor_id: .Some(std.hash.blake3(sensors)), max_shutter_alignment: t.shutter_alignment,
+        began: (try std.time.parse_rfc3339(info.creation_time)).ok()
     }
 }

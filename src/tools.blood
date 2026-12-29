@@ -15,7 +15,7 @@ pub enum Tool {
     RecordingList(RecordingList)
     /// Scans a whole folder or single 360° recording into numbered JPEG contact sheets. Adaptively budgets ~24 pages and crops to the horizon band (-25°..+45°) by default for sharper detail; use `full_sphere` for overhead/ground or `yaw`/`pitch`/`fov` with `interval`/`every_nth_frame` to zoom into specific moments.
     RecordingScan(RecordingScan)
-    /// Inspects exact frames of one raw 360° recording as a full sphere (with yaw/pitch grid, red dual-lens seam, and optional planned shot outline) or as a directional camera view, returning IMU swing, raw camera-shake blur spike, and low-gravity-trust diagnostics.
+    /// Inspects exact frames of one raw 360° recording as a full sphere (with yaw/pitch grid, red dual-lens seam, and optional planned shot outline) or as a directional camera view. Reports IMU swings, raw camera-shake blur spikes, low gravity trust and any MAX shutter alignment by frame index (packet count and largest timestamp error in microseconds).
     RecordingInspect(RecordingInspect)
     /// Tracks a subject through a 360° recording from one or more sightings (spherical angles or 2D box in a displayed view), saves a portable `.track.json`, and returns honest measured/interpolated/lost ranges plus a verification contact sheet.
     TrackCreate(TrackCreate)
