@@ -95,19 +95,26 @@ pub fn OrientationTrack.solve_with_offset(recording: Recording, hold: Hold, foll
     if hold is .Camera {
         return OrientationTrack { times: [0.0], world_from_camera: [NO_ROTATION], held_headings: [0.0], step_trust: [1.0], horizon_offset: offset_q }
     }
+    if recording.max_attitude is .Some(attitude) {
+        return max_orientation(recording.frame_times[0], attitude, recording.motion, hold, follow_seconds, offset_q)
+    }
     let motion = recording.motion.view_of()
     let gyro_error = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     for _ in 0..2 { gyro_error = gyro_error.plus(gyro_error_left(slow_steps(motion, integrate_gyro(motion, gyro_error)), gyro_error)) }
     let rotations = integrate_gyro(motion, gyro_error)
     let times = [sample.time for sample in motion]
     let steps = slow_steps(motion, rotations)
-    let step_trust = [step.trust() for step in steps]
-    level(mut rotations, times, steps)
     let first_frame = if recording.frame_times[0].len() > 0 { recording.frame_times[0][0] } else { 0.0 }
-    let track = OrientationTrack { times, world_from_camera: rotations, held_headings: [0.0], step_trust, horizon_offset: offset_q }
+    let track = levelled_track(move rotations, move times, steps, offset_q)
     let starting_heading: Vec<f64> = [heading_of(track.at(first_frame).apply(FORWARD))]
     track.held_headings = if hold is .CameraHeading { track.followed_headings(follow_seconds) } else { starting_heading }
     track
+}
+
+priv fn levelled_track(move rotations: Vec<Quat>, move times: Vec<f64>, steps: [SlowStep], offset_q: Quat) -> OrientationTrack {
+    let step_trust = [step.trust() for step in steps]
+    level(mut rotations, times, steps)
+    OrientationTrack { times, world_from_camera: rotations, held_headings: [0.0], step_trust, horizon_offset: offset_q }
 }
 
 /// Intervals in `[start_s, end_s]` where gravity trust stays below 0.15 for at least 0.3 seconds.

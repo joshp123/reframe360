@@ -1,0 +1,71 @@
+/// Frame-synchronous GoPro attitude. Keep the composed rotation in 3D even when
+/// the lens points straight up or down and its projected heading is undefined.
+namespace reframe360
+
+pub struct MaxAttitude {
+    pub rotations: Vec<Quat>
+    pub up: Vec<Vec3>
+}
+
+priv fn max_attitude(t: MaxTelemetry) -> MaxAttitude fails { Problem } {
+    // Some original MAX files roll the stitched EAC around the optical axis.
+    // IORI carries camera coordinates into the stored image. Invert it before
+    // carrying an image ray to the world, and express gravity in image axes.
+    if t.iori.any({ q => q.w.abs() < 0.99999 && (q.x.abs() > 0.0001 || q.y.abs() > 0.0001 || q.w.abs() < radians(5.0).cos()) }) {
+        fail problem("Unsupported GoPro MAX image rotation. Use body-fixed 5.6K footage or in-camera roll of at most 10 degrees")
+    }
+    // With X right, Y down, Z forward, CORI maps the initial frame to the
+    // camera and GRAV points down. Compose a single level reference up front
+    // so even an upside-down start stays away from the antipode in level().
+    let settle = Quat.between(t.cori[0].inverse().apply(t.gravity[0].scaled(-1.0)), UP)
+    MaxAttitude {
+        rotations: [settle.after(t.cori[i].inverse()).after(t.iori[i].inverse()).normalized() for i in 0..t.cori.len()]
+        up: [t.iori[i].apply(t.gravity[i].scaled(-1.0)) for i in 0..t.gravity.len()]
+    }
+}
+
+priv fn max_orientation(times: [f64], attitude: MaxAttitude, motion: [MotionSample], hold: Hold, follow_seconds: f64, offset: Quat) -> OrientationTrack {
+    let rotations = attitude.rotations.clone()
+    // CORI and GRAV are indexed by video frame, independent of packet boundaries.
+    // Smooth only the residual tilt in the carried frame. Never integrate the
+    // raw gyro a second time or derive world yaw from gravity.
+    let samples: Vec<MotionSample> = Vec.with_capacity(times.len())
+    let at: u64 = 0
+    for i in 0..times.len() {
+        while at + 1 < motion.len() && motion[at + 1].time <= times[i] { at += 1 }
+        samples.push(MotionSample { time: times[i], force: attitude.up[i], turn_rate: motion[at].turn_rate })
+    }
+    let steps = slow_steps(samples, rotations)
+    let track = levelled_track(move rotations, times.to_vec(), steps, NO_ROTATION)
+    track.held_headings = max_headings(track, times, hold, follow_seconds)
+    track.horizon_offset = offset
+    track
+}
+
+/// Keep the initial compass direction for a world shot. When following the body,
+/// transport yaw through the poles using the incremental turn about world up.
+/// Reacquire the projected lens heading gradually as it becomes well-defined.
+priv fn max_headings(track: OrientationTrack, times: [f64], hold: Hold, follow_seconds: f64) -> Vec<f64> {
+    let previous = track.at(times[0])
+    let forward = previous.apply(FORWARD)
+    let heading = if forward.x * forward.x + forward.z * forward.z < 1.0e-4 {
+        let right = previous.apply(Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+        std.f64.atan2(-right.z, right.x)
+    } else { heading_of(forward) }
+    if hold is .World { return [heading] }
+    let steps = ((times[times.len() - 1] - times[0]) / GRAVITY_STEP_SECONDS).to_u64() + 1
+    let headings: Vec<f64> = []
+    for i in 0..steps {
+        let rotation = track.at(times[0] + (i.to_f64() + 0.5) * GRAVITY_STEP_SECONDS)
+        let change = rotation.after(previous.inverse())
+        heading += nearest_turn(2.0 * std.f64.atan2(change.y, change.w), 0.0)
+        let lens = rotation.apply(FORWARD)
+        let horizontal = (lens.x * lens.x + lens.z * lens.z).sqrt()
+        let weight = ((horizontal - 0.25) / 0.35).clamp(0.0, 1.0)
+        let correction = nearest_turn(heading_of(lens), heading) - heading
+        heading += weight * correction.clamp(-radians(10.0), radians(10.0))
+        headings.push(heading)
+        previous = rotation
+    }
+    smoothed(headings, follow_seconds / GRAVITY_STEP_SECONDS)
+}

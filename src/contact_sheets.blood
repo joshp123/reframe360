@@ -83,8 +83,8 @@ priv fn save_contact_file(path: str, data: [u8]) needs { std.sys.Fs } fails { Pr
     }
 }
 
-/// Estimates total duration in seconds across all recordings in `paths` by reading only their trailers (instant).
-priv fn estimate_total_seconds(paths: [str], asked: RecordingScan) -> f64 needs { std.sys.Fs } {
+/// Estimates total duration in seconds across all recordings in `paths` from camera metadata, without decoding video.
+priv fn estimate_total_seconds(paths: [str], asked: RecordingScan) -> f64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if paths.len() == 1 && asked.start is .Some(s) && asked.end is .Some(e) && e > s {
         return e - s
     }
@@ -115,13 +115,13 @@ priv fn RecordingScan.sources(asked: RecordingScan) -> Vec<str> needs { std.sys.
     let paths: Vec<str> = if is_recording(asked.input_path) {
         [asked.input_path.clone()]
     } else if asked.input_path.ends_with(".mp4") || asked.input_path.ends_with(".mov") {
-        fail problem("${asked.input_path} is a flat video, not a raw .insv/.lrv 360 recording. Use `clip inspect` or `clip frames` on flat videos, or pass a folder of .insv/.lrv recordings")
+        fail problem("${asked.input_path} is a flat video. For reframing use a .360, .insv or .lrv recording. Use `clip inspect` or `clip frames` on flat videos, or pass a folder of .360, .insv or .lrv recordings")
     } else {
         if asked.output_path is .None { fail problem("set `output_path` (e.g. -o sheets) to an empty folder to scan a folder of recordings, or pass one recording to view a single page") }
         if asked.start is .Some(_) || asked.end is .Some(_) || asked.page is .Some(_) { fail problem("pass a single recording when specifying `start`, `end`, or `page`") }
         recordings_in(asked.input_path, mut videos)?
     }
-    if paths.is_empty() { fail problem("no .insv or .lrv recordings in ${asked.input_path}") }
+    if paths.is_empty() { fail problem("no .360, .insv or .lrv recordings in ${asked.input_path}") }
     paths
 }
 
@@ -143,14 +143,7 @@ priv fn RecordingScan.frames_with_default(asked: RecordingScan, clip: Clip, defa
     (contact_frames(first, past, step), step, used_s)
 }
 
-priv fn RecordingScan.decoder_input(asked: RecordingScan, path: str) -> str needs { std.sys.Fs } fails { Problem } {
-    if !asked.original { return proxy_beside(path) }
-    let original = original_beside(path)
-    if original.ends_with(".lrv") { fail problem("no .insv original beside $path. Give the .insv or omit `original` to scan the proxy") }
-    original
-}
-
-pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+pub fn recording_scan(asked: RecordingScan, skip_max_lrv: bool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let paths = asked.sources()?
     let default_interval_s = adaptive_interval_s(estimate_total_seconds(paths, asked), asked.per_sheet)
     let index_path: Option<str> = .None
@@ -173,14 +166,15 @@ pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply
     let used_interval_s = default_interval_s
     for i in 0..paths.len() {
         let shot = try {
-            Shot.open(asked.decoder_input(paths[i])?, asked.reference_frame, 1.2, .Rec709)?
+            Shot.open(preview_input(paths[i], asked.original)?, asked.reference_frame, 1.2, .Rec709)?
         } catch {
             error => {
-                if is_recording(asked.input_path) { fail error }
+                if error.retry_max_original || is_recording(asked.input_path) { fail error }
                 index.unreadable.push("${paths[i]}: ${error.explained()}")
                 continue
             },
         }
+        shot.prefer_max_lrv(asked.original || skip_max_lrv)
         let clip = shot.clip
         let (all, step, iv_s) = asked.frames_with_default(clip, default_interval_s)?
         used_interval_s = iv_s
@@ -191,7 +185,7 @@ pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply
         let stop = if asked.page is .Some(_) || asked.output_path is .None { std.num.min(start + asked.per_sheet, all.len()) } else { all.len() }
         let frames = all[start..stop]
         let recording = ContactRecording {
-            source: paths[i].clone(), decoded_from: clip.path.clone(), source_frames: clip.frame_count
+            source: paths[i].clone(), decoded_from: clip.video_path(), source_frames: clip.frame_count
             frames_per_second: hundredths(clip.frame_rate.per_second()), interval_used_s: hundredths(iv_s)
             pages_available: count, pages: []
         }
@@ -216,7 +210,7 @@ pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply
         let scan = SheetScan { source_number: i + 1, tile_label, first_page: page, lens_px, view, width: sheet.tile_width, height: sheet.tile_height }
         let read_error: Option<Problem> = .None
         if step >= 5.0 * clip.frame_rate.per_second() {
-            let batch = std.num.max(1, 24_000_000 / lens_pictures_bytes(lens_px))
+            let batch = std.num.max(1, 24_000_000 / clip.picture_bytes(lens_px))
             let at: u64 = 0
             while at < frames.len() {
                 let stop = std.num.min(at + batch, frames.len())
@@ -239,7 +233,7 @@ pub fn recording_scan(asked: RecordingScan, report: (u64, u64) -> bool) -> Reply
             read_error = result?
         }
         if read_error is .Some(error) {
-            if is_recording(asked.input_path) { fail error }
+            if error.retry_max_original || is_recording(asked.input_path) { fail error }
             index.unreadable.push("${paths[i]}: stopped after ${recording.pages.len()} pages. ${error.explained()}")
             if recording.pages.is_empty() { continue }
         }
@@ -273,7 +267,7 @@ priv fn short_recording_label(path: str) -> str {
 }
 
 priv fn Shot.draw_sheets(shot: Shot, asked: RecordingScan, scan: SheetScan, frames: [u64], move sheet: Sheet, mut reader: FrameReader, mut pages: Vec<ContactPage>, mut picture: Option<Vec<u8>>, report: (u64, u64) -> bool) -> Option<Problem> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } fails { Problem } {
-    let stitcher = Stitcher.new(shot.clip.lenses(scan.lens_px))
+    let stitcher = shot.clip.stitcher(scan.lens_px, .Auto)
     let light = Light.dark(scan.width, scan.height)
     let rgb = blank_picture(scan.width, scan.height)
     let buffer = std.bytes.Bytes.new()

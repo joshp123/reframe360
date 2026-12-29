@@ -24,7 +24,7 @@ pub struct Complaint {
 priv fn has_separator(text: str) -> bool { text.contains("/") || text.contains("\\") }
 
 priv fn names_a_file(text: str) -> bool {
-    [".insv", ".lrv", ".mov", ".mp4", ".cube", ".jpg", ".jpeg", ".png", ".json", ".gpx", ".txt", ".log"].any({ ending => text.contains(ending) })
+    [".360", ".insv", ".lrv", ".LRV", ".mov", ".mp4", ".cube", ".jpg", ".jpeg", ".png", ".json", ".gpx", ".txt", ".log"].any({ ending => text.contains(ending) })
 }
 
 pub fn Complaint.in_call(tool: str, arguments: str) -> Option<Complaint> {
@@ -147,7 +147,7 @@ pub fn Complaint.without_paths(complaint: Complaint, text: str) -> str needs { s
             if path.len() >= 3 { told = told.replace(path, "[name]") }
             continue
         }
-        for found in [path.clone(), proxy_beside(path), original_beside(path)] {
+        for found in recording_and_paired(path) {
             told = told.replace(found, "[path]")
             let name = portable_name(found)
             if names_a_file(name) { told = told.replace(name, "[file]") }

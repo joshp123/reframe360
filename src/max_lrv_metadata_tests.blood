@@ -1,0 +1,117 @@
+namespace reframe360
+
+priv fn max_lrv_test_double(mut fields: Vec<u8>, tag: str, value: f64) {
+    let data: Vec<u8> = []
+    data.push_u64_be(value.to_bits())
+    max_tag(mut fields, tag, 'd', 8, data)
+}
+
+/// Invented optics for the supported 4056 x 3040 calibration grid.
+priv fn max_lrv_test_file(projection: str, duplicate_id: bool) -> Vec<u8> {
+    let settings: Vec<u8> = []
+    let video: Vec<u8> = []
+    max_tag(mut video, "PRJT", 'F', 4, std.bytes.of_str(projection))
+    max_tag(mut settings, "DEVC", 0, 1, video)
+    let geo: Vec<u8> = []
+    max_tag(mut geo, "DVNM", 'c', 21, b"Geometry Calibrations")
+    max_tag(mut geo, "CALW", 'L', 4, [0, 0, 15, 216])
+    max_tag(mut geo, "CALH", 'L', 4, [0, 0, 11, 224])
+    max_lrv_test_double(mut geo, "ANGX", -1.25)
+    max_lrv_test_double(mut geo, "ANGY", 180.0)
+    max_lrv_test_double(mut geo, "ANGZ", 0.5)
+    max_tag(mut settings, "DEVC", 0, 1, geo)
+    for name in ["Front Lens", "Back Lens"] {
+        let fields: Vec<u8> = []
+        let k: Vec<u8> = []
+        for v in [1000.0f64, -48.0, 4.0, -0.5, 0.125] { k.push_u64_be(v.to_bits()) }
+        max_tag(mut fields, "KLNS", 'd', 40, k)
+        max_tag(mut fields, "DVNM", 'c', name.len().to_u8(), std.bytes.of_str(name))
+        max_tag(mut fields, "UNKN", 'B', 1, [1, 2, 3])
+        max_lrv_test_double(mut fields, "CTRX", if name == "Front Lens" { -12.0 } else { 6.5 })
+        max_lrv_test_double(mut fields, "CTRY", 3.25)
+        max_lrv_test_double(mut fields, "SFTR", 1.0)
+        max_lrv_test_double(mut fields, "MFOV", 100.0)
+        max_tag(mut settings, "DEVC", 0, 1, fields)
+    }
+    while settings.len() < 2048 { settings.push(0) }
+
+    let udta: Vec<u8> = []
+    push_box(mut udta, "meta", b"unrelated settings")
+    push_box(mut udta, "MUID", [7u8; 32])
+    if duplicate_id { push_box(mut udta, "MUID", [7u8; 32]) }
+    push_box(mut udta, "GPMF", settings)
+    let moov: Vec<u8> = []
+    push_box(mut moov, "udta", udta)
+    let file: Vec<u8> = []
+    push_box(mut file, "mdat", b"MUID and GPMF in media are ignored")
+    file.push_u32_be(1)
+    file.push_bytes(b"moov")
+    file.push_u64_be(16 + moov.len())
+    file.push_bytes(moov)
+    file
+}
+
+test "MAX LRV pairs only EACO with FSFB and reads big-endian optics" {
+    let original = max_lrv_test_file("EACO", false)
+    let proxy = max_lrv_test_file("FSFB", false)
+    let a = max_lrv_records(original, "EACO")?
+    let b = max_lrv_records(proxy, "FSFB")?
+    let c = max_lrv_pair(a, b)?
+    assert c.width == 4056 && c.height == 3040
+    assert c.front.k[0] == 1000.0 && c.front.k[1] == -48.0 && c.back.k[4] == 0.125
+    assert c.front.cx == -12.0 && c.back.cx == 6.5 && c.back.cy == 3.25
+    assert c.front.stretch == 1.0 && c.back.fov == 100.0
+    assert c.angles.x == -1.25 && c.angles.y == 180.0 && c.angles.z == 0.5
+    assert (try max_lrv_records(original, "FSFB")) is .Err(_)
+    assert (try max_lrv_records(proxy, "EACO")) is .Err(_)
+}
+
+test "MAX LRV rejects missing, ambiguous or mismatched identities and mismatched lenses" {
+    let a = max_lrv_records(max_lrv_test_file("EACO", false), "EACO")?
+    let file = max_lrv_test_file("FSFB", false)
+    let b = max_lrv_records(file, "FSFB")?
+    b.media_id[31] = 8
+    assert (try max_lrv_pair(a, b)) is .Err(_)
+    b.media_id[31] = 7
+    b.back[20] = 1
+    assert (try max_lrv_pair(a, b)) is .Err(_)
+    assert (try max_lrv_records(max_lrv_test_file("FSFB", true), "FSFB")) is .Err(_)
+    let id = std.bytes.find(file, 0, file.len(), b"MUID") + 4
+    let at = std.bytes.find(file, id, file.len(), b"MUID")
+    for i in 0..32 { file[at + 4 + i] = 0 }
+    assert (try max_lrv_records(file, "FSFB")) is .Err(_)
+    file[at] = 'Z'
+    assert (try max_lrv_records(file, "FSFB")) is .Err(_)
+}
+
+test "MAX LRV bounds extended MP4 boxes, nested GPMF fields and trailing padding" {
+    let file = max_lrv_test_file("FSFB", false)
+    let moov = std.bytes.find(file, 0, file.len(), b"moov")
+    assert (try max_lrv_records(file.view_of()[..moov + 5], "FSFB")) is .Err(_)
+    let bad = file.clone()
+    for i in 0..8 { bad[moov + 4 + i] = 255 }
+    assert (try max_lrv_records(bad, "FSFB")) is .Err(_)
+    let row = std.bytes.find(file, 0, file.len(), b"KLNS")
+    let broken = file.clone()
+    broken[row + 6] = 255
+    assert (try max_lrv_records(broken, "FSFB")) is .Err(_)
+    let last = file.len() - 1
+    file[last] = 1
+    assert (try max_lrv_records(file, "FSFB")) is .Err(_)
+}
+
+test "MAX LRV rejects invalid calibration even when both files agree" {
+    let a = max_lrv_records(max_lrv_test_file("EACO", false), "EACO")?
+    let k = std.bytes.find(a.front, 0, a.front.len(), b"KLNS")
+    a.front[k + 4] = 'f'
+    assert (try max_lrv_pair(a, a)) is .Err(_)
+    a.front[k + 4] = 'd'
+    // A non-finite radial term must never reach the sampler.
+    a.front[k + 8] = 127
+    a.front[k + 9] = 248
+    assert (try max_lrv_pair(a, a)) is .Err(_)
+    let b = max_lrv_records(max_lrv_test_file("FSFB", false), "FSFB")?
+    let width = std.bytes.find(b.geometry, 0, b.geometry.len(), b"CALW")
+    b.geometry[width + 11] = 0
+    assert (try max_lrv_pair(b, b)) is .Err(_)
+}

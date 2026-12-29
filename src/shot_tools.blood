@@ -19,11 +19,11 @@ priv fn canonical_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Checks that a destination file path will not overwrite any input file (resolving relative and symlinked paths)
-/// and refuses camera-source extensions (`.insv`, `.lrv`) as output destinations across all commands.
+/// and refuses camera-source extensions (`.insv`, `.lrv`, `.360`) as output destinations across all commands.
 pub fn check_output_not_input(output_path: str, inputs: [str]) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
     let lower_out = std.text.ascii_lower_str(output_path)
-    if lower_out.ends_with(".insv") || lower_out.ends_with(".lrv") {
-        fail problem("refusing to write output to camera recording path `$output_path` (.insv/.lrv files are read-only sources)")
+    if lower_out.ends_with(".insv") || lower_out.ends_with(".lrv") || lower_out.ends_with(".360") {
+        fail problem("refusing to write output to camera recording path `$output_path` (.insv/.lrv/.360 files are read-only sources)")
     }
     let out_norm = canonical_path(output_path)
     for inp in inputs {
@@ -35,15 +35,20 @@ pub fn check_output_not_input(output_path: str, inputs: [str]) needs { std.sys.F
     }
 }
 
-/// Returns `[path, proxy_beside(path), original_beside(path)]` for collision protection.
+/// Protect the recording and its companions even when a preview falls back to the original.
 pub fn recording_and_paired(path: str) -> Vec<str> needs { std.sys.Fs } {
     if path.trim().is_empty() { return [] }
+    if path.ends_with(".360") {
+        let stem: view str = path[..path.len() - 4]
+        return [path.clone(), "${stem}.LRV", "${stem}.lrv"]
+    }
     [path.clone(), proxy_beside(path), original_beside(path)]
 }
 
 /// Collects every input path referenced by a shot (shot file, recording + proxy/original, tracks, and LUT).
 pub fn shot_referenced_inputs(shot_arg: str, spec: ShotSpec, color_grade: str) -> Vec<str> needs { std.sys.Fs } {
-    let inputs: Vec<str> = [shot_arg.clone(), spec.recording.clone(), proxy_beside(spec.recording), original_beside(spec.recording)]
+    let inputs = recording_and_paired(spec.recording)
+    inputs.push(shot_arg.clone())
     for f in spec.follow { inputs.push(f.track.clone()) }
     for k in spec.keep_in_frame { inputs.push(k.track.clone()) }
     if color_grade != "none" && color_grade != "rec709" && !color_grade.trim().is_empty() {
@@ -56,6 +61,7 @@ pub fn shot_referenced_inputs(shot_arg: str, spec: ShotSpec, color_grade: str) -
 /// (`LRV_..._01_006.lrv`) match as the same recording while different recordings fail cleanly.
 pub fn recording_identity(path: str) -> str {
     let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+    if name.ends_with(".360") { return name.clone() }
     let parts = name.split("_")
     if parts.len() == 5 {
         let num = parts[4].split(".")[0]
@@ -119,7 +125,7 @@ pub fn shot_init(asked: ShotInit) -> Reply needs { std.sys.Fs, std.sys.Process, 
                 return Reply { facts: json, pictures: [] }
             }
         }
-        fail problem("${asked.input_path} is a flat video with no embedded reframe360 shot metadata. Pass a raw .insv/.lrv 360 recording to start a new shot, or use `clip inspect` / `clip frames` on flat videos (and an NLE such as DaVinci Resolve for flat-clip editing)")
+        fail problem("${asked.input_path} is a flat video with no embedded reframe360 shot metadata. Pass an original .360 or .insv/.lrv recording to start a new shot, or use `clip inspect` / `clip frames` on flat videos (and an NLE such as DaVinci Resolve for flat-clip editing)")
     }
 
     let clip = Clip.open(proxy_beside(asked.input_path))?
@@ -336,7 +342,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
     // Check native 8K sensor resolution limit (original lens_px is ~3840 on X6/X5, ~2880 on X4).
     let orig_path = original_beside(clip.path)
     let native_lens_px: f64 = if orig_path.ends_with(".insv") { 3840.0 } else { clip.lens_px.to_f64() }
-    let native_ppd = native_lens_px / 200.0
+    let native_ppd = if clip.is_max() { clip.lens_px.to_f64() / 90.0 } else { native_lens_px / 200.0 }
 
     let fastest = FastestPan { degrees_per_second: 0.0, at: 0.0 }
     let prev_dir = resolved.aim_at(0.0).direction()
@@ -391,7 +397,7 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
 
     let min_sharp_fov = (resolved.spec.width.to_f64() / (native_ppd * 1.15)).ceil().to_u64()
     let seam_crossings = pack_ranges(seam_flags, resolved, "dual-lens stitch seam crosses visible frame (near-camera objects or straight lines may bend)")
-    let over_zoom_ranges = pack_ranges(zoom_flags, resolved, "requested FOV exceeds native 8K sensor detail (widen horizontal_fov_deg to at least ~${min_sharp_fov} deg for native sharpness)")
+    let over_zoom_ranges = pack_ranges(zoom_flags, resolved, "requested FOV exceeds native source detail (widen horizontal_fov_deg to at least ~${min_sharp_fov} deg for native sharpness)")
     let slow_motion_ranges = pack_ranges(slow_flags, resolved, "slow-motion segment (< 1x playback speed)")
     let low_grav = shot.track.low_gravity_trust_ranges(clip, src_start, src_end)
 
@@ -428,6 +434,15 @@ pub fn validate_resolved_shot(shot: Shot, resolved: ResolvedShot) -> ShotValidat
 
     let interp_avail = find_interpolator_path() is .Some(_)
     let warnings: Vec<str> = []
+    if clip.max_unoriented_tail_frames > 0 {
+        warnings.push("GoPro MAX excluded the final frame because its orientation and gravity samples are missing.")
+    }
+    if clip.max_image_roll {
+        warnings.push("GoPro MAX applied the recorded image roll. Previews use full-quality EAC frames.")
+    }
+    if clip.max_shutter_alignment is .Some(a) {
+        warnings.push("GoPro MAX used frame indices for ${a.packets} SHUT packet(s) in this recording (largest timestamp error ${a.max_error_us} us). Exposure values are unchanged.")
+    }
     if !blur_spikes.is_empty() {
         warnings.push("${blur_spikes.len()} output frame(s) land on raw camera-shake blur spikes (e.g. output frame ${blur_spikes[0].output_frame}, ~${blur_spikes[0].estimated_blur_px} px blur)")
     }
@@ -564,14 +579,17 @@ pub fn portable_name(path: str) -> str {
 
 /// `shot preview`: renders either a stills contact sheet (default / `.jpg`) or a fast proxy preview video (`.mp4`/`.mov`),
 /// always using the exact same `ResolvedShot` as `clip export` and explicitly stamping `is_preview: true`.
-pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+pub fn shot_preview(asked: ShotPreview, skip_max_lrv: bool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
     let spec = load_shot_spec(asked.shot)?
     if asked.output_path is .Some(out) {
         check_output_not_input(out, shot_referenced_inputs(asked.shot, spec, asked.color_grade))?
     }
     let grading = Grading.named(asked.color_grade)?
-    let source = proxy_beside(spec.recording)
-    let shot = Shot.open_with_options(source, spec.reference_frame, spec.heading_smoothing_s, spec.horizon_offset_deg, spec.lens_profile, grading)?
+    let src = preview_input(spec.recording, asked.original)?
+    let shot = Shot.open_with_options(src, spec.reference_frame, spec.heading_smoothing_s, spec.horizon_offset_deg, spec.lens_profile, grading)?
+    shot.prefer_max_lrv(asked.original || skip_max_lrv)
+    let source = shot.clip.video_path()
+    let source_quality = if std.text.ascii_lower_str(source).ends_with(".lrv") { "proxy" } else { "original" }
     let resolved = ResolvedShot.compile(spec, shot.clip.frame_rate)?
     let validation = validate_resolved_shot(shot, resolved)?
     let n = resolved.spec.duration_frames
@@ -614,7 +632,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
         let (interp_count, vfi_warning) = shot.render_resolved(resolved, start_f, end_f, pw, ph, out_path, labels, resolved.spec.sound is .Clip, { done => report(done, end_f - start_f) })?
         let facts = ShotPreviewFacts {
             is_preview: true
-            source_quality: if source.ends_with(".lrv") { "proxy" } else { "original" }
+            source_quality
             output_path: .Some(out_path)
             rendered_from: source
             start_frame: start_f
@@ -661,7 +679,7 @@ pub fn shot_preview(asked: ShotPreview, report: (u64, u64) -> bool) -> Reply nee
     }
     let facts = ShotPreviewFacts {
         is_preview: true
-        source_quality: if source.ends_with(".lrv") { "proxy" } else { "original" }
+        source_quality
         output_path: asked.output_path.clone()
         rendered_from: source
         start_frame: start_f
@@ -693,7 +711,7 @@ priv struct ClipExportFacts {
     note: Option<str>
 }
 
-/// `clip export`: full-quality 8K render of a `ShotSpec` with explicit colour grade, optional metadata stripping,
+/// `clip export`: full-quality render of a `ShotSpec` with explicit colour grade, optional metadata stripping,
 /// speed-matched audio, 16-bit slow-mo VFI, and mandatory post-export verification.
 pub fn clip_export(asked: ClipExport, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
     let spec = load_shot_spec(asked.shot)?

@@ -53,6 +53,8 @@ pub struct Recording {
     pub frame_times: [Vec<f64>; 2]
     /// For each lens, the physical shutter exposure duration in seconds for each video frame.
     pub frame_exposures: [Vec<f64>; 2]
+    /// Camera-fused attitude at each exposure for a MAX. Insta360 uses the raw IMU solver.
+    pub max_attitude: Option<MaxAttitude> = .None
 }
 
 @derive(Copy)
@@ -107,7 +109,8 @@ pub fn Recording.open(path: str) -> Recording needs { std.sys.Fs } fails { Probl
     parsed?
 }
 
-pub fn Overview.read(path: str) -> Overview needs { std.sys.Fs } fails { Problem } {
+pub fn Overview.read(path: str) -> Overview needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if path.ends_with(".360") { return max_overview(probe_max(path)?) }
     let map = open_map(path)?
     let parsed = try parse_overview(map.view_of(), path)
     let _ = try std.ReadMap.close(move map)
@@ -173,13 +176,16 @@ pub fn open_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Problem }
     }
 }
 
-pub fn is_recording(path: str) -> bool { path.ends_with(".insv") || path.ends_with(".lrv") }
+pub fn is_recording(path: str) -> bool { path.ends_with(".insv") || path.ends_with(".lrv") || path.ends_with(".360") }
 
 priv fn read_metadata(file: [u8], path: str) -> Metadata fails { Problem } {
+    if std.text.ascii_lower_str(path).ends_with(".lrv") && !has_trailer(file) {
+        fail problem("No Insta360 trailer in $path. For GoPro MAX select the original .360 file beside the LRV. For Insta360 copy the complete proxy or use the .insv original")
+    }
     let span = record(file, RECORD_METADATA) ?? fail problem(if is_recording(path) {
         "$path does not end the way a recording does. Either it was not copied completely, or another app has changed it: copy it from the camera again"
     } else {
-        "$path is a flat video (no Insta360 360-degree dual-lens streams or camera trailer), not a raw .insv/.lrv 360 recording. Use `clip inspect` or `clip frames` to examine flat videos, or edit flat clips (cuts, transitions, grading beyond Log/LUT, uniform slow-mo, audio cleanup, assembly) in an NLE such as DaVinci Resolve"
+        "$path has no Insta360 trailer. For reframing use a GoPro MAX .360 or Insta360 .insv/.lrv recording. Use `clip inspect` or `clip frames` to examine flat videos, or edit flat clips (cuts, transitions, grading beyond Log/LUT, uniform slow-mo, audio cleanup, assembly) in an NLE such as DaVinci Resolve"
     })
     parse_metadata(file[span.from_byte..span.to_byte]) catch {
         proto.Error { .. } => fail fault("the camera's notes in $path cannot be read"),

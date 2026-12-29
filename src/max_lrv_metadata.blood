@@ -1,0 +1,185 @@
+/// Pair MAX files by their opaque media ID and on-camera optical calibration.
+/// These settings live in moov/udta, separate from the timed GPMF sensor track.
+namespace reframe360
+
+pub struct MaxLrvLens {
+    pub k: [f64; 5]
+    pub cx: f64
+    pub cy: f64
+    pub stretch: f64
+    pub fov: f64
+}
+
+pub struct MaxLrvCalibration {
+    pub front: MaxLrvLens
+    pub back: MaxLrvLens
+    /// Back-lens rotation in degrees.
+    pub angles: Vec3
+    pub width: u64
+    pub height: u64
+}
+
+/// Walk only immediate children. Skip media payloads by size, including 64-bit mdat boxes.
+priv fn max_lrv_box(file: [u8], parent: Span, key: str) -> Span fails { Problem } {
+    let at = parent.from_byte
+    let count: u64 = 0
+    let found: Option<Span> = .None
+    while at < parent.to_byte {
+        let left = parent.to_byte - at
+        if left < 8 || count >= 4096 { fail problem("Invalid MAX MP4 box directory") }
+        count += 1
+        let header: u64 = 8
+        let size = file.load_u32_be(at).to_u64()
+        if size == 1 {
+            if left < 16 { fail problem("Truncated MAX MP4 extended box header") }
+            header = 16
+            size = file.load_u64_be(at + 8)
+        } else if size == 0 { size = left }
+        if size < header || size > left { fail problem("MAX MP4 box crosses its parent") }
+        if file[at + 4..at + 8].eq(key) {
+            if found is .Some(_) { fail problem("Duplicate MAX $key box") }
+            found = .Some(Span { from_byte: at + header, to_byte: at + size })
+        }
+        at += size
+    }
+    found ?? fail problem("Missing MAX $key box")
+}
+
+priv struct MaxLrvRecords {
+    media_id: Vec<u8>
+    geometry: Vec<u8> = []
+    front: Vec<u8> = []
+    back: Vec<u8> = []
+}
+
+priv fn max_lrv_zero(bytes: [u8]) -> bool {
+    for value in bytes { if value != 0 { return false } }
+    true
+}
+
+priv fn max_lrv_records(file: [u8], projection: str) -> MaxLrvRecords fails { Problem } {
+    let moov = max_lrv_box(file, Span { from_byte: 0, to_byte: file.len() }, "moov")?
+    let udta = max_lrv_box(file, moov, "udta")?
+    let muid = max_lrv_box(file, udta, "MUID")?
+    let id = file[muid.from_byte..muid.to_byte]
+    if id.len() != 32 || max_lrv_zero(id) { fail problem("Invalid MAX media ID") }
+    let gpmf = max_lrv_box(file, udta, "GPMF")?
+    let data = file[gpmf.from_byte..gpmf.to_byte]
+    if data.len() > 65_536 || data.len() % 4 != 0 { fail problem("Invalid MAX settings length") }
+
+    // Only the three calibration devices and MUID outlive the memory map.
+    let records = MaxLrvRecords { media_id: id.to_vec() }
+    let projected = false
+    let cursor: u64 = 0
+    while cursor < data.len() {
+        if data[cursor] == 0 {
+            if !max_lrv_zero(data[cursor..]) { fail problem("Malformed MAX settings padding") }
+            break
+        }
+        let device = max_field(data, mut cursor)?
+        if !data[device.at - 8..device.at - 4].eq("DEVC") { continue }
+        if device.kind != 0 || device.size * device.count == 0 { fail problem("Invalid MAX settings device") }
+        let fields = data[device.at..device.at + device.size * device.count]
+        let inner: u64 = 0
+        let name = MaxField {}
+        while inner < fields.len() {
+            let f = max_field(fields, mut inner)?
+            let key = fields[f.at - 8..f.at - 4]
+            if key.eq("DVNM") {
+                if name.at != 0 || f.kind != 'c' || f.count != 1 || f.size == 0 { fail problem("Invalid MAX settings device name") }
+                name = f
+            } else if key.eq("PRJT") {
+                if projected || f.kind != 'F' || f.size != 4 || f.count != 1 || !fields[f.at..f.at + 4].eq(projection) {
+                    fail problem("Expected MAX $projection projection")
+                }
+                projected = true
+            }
+        }
+        let label = fields[name.at..name.at + name.size]
+        if label.eq("Geometry Calibrations") {
+            if !records.geometry.is_empty() { fail problem("Duplicate MAX geometry") }
+            records.geometry = fields.to_vec()
+        } else if label.eq("Front Lens") {
+            if !records.front.is_empty() { fail problem("Duplicate MAX front lens") }
+            records.front = fields.to_vec()
+        } else if label.eq("Back Lens") {
+            if !records.back.is_empty() { fail problem("Duplicate MAX back lens") }
+            records.back = fields.to_vec()
+        }
+    }
+    if !projected || records.geometry.is_empty() || records.front.is_empty() || records.back.is_empty() {
+        fail problem("Missing MAX projection or lens calibration")
+    }
+    records
+}
+
+priv fn max_lrv_read(path: str, projection: str) -> MaxLrvRecords needs { std.sys.Fs } fails { Problem } {
+    let map = open_map(path)?
+    let parsed = try max_lrv_records(map.view_of(), projection)
+    if (try std.ReadMap.close(move map)) is .Err(_) { fail problem("Could not close the MAX calibration file") }
+    parsed?
+}
+
+/// Require a unique, correctly typed row before loading the value.
+priv fn max_lrv_value(fields: [u8], tag: str, kind: u8, size: u64) -> u64 fails { Problem } {
+    let cursor: u64 = 0
+    let at: u64 = 0
+    while cursor < fields.len() {
+        let f = max_field(fields, mut cursor)?
+        if !fields[f.at - 8..f.at - 4].eq(tag) { continue }
+        if at != 0 || f.kind != kind || f.size != size || f.count != 1 { fail problem("Invalid MAX $tag calibration field") }
+        at = f.at
+    }
+    if at == 0 { fail problem("Missing MAX $tag calibration field") }
+    at
+}
+
+priv fn max_lrv_double(fields: [u8], tag: str) -> f64 fails { Problem } {
+    std.f64.from_bits(fields.load_u64_be(max_lrv_value(fields, tag, 'd', 8)?))
+}
+
+priv fn max_lrv_lens(fields: [u8]) -> MaxLrvLens fails { Problem } {
+    let at = max_lrv_value(fields, "KLNS", 'd', 40)?
+    let k: [f64; 5] = [0.0; 5]
+    for i in 0..5 { k[i] = std.f64.from_bits(fields.load_u64_be(at + i * 8)) }
+    let cx = max_lrv_double(fields, "CTRX")?
+    let cy = max_lrv_double(fields, "CTRY")?
+    let stretch = max_lrv_double(fields, "SFTR")?
+    let fov = max_lrv_double(fields, "MFOV")?
+    if !(k[0] > 700.0 && k[0] < 1500.0 && k[1].abs() < 200.0 && k[2].abs() < 100.0
+        && k[3].abs() < 50.0 && k[4].abs() < 10.0 && cx.abs() < 200.0 && cy.abs() < 200.0
+        && (stretch - 1.0).abs() < 0.1 && (fov - 100.0).abs() < 1.0) {
+        fail problem("Unsupported MAX LRV lens profile")
+    }
+    MaxLrvLens { k, cx, cy, stretch, fov }
+}
+
+priv fn max_lrv_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn max_lrv_pair(a: MaxLrvRecords, b: MaxLrvRecords) -> MaxLrvCalibration fails { Problem } {
+    if !max_lrv_equal(a.media_id, b.media_id) || !max_lrv_equal(a.geometry, b.geometry)
+        || !max_lrv_equal(a.front, b.front) || !max_lrv_equal(a.back, b.back) {
+        fail problem("MAX original and LRV have different media IDs or lens calibrations")
+    }
+    let fields = a.geometry.view_of()
+    let width = fields.load_u32_be(max_lrv_value(fields, "CALW", 'L', 4)?).to_u64()
+    let height = fields.load_u32_be(max_lrv_value(fields, "CALH", 'L', 4)?).to_u64()
+    let angles = Vec3 {
+        x: max_lrv_double(fields, "ANGX")?
+        y: max_lrv_double(fields, "ANGY")?
+        z: max_lrv_double(fields, "ANGZ")?
+    }
+    if !(width == 4056 && height == 3040 && angles.x.abs() < 10.0
+        && (angles.y.abs() - 180.0).abs() < 10.0 && angles.z.abs() < 10.0) {
+        fail problem("Unsupported MAX LRV calibration geometry")
+    }
+    MaxLrvCalibration { front: max_lrv_lens(a.front)?, back: max_lrv_lens(a.back)?, angles, width, height }
+}
+
+priv fn max_lrv_metadata(original: str, companion: str) -> MaxLrvCalibration needs { std.sys.Fs } fails { Problem } {
+    max_lrv_pair(max_lrv_read(original, "EACO")?, max_lrv_read(companion, "FSFB")?)?
+}

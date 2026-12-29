@@ -1,12 +1,14 @@
 # reframe360
 
-Lets an AI agent inspect, track, stabilise, reframe, and export raw 360° video from Insta360 cameras (X4, X4 Air, X5, X6) over [MCP](https://modelcontextprotocol.io) or the command line, without Insta360 Studio.
+Lets an AI agent inspect, track, stabilise, reframe, and export raw 360° video from Insta360 cameras (X4, X4 Air, X5, X6) and [GoPro MAX 5.6K](docs/GOPRO-MAX.md) over [MCP](https://modelcontextprotocol.io) or the command line.
+
+**GoPro MAX support is experimental.** For camera-original `.360` files, [build from source](#building-and-testing-from-source). The v0.6.5 binaries predate MAX support.
 
 https://github.com/user-attachments/assets/459e4abf-515b-4c0b-a3a0-ab3377f56ac9
 
 [4K on YouTube](https://youtu.be/Z4CS9c43VTE)
 
-Give an agent raw `.insv` and `.lrv` recordings. It scouts whole folders with adaptive contact sheets, inspects exact frames with IMU telemetry, tracks subjects across the 360° sphere, authors one editable `shot.json` with independent curves for timing and camera motion, validates optical and framing risks before rendering, and exports 10-bit ProRes 422 HQ (`.mov`) masters or H.264 (`.mp4`) viewing copies with mandatory post-export verification.
+Give an agent GoPro MAX `.360` originals or Insta360 `.insv` and `.lrv` recordings. It scouts whole folders with adaptive contact sheets, inspects exact frames with IMU telemetry, tracks subjects across the 360° sphere, authors one editable `shot.json` with independent curves for timing and camera motion, validates optical and framing risks before rendering, and exports 10-bit ProRes 422 HQ (`.mov`) masters or H.264 (`.mp4`) viewing copies with mandatory post-export verification.
 
 ## Scope: reframe360 vs NLE
 
@@ -21,7 +23,7 @@ The CLI (`reframe360 <noun> <verb>`) and MCP server (`reframe360 mcp`, `snake_ca
 
 | Group | CLI (`noun verb`) | MCP Tool | Purpose |
 | --- | --- | --- | --- |
-| **Recording** | `recording list <folder>` | `recording_list` | List paired `.insv`/`.lrv` recordings, duration, colour mode, thumbnails, and exported clips with embedded metadata |
+| **Recording** | `recording list <folder>` | `recording_list` | List `.360` originals and paired `.insv`/`.lrv` recordings, duration, colour mode, thumbnails, and exported clips with embedded metadata |
 | | `recording scan <path> -o DIR` | `recording_scan` | Fast folder/recording contact sheets; adaptive ~24-page budget and `-25°..+45°` horizon band by default (`--full-sphere`, `--interval`, `--every-nth-frame`, `--yaw/--pitch/--fov` overrides); skips damaged files |
 | | `recording inspect <file>` | `recording_inspect` | Full-sphere yaw/pitch grid + red stitch seam + optional planned `shot.json` outline, or directional crop, plus IMU `swings`, `raw_blur_spikes`, and `low_gravity_trust_ranges` |
 | **Track** | `track create <file>` | `track_create` | Track a subject from spherical angles or a normalised 2D `[x0,y0,x1,y1]` box into a portable `.track.json` with honest `measured`/`interpolated`/`lost` intervals and a verification sheet |
@@ -123,6 +125,7 @@ Every tool accepts `complaints` (`--complaints` on CLI). When `REFRAME360_COMPLA
 
 ## Supported Cameras
 
+- **GoPro MAX 5.6K** (experimental) reads body-fixed `.360` originals with two HEVC strips and GPMF telemetry. Keep an optional matching `.LRV` beside the `.360` for faster scouting, tracking and previews. Use `--original` for detailed checks. Exports always use the `.360`. See [commands, format limits and tests](docs/GOPRO-MAX.md).
 - **Insta360 X6, X5, X4, X4 Air:** Supported on raw `.insv` originals and `.lrv` proxies, including I-Log, standard Rec.709, bare lenses, ND filters, and lens guards (`--lens-profile auto|bare|nd|guard`).
 - **Dolby Vision (HLG):** Export with `--color-grade none` or a `.cube` LUT for HLG.
 - **X3 and older:** Unsupported.

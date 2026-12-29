@@ -2,20 +2,20 @@
 /// generated at compile time from the structs and `///` doc comments here.
 ///
 /// Four noun groups follow Unix / clig.dev principles:
-///   recording {list, scan, inspect}  — discover and examine raw 360° .insv/.lrv recordings
+///   recording {list, scan, inspect}  — discover and examine raw .360, .insv and .lrv recordings
 ///   track     {create, correct, inspect} — build and verify reusable 3D spherical subject tracks
 ///   shot      {init, validate, preview}  — author, shift-left validate, and preview one editable shot.json
 ///   clip      {export, inspect, frames}  — render full-quality flat masters and inspect any flat .mp4/.mov
 namespace reframe360
 
-/// Turns raw 360° Insta360 recordings (.insv/.lrv) into clean flat clips ready for DaVinci Resolve or any NLE.
+/// Turns GoPro MAX 5.6K (.360) and Insta360 (.insv/.lrv) recordings into clean flat clips ready for DaVinci Resolve or any NLE.
 @derive(cli.Command, ToolList)
 pub enum Tool {
-    /// Lists raw 360° recordings (.insv/.lrv paired) in a folder with duration, colour profile, and first-frame thumbnails, plus finished reframe360 clips and their embedded shot metadata.
+    /// Lists raw 360° recordings (.360 and paired .insv/.lrv) in a folder with duration, colour profile, and first-frame thumbnails, plus finished reframe360 clips and their embedded shot metadata.
     RecordingList(RecordingList)
     /// Scans a whole folder or single 360° recording into numbered JPEG contact sheets. Adaptively budgets ~24 pages and crops to the horizon band (-25°..+45°) by default for sharper detail; use `full_sphere` for overhead/ground or `yaw`/`pitch`/`fov` with `interval`/`every_nth_frame` to zoom into specific moments.
     RecordingScan(RecordingScan)
-    /// Inspects exact frames of one raw 360° recording as a full sphere (with yaw/pitch grid, red dual-lens seam, and optional planned shot outline) or as a directional camera view, returning IMU swing, raw camera-shake blur spike, and low-gravity-trust diagnostics.
+    /// Inspects exact frames of one raw 360° recording as a full sphere (with yaw/pitch grid, red dual-lens seam, and optional planned shot outline) or as a directional camera view. Reports IMU swings, raw camera-shake blur spikes, low gravity trust and any MAX shutter alignment by frame index (packet count and largest timestamp error in microseconds).
     RecordingInspect(RecordingInspect)
     /// Tracks a subject through a 360° recording from one or more sightings (spherical angles or 2D box in a displayed view), saves a portable `.track.json`, and returns honest measured/interpolated/lost ranges plus a verification contact sheet.
     TrackCreate(TrackCreate)
@@ -27,7 +27,7 @@ pub enum Tool {
     ShotInit(ShotInit)
     /// Validates a `shot.json` before rendering: rejects optical/schema contradictions (such as rectilinear FOV >= 150°) and reports exact output-frame raw blur spikes, seam crossings, low-gravity intervals, over-zoom, keep_in_frame violations, slow-motion segments, and entry/exit cut-handoff motion.
     ShotValidate(ShotValidate)
-    /// Previews a `shot.json` as either a stills contact sheet (default / .jpg) or a fast proxy video (.mp4/.mov) over the full shot or a frame range, using the exact same camera/timing math as `clip export` and explicitly stamping `is_preview: true`.
+    /// Previews a `shot.json` as a stills contact sheet (default / .jpg) or video (.mp4/.mov) using the camera and timing of `clip export`. Reports `is_preview: true`, `source_quality` and the file actually decoded in `rendered_from`.
     ShotPreview(ShotPreview)
     /// Exports a full-quality flat clip from a `shot.json` (.mov 10-bit ProRes 422 HQ master with embedded shot metadata, or .mp4 H.264 with optional `--strip-metadata`). Requires an explicit `color_grade` and runs mandatory post-export verification of frame count, audio sync, dimensions, and colour tags.
     ClipExport(ClipExport)
@@ -42,7 +42,7 @@ pub enum Tool {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct RecordingList {
-    /// Folder to scan recursively for Insta360 recordings (.insv/.lrv) and exported clips.
+    /// Folder to scan recursively for GoPro MAX (.360) and Insta360 (.insv/.lrv) recordings and exported clips.
     @cli.Command(positional: true)
     pub folder: str
     /// Skip this many recordings from the start to paginate large folders.
@@ -57,13 +57,13 @@ pub struct RecordingList {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct RecordingScan {
-    /// Raw 360° recording (.insv/.lrv) or a folder (scanned recursively, skipping damaged recordings).
+    /// Raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv) or a folder (scanned recursively, skipping damaged recordings).
     @cli.Command(positional: true)
     pub input_path: str
     /// Empty destination folder for JPEG contact sheets and index.json (required on CLI and for folders).
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
-    /// Decode from full-quality 8K .insv originals instead of proxies (use on short time ranges for fine detail).
+    /// Force full-quality .insv or .360 video. By default MAX uses a verified LRV when available and falls back to the .360 original.
     pub original: bool = false
     /// Render the full -90°..+90° sphere instead of the default -25°..+45° horizon band.
     pub full_sphere: bool = false
@@ -96,7 +96,7 @@ pub struct RecordingScan {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct RecordingInspect {
-    /// Raw 360° recording (.insv or .lrv).
+    /// Raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv).
     @cli.Command(positional: true)
     pub input_path: str
     /// Number of evenly spaced moments to show (1..18) when `frames` and `times` are omitted.
@@ -111,7 +111,7 @@ pub struct RecordingInspect {
     pub start: Option<f64> = .None
     /// End time in seconds for evenly spaced sampling.
     pub end: Option<f64> = .None
-    /// Decode from the 8K .insv original instead of the proxy.
+    /// Force full-quality .insv or .360 video. By default MAX uses a verified LRV when available and falls back to the .360 original.
     pub original: bool = false
     /// Optional yaw (degrees) to render a directional camera crop instead of the full sphere.
     pub yaw: Option<f64> = .None
@@ -131,7 +131,7 @@ pub struct RecordingInspect {
     pub reference_frame: Hold = Hold.World
     /// Smoothing window in seconds when `reference_frame` is `camera_heading`.
     pub heading_smoothing_s: f64 = 1.2
-    /// Lens cover / filter optical profile: `auto`, `bare`, `nd`, or `guard`.
+    /// Choose `auto` for MAX. Insta360 also accepts `bare`, `nd` and `guard`.
     pub lens_profile: LensProfile = LensProfile.Auto
     /// Path to save the inspection JPEG sheet.
     @cli.Command(short: "o")
@@ -164,7 +164,7 @@ impl cli.Value for TrackSightings {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct TrackCreate {
-    /// Raw 360° recording (.insv or .lrv).
+    /// Raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv).
     @cli.Command(positional: true)
     pub input_path: str
     /// Human/agent label for this subject (e.g. `highway_sign`, `walker`, `bridge`).
@@ -182,7 +182,7 @@ pub struct TrackCreate {
     pub reference_frame: Hold = Hold.World
     /// Smoothing window in seconds when `reference_frame` is `camera_heading`.
     pub heading_smoothing_s: f64 = 1.2
-    /// Decode from the 8K .insv original (recommended for small distant subjects < 12°).
+    /// Force full-quality .insv or .360 video for fine detail. By default MAX uses a verified LRV when available and falls back to the .360 original.
     pub original: bool = false
     /// Optional path to save the verification contact sheet JPEG showing tracked crops and boxes.
     pub sheet_path: Option<str> = .None
@@ -196,11 +196,11 @@ pub struct TrackCorrect {
     /// Existing `.track.json` file to refine.
     @cli.Command(positional: true)
     pub track_path: str
-    /// Path to the raw 360° recording (.insv or .lrv) that the track belongs to.
+    /// Path to the raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv) that the track belongs to.
     pub recording: str
     /// One or more corrective sightings (replaces any prior sighting on the same frame and retracks).
     pub sightings: TrackSightings
-    /// Decode from the 8K .insv original.
+    /// Force full-quality .insv or .360 video. By default MAX uses a verified LRV when available and falls back to the .360 original.
     pub original: bool = false
     /// Optional path to save the refreshed verification contact sheet JPEG.
     pub sheet_path: Option<str> = .None
@@ -214,10 +214,12 @@ pub struct TrackInspect {
     /// Saved `.track.json` file to inspect.
     @cli.Command(positional: true)
     pub track_path: str
-    /// Path to the raw 360° recording (.insv or .lrv) for rendering verification crops.
+    /// Path to the raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv) for rendering verification crops.
     pub recording: str
     /// Number of verification crops to show (1..16, default 9).
     pub count: u64 = 9
+    /// Force full-quality .insv or .360 video. By default MAX uses a verified LRV when available and falls back to the .360 original.
+    pub original: bool = false
     /// Optional path to save the verification contact sheet JPEG.
     @cli.Command(short: "o")
     pub output_path: Option<str> = .None
@@ -228,7 +230,7 @@ pub struct TrackInspect {
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct ShotInit {
-    /// Raw 360° recording (.insv/.lrv) to start a new shot from, OR an exported reframe360 clip (.mov/.mp4) to extract its embedded shot.json.
+    /// Raw 360° recording (GoPro MAX 5.6K .360 or Insta360 .insv/.lrv) to start a new shot from, OR an exported reframe360 clip (.mov/.mp4) to extract its embedded shot.json.
     @cli.Command(positional: true)
     pub input_path: str
     /// Optional path to the source recording when reopening an exported clip whose embedded metadata stores only the filename.
@@ -281,6 +283,8 @@ pub struct ShotPreview {
     pub output_path: Option<str> = .None
     /// Colour look for judging the preview: `rec709` (default), `none`, or a `.cube` LUT path.
     pub color_grade: str = "rec709"
+    /// Force full-quality .insv or .360 input at preview size. By default MAX uses a verified LRV when available and falls back to the .360 original.
+    pub original: bool = false
     /// Number of stills for a contact sheet preview (1..24, default 9).
     pub count: u64 = 9
     /// Exact output frame indices to show in a stills preview.
@@ -433,16 +437,27 @@ pub fn Tool.output_path(tool: Tool) -> Option<str> {
 
 /// Runs a tool call.
 pub fn Tool.run(tool: Tool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    // A companion can pass all pairing checks and still contain a damaged AVC packet.
+    // Restart the whole operation on the original so the preview never mixes geometries.
+    tool.run_once(report, false) catch {
+        error => {
+            if !error.retry_max_original { fail error }
+            tool.run_once(report, true)?
+        },
+    }
+}
+
+priv fn Tool.run_once(tool: Tool, report: (u64, u64) -> bool, skip_max_lrv: bool) -> Reply needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
     let reply = match tool {
         .RecordingList(asked) => recording_list(asked)?,
-        .RecordingScan(asked) => return recording_scan(asked, report)?,
-        .RecordingInspect(asked) => recording_inspect(asked)?,
-        .TrackCreate(asked) => return run_track_create(asked, report)?,
-        .TrackCorrect(asked) => return run_track_correct(asked, report)?,
-        .TrackInspect(asked) => run_track_inspect(asked)?,
+        .RecordingScan(asked) => return recording_scan(asked, skip_max_lrv, report)?,
+        .RecordingInspect(asked) => recording_inspect(asked, skip_max_lrv)?,
+        .TrackCreate(asked) => return run_track_create(asked, skip_max_lrv, report)?,
+        .TrackCorrect(asked) => return run_track_correct(asked, skip_max_lrv, report)?,
+        .TrackInspect(asked) => run_track_inspect(asked, skip_max_lrv)?,
         .ShotInit(asked) => return shot_init(asked)?,
         .ShotValidate(asked) => return shot_validate(asked)?,
-        .ShotPreview(asked) => return shot_preview(asked, report)?,
+        .ShotPreview(asked) => return shot_preview(asked, skip_max_lrv, report)?,
         .ClipExport(asked) => return clip_export(asked, report)?,
         .ClipInspect(asked) => return clip_inspect(asked)?,
         .ClipFrames(asked) => return clip_frames(asked)?,
@@ -457,7 +472,15 @@ pub fn Tool.run(tool: Tool, report: (u64, u64) -> bool) -> Reply needs { std.tas
     reply
 }
 
-priv fn run_track_create(asked: TrackCreate, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+/// A MAX always opens the .360 recording for timing and telemetry before selecting its preview video.
+priv fn preview_input(path: str, original: bool) -> str needs { std.sys.Fs } fails { Problem } {
+    if !original { return proxy_beside(path) }
+    let src = original_beside(path)
+    if src.ends_with(".lrv") { fail problem("no .insv original beside $path. Give the .insv or omit `original` to use the proxy") }
+    src
+}
+
+priv fn run_track_create(asked: TrackCreate, skip_max_lrv: bool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     if asked.sightings.list.is_empty() { fail problem("give at least one sighting in `sightings`") }
     let rec_inputs = recording_and_paired(asked.input_path)
     check_output_not_input(asked.output_path, rec_inputs)?
@@ -466,14 +489,9 @@ priv fn run_track_create(asked: TrackCreate, report: (u64, u64) -> bool) -> Repl
         sheet_protected.push(asked.output_path.clone())
         check_output_not_input(sp, sheet_protected)?
     }
-    let src = if asked.original {
-        let orig = original_beside(asked.input_path)
-        if orig.ends_with(".lrv") { fail problem("no .insv original beside ${asked.input_path}") }
-        orig
-    } else {
-        proxy_beside(asked.input_path)
-    }
+    let src = preview_input(asked.input_path, asked.original)?
     let shot = Shot.open(src, asked.reference_frame, asked.heading_smoothing_s, .Rec709)?
+    shot.prefer_max_lrv(asked.original || skip_max_lrv)
     let clip = shot.clip
     let resolved: Vec<ResolvedSighting> = []
     for s in asked.sightings.list { resolved.push(s.resolve(clip)?) }
@@ -485,8 +503,8 @@ priv fn run_track_create(asked: TrackCreate, report: (u64, u64) -> bool) -> Repl
     let start_f = clip.nearest_frame(start_s)
     let end_f = clip.nearest_frame(end_s)
     let track = run_tracker(clip, shot.track, asked.name, asked.reference_frame, asked.heading_smoothing_s, start_f, end_f, resolved, report)?
-    track.save(asked.output_path)?
     let sheet_jpeg = draw_track_verification_sheet(shot, track, 9)?
+    track.save(asked.output_path)?
     if asked.sheet_path is .Some(sp) {
         make_folder_for(sp)?
         std.sys.Fs.write_atomic(sp, sheet_jpeg) catch {
@@ -497,16 +515,18 @@ priv fn run_track_create(asked: TrackCreate, report: (u64, u64) -> bool) -> Repl
     Reply { facts: std.json.encode(facts), pictures: [sheet_jpeg] }
 }
 
-priv fn run_track_correct(asked: TrackCorrect, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn run_track_correct(asked: TrackCorrect, skip_max_lrv: bool, report: (u64, u64) -> bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     if asked.sightings.list.is_empty() { fail problem("give at least one corrective sighting in `sightings`") }
+    let protected = recording_and_paired(asked.recording)
+    check_output_not_input(asked.track_path, protected)?
     if asked.sheet_path is .Some(sp) {
-        let protected = recording_and_paired(asked.recording)
         protected.push(asked.track_path.clone())
         check_output_not_input(sp, protected)?
     }
     let existing = SubjectTrack.load(asked.track_path)?
-    let src = if asked.original { original_beside(asked.recording) } else { proxy_beside(asked.recording) }
+    let src = preview_input(asked.recording, asked.original)?
     let shot = Shot.open(src, existing.reference_frame, existing.heading_smoothing_s, .Rec709)?
+    shot.prefer_max_lrv(asked.original || skip_max_lrv)
     let clip = shot.clip
     let merged = existing.sightings.clone()
     for raw in asked.sightings.list {
@@ -526,8 +546,8 @@ priv fn run_track_correct(asked: TrackCorrect, report: (u64, u64) -> bool) -> Re
     let start_f = std.num.min(existing.start_frame, merged[0].frame)
     let end_f = std.num.max(existing.end_frame, merged[merged.len() - 1].frame)
     let updated = run_tracker(clip, shot.track, existing.name, existing.reference_frame, existing.heading_smoothing_s, start_f, end_f, merged, report)?
-    updated.save(asked.track_path)?
     let sheet_jpeg = draw_track_verification_sheet(shot, updated, 9)?
+    updated.save(asked.track_path)?
     if asked.sheet_path is .Some(sp) {
         make_folder_for(sp)?
         std.sys.Fs.write_atomic(sp, sheet_jpeg) catch {
@@ -538,14 +558,16 @@ priv fn run_track_correct(asked: TrackCorrect, report: (u64, u64) -> bool) -> Re
     Reply { facts: std.json.encode(facts), pictures: [sheet_jpeg] }
 }
 
-priv fn run_track_inspect(asked: TrackInspect) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn run_track_inspect(asked: TrackInspect, skip_max_lrv: bool) -> Reply needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
     if asked.output_path is .Some(out) {
         let protected = recording_and_paired(asked.recording)
         protected.push(asked.track_path.clone())
         check_output_not_input(out, protected)?
     }
     let track = SubjectTrack.load(asked.track_path)?
-    let shot = Shot.open(proxy_beside(asked.recording), track.reference_frame, track.heading_smoothing_s, .Rec709)?
+    let src = preview_input(asked.recording, asked.original)?
+    let shot = Shot.open(src, track.reference_frame, track.heading_smoothing_s, .Rec709)?
+    shot.prefer_max_lrv(asked.original || skip_max_lrv)
     let sheet_jpeg = draw_track_verification_sheet(shot, track, asked.count)?
     let facts = summarize_track(track, asked.track_path, asked.output_path)
     Reply { facts: std.json.encode(facts), pictures: [sheet_jpeg] }

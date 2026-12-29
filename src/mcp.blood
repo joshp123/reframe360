@@ -6,7 +6,9 @@ namespace reframe360
 priv const PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
 /// What the agent is told before it sees any tool.
-priv const INSTRUCTIONS: str = "Turns raw 360° Insta360 recordings (.insv/.lrv) into clean flat video clips ready for an NLE such as DaVinci Resolve.
+priv const INSTRUCTIONS: str = "Turns GoPro MAX 5.6K (.360) and Insta360 (.insv/.lrv) recordings into clean flat video clips ready for an NLE such as DaVinci Resolve.
+
+For MAX, supply the original .360 file and use lens_profile auto. For scouting, tracking and previews, a matching .LRV beside the .360 is used automatically after verification. Set original to true to check fine detail. The .360 supplies timing, pose, audio and final export pixels.
 
 Scope boundary:
 - reframe360 owns ONLY 360° work that requires the full sphere, dual-lens calibration, or camera IMU telemetry: folder/recording scouting, spherical subject tracking, virtual camera direction/projection/FOV, FlowState horizon levelling, dual-lens stitching, virtual shutter motion blur, camera-coupled speed ramps/freezes/slow-motion, Log/LUT/Rec.709 export, and flat-clip QC inspection (`clip_inspect`, `clip_frames`).
@@ -17,7 +19,7 @@ Recommended workflow:
 2. Inspect: `recording_inspect` shows exact source frames with a yaw/pitch grid, red dual-lens stitch seam, and IMU diagnostics (raw camera-shake blur spikes, swings, low-gravity intervals).
 3. Track (optional): `track_create` tracks a subject across the sphere into a portable `.track.json` with honest `measured`/`interpolated`/`lost` intervals and a verification sheet. Fix any slip with `track_correct`.
 4. Author & validate one editable shot: `shot_init` generates a `shot.json` starter (or extracts the embedded `shot.json` from an existing master clip). Edit its independent curves (`source_time_s`, `yaw_deg`, `pitch_deg`, `roll_deg`, `horizontal_fov_deg`, `virtual_shutter_angle_deg`, `follow`, `keep_in_frame`), then run `shot_validate` to catch optical contradictions, raw blur spikes, seam crossings, framing violations, and cut-handoff motion before rendering.
-5. Preview & export: `shot_preview` renders stills or a fast proxy video (`is_preview: true`). `clip_export` renders the full 8K master (`.mov` 10-bit ProRes 422 HQ) or viewing copy (`.mp4` H.264) with an explicit `color_grade` (`none`, `rec709`, or `.cube` LUT) and mandatory post-export verification.
+5. Preview & export: `shot_preview` renders stills or a fast proxy video (`is_preview: true`). `clip_export` renders a full-quality master (`.mov` 10-bit ProRes 422 HQ) or viewing copy (`.mp4` H.264) with an explicit `color_grade` (`none`, `rec709`, or `.cube` LUT) and mandatory post-export verification.
 6. Verify at full fidelity: `clip_inspect` scans ANY exported or NLE-assembled `.mp4`/`.mov` for low bitrate, audio sync drift, scene cuts, repeated frames, and single-frame focus drops. `clip_frames` extracts every single frame (`every: 1`) at native resolution by default (or around any cut with `around_second`) so you never miss 1-2 frame defects.
 
 When anything here gets in your way or is missing, report it in `complaints` on your next tool call."

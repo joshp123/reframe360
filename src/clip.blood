@@ -6,9 +6,9 @@ pub struct Clip {
     pub recording: Recording
     pub frame_rate: FrameRate
     pub frame_count: u64
-    /// Width and height of each lens's square picture.
+    /// Square lens size for Insta360 or centre face size for MAX.
     pub lens_px: u64
-    /// Originals hold one video track per lens; proxies hold both lenses side by side in one.
+    /// Separate tracks for Insta360 lenses or MAX strips. Insta360 proxies pack both lenses side by side.
     pub track_per_lens: bool
     /// Whether the picture is stored as limited-range BT.709, the form the stitcher reads.
     pub is_limited_bt709: bool
@@ -16,6 +16,14 @@ pub struct Clip {
     pub colour: RecordedColour
     /// When the recording began, in UTC, if the file says so.
     pub began: Option<std.time.Timestamp>
+    /// A preview can change only the decoded pixels. The original owns the clock, pose, audio and identity.
+    pub max_sensor_id: Option<[u8; 32]> = .None
+    pub max_unoriented_tail_frames: u64 = 0
+    pub max_image_roll: bool = false
+    pub max_shutter_alignment: Option<MaxShutterAlignment> = .None
+    /// Audio clock anchor for the verified dual-strip MAX layout with eight extra proxy frames.
+    pub max_lrv_audio_end: Option<u64> = .None
+    pub max_lrv: Option<MaxLrv> = .None
 }
 
 /// Frames per second as a fraction, so that 30000/1001 stays exact.
@@ -46,6 +54,7 @@ priv struct ProbeStream {
 }
 
 pub fn Clip.open(path: str) -> Clip needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    if path.ends_with(".360") { return open_max(path)? }
     let recording = Recording.open(path)?
     let probed = probe(path)?
     let streams = probed.streams
@@ -102,6 +111,9 @@ pub fn Clip.exposed_at(clip: Clip, side: u64, frame: u64) -> f64 {
 /// The smallest halving of the lens pictures that still has the detail a view needs. Decoding more than that costs time and
 /// makes fine texture shimmer.
 pub fn Clip.decode_size(clip: Clip, pixels_per_degree: f64) -> u64 {
+    if clip.max_lrv is .Some(_) { return MAX_LRV_SIDE }
+    // MAX face offsets and overlap widths are in the original packed raster.
+    if clip.is_max() { return clip.lens_px }
     let lens_field_degrees = 200.0
     let needed = pixels_per_degree * lens_field_degrees * 1.5
     let size = clip.lens_px
@@ -114,6 +126,17 @@ pub fn Clip.exposure_seconds(clip: Clip, frame: u64) -> f64 {
     let exposures = clip.recording.frame_exposures[0].view_of()
     if exposures.is_empty() { return 1.0 / 120.0 }
     exposures[std.num.min(frame, exposures.len() - 1)]
+}
+
+pub fn Clip.is_max(clip: Clip) -> bool { clip.recording.max_attitude is .Some(_) }
+
+pub fn Clip.picture_bytes(clip: Clip, lens_px: u64) -> u64 {
+    if clip.is_max() && clip.max_lrv is .None { max_eac_picture_bytes() } else { lens_pictures_bytes(lens_px) }
+}
+
+pub fn Clip.stitcher(clip: Clip, lens_px: u64, profile: LensProfile) -> Stitcher {
+    if clip.max_lrv is .Some(proxy) { return Stitcher.new(proxy.lenses) }
+    if clip.is_max() { Stitcher.max_eac() } else { Stitcher.new(clip.lenses_with_profile(lens_px, profile)) }
 }
 
 /// The lenses, for pictures decoded at `lens_px`. A picture made smaller shifts every pixel's centre a little.
@@ -138,6 +161,12 @@ pub fn Clip.lenses_with_profile(clip: Clip, lens_px: u64, profile: LensProfile) 
 
 /// How the camera was turned while each lens read a frame.
 pub fn Clip.pose(clip: Clip, track: OrientationTrack, frame: u64) -> FramePose {
+    if clip.is_max() {
+        let time = clip.exposed_at(0, frame)
+        if clip.max_lrv is .Some(_) { return max_lrv_pose(clip.recording.motion, time, track.at(time).inverse()) }
+        let turn = track.at(time).inverse().matrix()
+        return FramePose { camera_from_world: [[turn; 17]; 2] }
+    }
     let still = NO_ROTATION.matrix()
     let camera_from_world: [[Mat3; 17]; 2] = [[still; 17]; 2]
     for side in 0..2 {
