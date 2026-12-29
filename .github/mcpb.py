@@ -39,7 +39,10 @@ def package(target, folder):
     files = [entry, "LICENSE"]
     config = {"command": "${__dirname}/" + entry, "args": ["mcp"]}
     if platform == "win32":
-        files.extend(["ffmpeg.exe", "ffprobe.exe", "FFmpeg-COPYING.txt", "x264-COPYING.txt"])
+        files.extend([
+            "ffmpeg.exe", "ffprobe.exe", "FFmpeg-COPYING.txt", "x264-COPYING.txt",
+            "nv-codec-headers-COPYING.txt",
+        ])
     elif platform == "darwin":
         config["env"] = {
             "PATH": "/opt/homebrew/bin:/usr/local/bin:${HOME}/.nix-profile/bin:/run/current-system/sw/bin:/usr/bin:/bin"

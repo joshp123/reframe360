@@ -2,6 +2,8 @@
 namespace reframe360
 
 pub struct Clip {
+    /// Input decode policy for this render. The editable shot stays device-independent.
+    pub decoder: VideoDecoder = .Auto
     pub path: str
     pub recording: Recording
     pub frame_rate: FrameRate

@@ -294,12 +294,18 @@ pub struct ShotPreview {
     pub complaints: Option<str> = .None
 }
 
+@derive(Copy, Eq, Show, std.Json, cli.Value, ArgumentType)
+@std.Json(rename_all: "lowercase")
+pub enum VideoDecoder { Auto, Software, Nvdec }
+
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct ClipExport {
     /// Path to `shot.json`, inline JSON text, or `-` to read from stdin (CLI only; do not pass `-` over MCP).
     @cli.Command(positional: true)
     pub shot: str
+    /// Input decoder for this export. `auto` (default) keeps platform defaults, `software` forces CPU decoding and `nvdec` uses NVIDIA hardware with CUDA-enabled FFmpeg and a compatible driver.
+    pub decoder: VideoDecoder = .Auto
     /// Destination file: `.mov` (10-bit ProRes 422 HQ master for DaVinci Resolve / NLEs) or `.mp4` (H.264 viewing copy).
     @cli.Command(short: "o")
     pub output_path: str
@@ -400,6 +406,7 @@ pub fn what_does_not_fit(bad: std.json.Bad, arguments: str, schema: str) -> str 
         "a list" => "a list in square brackets",
         "Ease" => "one of [\"smooth\", \"linear\"]",
         "Hold" => "one of [\"world\", \"camera_heading\", \"camera\"]",
+        "VideoDecoder" => "one of [\"auto\", \"software\", \"nvdec\"]",
         "Sound" => "one of [\"clip\", \"none\"]",
         "Projection" => "one of [\"rectilinear\", \"panini\", \"fisheye\", \"stereographic\"]",
         "LensProfile" => "one of [\"auto\", \"bare\", \"nd\", \"guard\"]",
